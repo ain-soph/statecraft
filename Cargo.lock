@@ -59,6 +59,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe-noop-late-m15"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-noop-late-m3"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-noop-late-m7"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
 name = "probe-noop-m15"
 version = "0.1.0"
 dependencies = [

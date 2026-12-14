@@ -260,6 +260,74 @@ pub mod sim {
             emit(&line);
         }
     }
+
+    /// The late-claim noop probes (T3b, ACCEPT S1b.1b): `ControlDomains=0`
+    /// at the start, so the native AI plays the whole house and builds a
+    /// base; `mask` is claimed on the first frame at or after
+    /// [`noop_late::CLAIM_AT`]; no orders ever. A state line every
+    /// [`noop::EVERY`] frames throughout, as the noop probes.
+    pub mod noop_late {
+        use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+        use vera20k_sdk::prelude::*;
+        use vera20k_sdk::get;
+
+        use super::noop::EVERY;
+        use super::{claim, emit, house_index, outcome, seat, status_name};
+        use crate::Line;
+
+        /// The claim frame (`T3B_CLAIM_AT` in gen_p0b.py).
+        pub const CLAIM_AT: i32 = 3000;
+
+        static HOUSE: AtomicI64 = AtomicI64::new(0);
+        static CLAIMED: AtomicBool = AtomicBool::new(false);
+
+        /// `on_scenario_start`: writes `ControlDomains=0` (claims nothing),
+        /// one line.
+        pub fn start(name: &str) {
+            let mut line = Line::new();
+            line.s(name).s(" start");
+            match seat() {
+                Ok(house) => {
+                    HOUSE.store(house.0, Ordering::Relaxed);
+                    let (wrote, now) = claim(house, 0);
+                    line.kv("index", house_index(house)).kv("mask", 0);
+                    line.kw("set", outcome(&wrote)).kv("domains", now);
+                }
+                Err(status) => {
+                    line.kw("seat", status_name(status));
+                }
+            }
+            emit(&line);
+        }
+
+        /// `on_frame`: the one claim line at [`CLAIM_AT`], then the state
+        /// line on frames divisible by [`EVERY`].
+        pub fn frame(name: &str, mask: i64) {
+            let now = vera20k_sdk::frame();
+            let house = House(HOUSE.load(Ordering::Relaxed));
+            if now >= CLAIM_AT && !CLAIMED.swap(true, Ordering::Relaxed) {
+                let mut line = Line::new();
+                line.s(name).s(" claim").kv("frame", now as i64);
+                if house.is_none() {
+                    line.kw("seat", "none");
+                } else {
+                    let (wrote, after) = claim(house, mask);
+                    line.kw("set", outcome(&wrote)).kv("domains", after);
+                }
+                emit(&line);
+            }
+            if now % EVERY != 0 || house.is_none() {
+                return;
+            }
+            let mut line = Line::new();
+            line.s(name).s(" state").kv("frame", now as i64);
+            line.kv("domains", get(house, Prop::ControlDomains).unwrap_or(-1));
+            line.kv("money", house.money().unwrap_or(-1));
+            line.kv("defeated", get(house, Prop::IsDefeated).unwrap_or(-1));
+            emit(&line);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,19 @@
+[package]
+name = "probe-noop-late-m3"
+description = "P0 probe (T3b): ControlDomains=0 at the start, claims 3 at frame 3000, gives no orders, logs its state every 900 frames"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is noop-late-m3.wasm (scripts/wasm-install.py turns '_' into '-').
+name = "noop_late_m3"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true

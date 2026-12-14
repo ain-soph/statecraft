@@ -36,6 +36,7 @@ vera20k-sdk.workspace = true
 | `common/` | `probe-common` | （rlib，不是 bot） | 定长日志行 `Line`、`Slot`、读 `SeatHouse`、写 `ControlDomains`、noop 逻辑 | 下面所有探针 |
 | `empty/` | `probe-empty` | `empty.wasm` | `on_scenario_start` 写 `ControlDomains=0`，之后什么都不做（不导出 `on_frame`） | T2 |
 | `noop-m3/`、`noop-m7/`、`noop-m15/` | `probe-noop-m*` | `noop-m3.wasm` 等 | `on_scenario_start` 认领对应 mask，不下命令；帧号能被 900 整除时打一行状态 | T3 |
+| `noop-late-m3/`、`noop-late-m7/`、`noop-late-m15/` | `probe-noop-late-m*` | `noop-late-m3.wasm` 等 | `on_scenario_start` 写 `ControlDomains=0`（不认领，原生 AI 先建基地）；第 3000 帧（`noop_late::CLAIM_AT`）认领对应 mask，打一行 `claim`；不下命令；帧号能被 900 整除时打一行状态 | T3b |
 | `fault-ops/` | `fault-ops` | `fault-ops.wasm` | 第 300 帧的 `on_frame` 调 20,000 次 `frame`（>100 万 op），应被停机 | T5 |
 | `fault-addmoney/` | `fault-addmoney` | `fault-addmoney.wasm` | 第 300 帧给自己 `AddMoney` 1,000 一次，应进 `bot_audit add_money=1` | T5 |
 | `ini-probe/` | `probe-ini` | `ini-probe.wasm` | `on_scenario_start` 用 `rules_get` 读 `[StateCraft]` 和按座位的 `[StateCraft.House<Index>]`，每项一行 | T11 |
