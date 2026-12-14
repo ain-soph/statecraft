@@ -132,3 +132,29 @@ W2/W3/W4/W5 的产物建到共用 Bots 目录 `$B=~/workspace/new-ai/bots`（`OU
 `$R/<批>/bots/`（带自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `runs/p0/w3/fix/bots-pre-fix/`、
 `runs/p0/w5/fix/bots-pre-fix/`）。旧 sha 写进对应任务的 checkpoint。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、
 `w3/`、`w4/`、`w5/`（W5 审稿修复：`w5/fix/`）。
+
+## probe-defense（REPORT2 第 3 节：固定防御“主动集火”）
+
+| 目录 | 包名 | 产物 | 做什么 | 用在 |
+| --- | --- | --- | --- | --- |
+| `defense/` | `probe-defense` | `probe-defense.wasm` | 两个座位跑同一个文件，房屋序号 1 守、2 攻。`[StateCraft] DefCase=prism\|aa\|para\|edge`、`DefArm=auto\|order`（其余键见 `src/lib.rs` 开头）。`auto` 臂塔自己索敌（对照），`order` 臂 bot 对塔下 `Attack`(3)/`ForceAttackCell`(21)（实验）。只打原始行 `DEF case= arm= role= ev=`，`DefEnd` 帧打 `summary*` 行 | 主动集火探针 |
+
+四个案例（地图副本由 `~/workspace/new-ai/runs/defprobe/mkmaps.sh` 生成，冒烟命令 `runs/defprobe/run.zsh`）：
+
+| 案例 | 地图 / 国家（守,攻） | 帧数 | 局面 |
+| --- | --- | --- | --- |
+| `prism` | `D-prism-<臂>` / America,Russia | 3,030 | 3 座光棱塔；8 个动员兵在前当肉盾，1 辆天启在后 |
+| `aa` | `D-aa-<臂>` / America,America | 5,430 | 防空炮 + 爱国者；2 架入侵者先飞，伞兵运输机按入侵者到达时间放 |
+| `para` | `D-para-<臂>` / America,America，种子 1、2、3 | 5,430 | 防空炮 + 爱国者；美国伞兵空投在防空炮前 3 格 |
+| `edge` | `D-edge-<臂>`（巨炮）、`D-edgep-<臂>`（光棱塔）/ France,America | 3,630 | 攻方基地车在“中心超出射程、最近一格在射程内”的位置展开（`DefEdgeBand=a`） |
+
+判读（只看行，不解释；每局先查：两行 `bot seat=` 都是 `stopped=no`，有 `ev=summary` 行；`edge` 的 `summary` 在攻方基地被打掉那一帧打出，之后对局结束，属正常）：
+
+| 案例 | 有效局面（不满足就记“局面无效”，不判结果） | 要抄的数（两臂各一份） | 结果怎么读 |
+| --- | --- | --- | --- |
+| `prism` | `summary` 的 `tank_in_range` ≥ 0；`main=1` 那行 `summary_tower` 的 `first_ttype=E2`（肉盾先进射程） | `tank_dead_after_in_range`、`inf_dead_before_tank`；`main=1` 行的 `at_tank`、`boosted_after` | `order` 臂 `tank_dead_after_in_range` 小于 `auto` 臂 = 主动打坦克更快；`order` 臂 `main=1` 行 `boosted_after` ≥ 1 = 下令后仍有聚能（伤害 > 120 的命中；支援塔的发射不产生 `Fire` 记录，所以 `support*` 恒为 0，不看） |
+| `aa` | `orca_in_range` ≥ 0；`plane_dead` 为 -1 或大于 `orca_in_range`（入侵者进射程时运输机还在） | 每个 `summary_tower` 的 `first_ttype`、`at_orca`、`at_plane`；`summary` 的 `orca_dead`（每架一个）、`plane_dead`、`troopers` | `order` 臂第一个 `orca_dead` 减 `orca_in_range` 小于 `auto` 臂 = 主动打入侵者更快；`troopers` = 运输机放下的伞兵数 |
+| `para` | `troopers` ≥ 1 且至少一个 `summary_track type=E1` 的 `max_agl` ≥ 1,000 | `refused`；每个 `summary_tower` 的 `orders`、`orders_ok`、`took`、`at_trooper_air`、`hits_air`、`kills_air`；`summary` 的 `killed_air`、`landed`、`dmg_air` | `order` 臂：`orders_ok` ≥ 1 且 `took` ≥ 1 = 命令被接受并换上目标；`at_trooper_air` ≥ 1 = 对空中伞兵开火；`killed_air` = 落地前打死的数。`auto` 臂 `at_trooper_air=0` = 自动索敌不打下落的伞兵 |
+| `edge` | `ev=geom` 行存在且 `band=a`；`center_dist` > `range`，`near_dist` ≤ `range` | `geom` 行的 `tower`、`arcing`、`center_dist`、`near_dist`、`range`、`center_reach`；`summary` 的 `dmg_no_order`、`dmg_after_attack`、`dmg_after_cell`、`bld_dead`；`order` 臂 `what=gc_attack_building` 后的 `ev=order_check` 的 `took` | `took=0` = `Attack`(建筑) 被塔丢掉；`dmg_after_attack` > 0 = `Attack`(建筑) 打得到；`dmg_after_cell` > 0 = `ForceAttackCell`(边缘格) 打得到；`auto` 臂 `dmg_no_order` > 0 = 不下令也会打 |
+
+产物装进 `$B/SHA256SUMS` 的规则同上一节（新产物一行加在末尾，重建原地替换）。

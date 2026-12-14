@@ -35,6 +35,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe-defense"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "probe-kit",
+ "vera20k-sdk",
+]
+
+[[package]]
 name = "probe-empty"
 version = "0.1.0"
 dependencies = [
