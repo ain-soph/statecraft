@@ -1,0 +1,19 @@
+[package]
+name = "probe-r10"
+description = "P0 probe (W5, R10): dying-unit readings (Health 0 on the map, Killed to off the map), no claim, no orders"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is probe-r10.wasm (scripts/wasm-install.py turns '_' into '-').
+name = "probe_r10"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+probe-kit = { path = "../kit" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true

@@ -51,6 +51,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe-kit"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
 name = "probe-noop-m15"
 version = "0.1.0"
 dependencies = [
@@ -71,6 +79,33 @@ name = "probe-noop-m7"
 version = "0.1.0"
 dependencies = [
  "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-r10"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "probe-kit",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-t12"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "probe-kit",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-t14"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "probe-kit",
  "vera20k-sdk",
 ]
 

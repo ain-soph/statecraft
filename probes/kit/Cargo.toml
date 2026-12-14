@@ -1,0 +1,17 @@
+[package]
+name = "probe-kit"
+description = "Helpers of the W5 engine-behaviour probes: cheat-built bases and units, block snapshots, superweapon reads, refused-order lines"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# An rlib, not a bot: probe-t12 and probe-t14 link it. Probes only: it calls
+# AddMoney, IgnorePrerequisites and InstantProduction (AGENTS.md section 4).
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true

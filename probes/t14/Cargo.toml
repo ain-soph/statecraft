@@ -1,0 +1,19 @@
+[package]
+name = "probe-t14"
+description = "P0 probe (W5, T14): wait-point commands Move, Stop and GuardArea on a segmented march, chosen by [StateCraft] T14Arm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is probe-t14.wasm (scripts/wasm-install.py turns '_' into '-').
+name = "probe_t14"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+probe-kit = { path = "../kit" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true

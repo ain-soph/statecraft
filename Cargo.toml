@@ -67,6 +67,15 @@ opt-level = "s"
 opt-level = "s"
 [profile.dev.package.probe-conn]
 opt-level = "s"
+# W5 (P0-TASKS W5): the T12, T14 and R10 probes and their kit.
+[profile.dev.package.probe-kit]
+opt-level = "s"
+[profile.dev.package.probe-t12]
+opt-level = "s"
+[profile.dev.package.probe-t14]
+opt-level = "s"
+[profile.dev.package.probe-r10]
+opt-level = "s"
 
 # Host tests need neither.
 [profile.test]

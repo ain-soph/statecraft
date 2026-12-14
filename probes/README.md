@@ -41,6 +41,27 @@ vera20k-sdk.workspace = true
 | `ini-probe/` | `probe-ini` | `ini-probe.wasm` | `on_scenario_start` 用 `rules_get` 读 `[StateCraft]` 和按座位的 `[StateCraft.House<Index>]`，每项一行 | T11 |
 | `conn/` | `probe-conn` | `conn.wasm` | 连通性 bot：扫水格、桥、矿，读锚点 `Zone.*`，600 帧内打 `CONN` 行（判类逻辑在 `statecraft-core::conn`） | T8 |
 
-W2/W3 的产物先建到 `out/`（`scripts/build-wasm.sh -p <包>`），再拷进共用 Bots 目录
+## W5 探针（P0-TASKS W5：T12、T14、R10）
+
+| 目录 | 包名 | 产物 | 做什么 | 用在 |
+| --- | --- | --- | --- | --- |
+| `kit/` | `probe-kit` | （rlib，不是 bot） | 宿主可测的几何（3×3 块、最密块、路线等待点）；wasm 下的 `sim`：读类型/格/超武状态、`REFUSED` 行、对象行，`Kit` 用探针作弊（`IgnorePrerequisites`、`InstantProduction`、`AddMoney`）按清单展开基地、造兵 | T12、T14 |
+| `t12/` | `probe-t12` | `probe-t12.wasm` | 引擎行为七项，每局一项，由 `[StateCraft] T12Item=heli\|crush\|sink\|ivan\|repair\|repack\|ally` 选（crush 另读 `T12Targets=own,building,enemy,ally`）；只打原始行 `T12 item= ev=`，不下可行性结论 | T12 |
+| `t14/` | `probe-t14` | `probe-t14.wasm` | 分段行军：`[StateCraft] T14Arm=move\|stop\|guard`；苏军 12 个单位集结后按 10 格等待点走向敌方基地，每点持守 300 帧，打出界、提前交战、补发命令的计数 | T14 |
+| `r10/` | `probe-r10` | `probe-r10.wasm` | 不认领、不下令：每帧一次 `Health==0` 的 find，数还在地图上的己方/他方；每个 `Killed` 记下到离开地图的帧差 | R10 |
+
+T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `~/workspace/new-ai/runs/p0/w5/make_probe_map.py` 写进地图副本）：
+
+| 项 | 国家 | 地图/队伍 | 至少帧数 | 说明 |
+| --- | --- | --- | --- | --- |
+| `heli` | 苏联系 | XMP08T2 | 2,600 | 攻城直升机移出工厂后命令 6；再 6；移动中 6 |
+| `crush` | 盟军系 | XMP08T2 | 8,000（每多一发 +6,300） | 超时空充能约 6,300 帧；我方超时空常在第二发前被敌人拆掉，所以每个目标类一局：`T12Targets=own`、`building`、`enemy` |
+| `sink` | 盟军系 | XMP08T2 | 8,000 | 敌方最密载具块传进最近的全水 3×3 |
+| `ivan` | 苏联系 | XMP08T2 | 1,500 | 疯狂伊文对己方坦克、己方建筑、己方坦克所在格（强制攻击） |
+| `repair` | 美国 | XMP08T2 | 3,500 | 驱逐舰、鹞式打伤后 Enter 船坞 |
+| `repack` | 苏联系 | XMP08T2 | 600 | 基地车打包（命令 7），被拒后卖掉 |
+| `ally` | 盟军系 + 盟友 | XMP03T4，`--computers 3 --teams 1,1,2` | 9,000 | 铁幕（NAIRON，靠 `IgnorePrerequisites`）罩盟友块，我方坦克打它；之后超时空搬盟友块 |
+
+W2/W3/W5 的产物先建到 `out/`（`scripts/build-wasm.sh -p <包>`），再拷进共用 Bots 目录
 `$B=~/workspace/new-ai/bots`，校验和行**追加**到 `$B/SHA256SUMS` 末尾（不重排、不改原有行；
-`OUT=$B scripts/build-wasm.sh` 会按文件名重排整个文件）。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、`w3/`。
+`OUT=$B scripts/build-wasm.sh` 会按文件名重排整个文件）。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、`w3/`、`w5/`。
