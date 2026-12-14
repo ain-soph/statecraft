@@ -1,0 +1,13 @@
+[package]
+name = "statecraft-core"
+description = "StateCraft pure logic: no SDK, no_std outside tests, tested on the host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# No dependencies, and never the SDK (AGENTS.md): everything here builds and
+# tests on the host.
+[dependencies]

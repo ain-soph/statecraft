@@ -1,0 +1,51 @@
+# StateCraft: one bot seat, two crates (DESIGN v1.0 section 2.3).
+#   crates/core  statecraft-core   pure logic, no SDK, no_std outside tests
+#   crates/wasm  statecraft-wasm   the cdylib shell -> statecraft.wasm
+#   probes/*     one cdylib per P0 probe (names start with probe- or fault-)
+#
+# Host tests:  cargo test
+# Wasm build:  cargo build --target wasm32-unknown-unknown   (debug)
+#              scripts/build-wasm.sh                          (release -> out/)
+[workspace]
+resolver = "3"
+# probes/README.md keeps the glob non-empty (cargo rejects an empty one).
+members = ["crates/*", "probes/*"]
+# The vendored SDK is a path dependency inside this directory, so cargo
+# would make it a member; it is third-party code and is not tested here.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+statecraft-core = { path = "crates/core" }
+# YuriPlanet/wasm-sdk 7245c98, rust/vera20k-sdk, copied unchanged
+# (vendor/wasm-sdk/VENDOR.md).
+vera20k-sdk = { path = "vendor/wasm-sdk/rust/vera20k-sdk" }
+
+# Size-first release build for the engine's 8 MiB module limit; a trap
+# (panic) stops only the bot (RFC 0001 section 3). From statecraft-draft
+# 118403e:Cargo.toml [profile.release], plus codegen-units = 1.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Debug wasm builds (`cargo build --target wasm32-unknown-unknown`) must
+# load too. rustc's prebuilt `core` for wasm32-unknown-unknown is compiled
+# with reference types, and its call_indirect encoding fails the engine's
+# load check ("zero byte expected"). LTO at opt-level 1 recompiles it with
+# the flags in .cargo/config.toml (checked with the engine's loader at
+# bbc59d12b3; opt-level 0 with LTO still fails).
+[profile.dev]
+opt-level = 1
+lto = true
+
+# Host tests need neither.
+[profile.test]
+opt-level = 0
+lto = false

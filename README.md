@@ -1,0 +1,43 @@
+# statecraft
+
+VERA20K（红警 2 / 尤里的复仇引擎）的电脑对手 bot：一个 `vera:sim@1.0` bot 模块（RFC 0001 §6j），玩家在遭遇战里把
+它放到一个电脑座位上。设计见 `~/workspace/new-ai/DESIGN.md` v1.0；工作规则见 [AGENTS.md](AGENTS.md)。
+
+现在是 P0 骨架：bot 认领自己的座位（读 `SeatHouse`）后空转，逻辑从 R3 起陆续搬入和重写。
+
+## 结构（单座位双 crate，DESIGN §2.3）
+
+| 路径 | 内容 |
+| --- | --- |
+| `Cargo.toml` | workspace；release/dev profile；`members = ["crates/*", "probes/*"]` |
+| `.cargo/config.toml` | wasm32 的 MVP 特性表（RFC 0001 §3），不设默认 target |
+| `crates/core/` | `statecraft-core`：纯逻辑，不依赖 SDK，`no_std`（测试除外），宿主 `cargo test` |
+| `crates/wasm/` | `statecraft-wasm`：cdylib 薄壳，产物 `statecraft.wasm`；只在 wasm32 下链接 SDK |
+| `probes/` | P0 探针，每个一个 cdylib crate（`probe-*`、`fault-*`），见 `probes/README.md` |
+| `vendor/wasm-sdk/` | YuriPlanet/wasm-sdk `7245c98` 的 `rust/vera20k-sdk` 原样拷贝，见 `VENDOR.md` |
+| `scripts/check.sh` | 提交前全套：宿主测试、core 边界、debug/release wasm 检查 |
+| `scripts/build-wasm.sh` | release 构建全部 cdylib，检查后拷到 `$OUT`（默认 `out/`），更新 `SHA256SUMS` |
+| `scripts/check-wasm.py` | 不用引擎，按 vera20k `bbc59d12b3` 的加载规则检查 `.wasm` 能否入座 |
+| `scripts/wasm-install.py` | `build-wasm.sh` 用：从 cargo 的 JSON 输出取产物、检查、拷贝、写校验和 |
+| `docs/`（S3 建） | 规格文档（`log-format.md` 等） |
+| `PROVENANCE.md` | 搬运和 vendored 文件的来源表 |
+
+计划中的目录：`eval/`（S2 的 `pair.py` 和测试）。和 P0-TASKS R2 的建议结构相比的调整：
+- `crates/wasm` 的库名是 `statecraft`，所以产物直接叫 `statecraft.wasm`；
+- 多了 `scripts/check-wasm.py`、`scripts/wasm-install.py`（加载规则检查、共享输出目录的校验和合并）；
+- provenance 说明写在 `PROVENANCE.md` 和 `AGENTS.md` §5，`docs/` 留给 S3 创建。
+
+## 快速开始
+
+```sh
+cargo test                                      # 宿主测试
+cargo build --target wasm32-unknown-unknown     # debug wasm
+scripts/build-wasm.sh                           # out/statecraft.wasm + out/SHA256SUMS
+scripts/check.sh                                # 提交前全套
+```
+
+把 `out/statecraft.wasm` 放进游戏设置目录的 `Bots` 文件夹，遭遇战里就能选到它；评估二进制和对局批次见 P0-TASKS。
+
+## 许可和远端
+
+许可证未定。本仓库暂无远端，以后推到 GitHub，可见性到时候定。`vendor/wasm-sdk` 是 MIT（见其 `LICENSE`）。

@@ -1,0 +1,30 @@
+# PROVENANCE：搬运和 vendored 文件的来源
+
+规则见 AGENTS.md §5。每个从别处拿来的文件一行：新路径 ← 来源，改动摘要。搬运提交的说明里另有
+`Salvaged-From:` / `Vendored-From:` 行。
+
+来源仓库：
+- `statecraft-draft`：`~/workspace/statecraft-draft`（原 `~/workspace/statecraft`，12-14 改名；开发初稿，只读）。
+  参照提交 `118403e`（`118403e2a3513e98404e03233f71aff315399ef2`，分支 `wip/r6-smoke-fixes-2026-12-13`）。
+- `wasm-sdk`：https://github.com/YuriPlanet/wasm-sdk ，提交 `7245c98`（`7245c9837546a6ce2ca43616c44777777214ca40`）。
+
+## Vendored（第三方，原样）
+
+| 新路径 | 来源 | 改动 |
+| --- | --- | --- |
+| `vendor/wasm-sdk/rust/vera20k-sdk/Cargo.toml` | wasm-sdk `7245c98`:`rust/vera20k-sdk/Cargo.toml` | 无 |
+| `vendor/wasm-sdk/rust/vera20k-sdk/src/{client,decide,ini,lib,notify,props,sys,triggers,vars}.rs` | wasm-sdk `7245c98`:`rust/vera20k-sdk/src/` 同名文件 | 无 |
+| `vendor/wasm-sdk/LICENSE` | wasm-sdk `7245c98`:`LICENSE` | 无 |
+
+## 从 statecraft-draft 搬来
+
+| 新路径 | 来源 | 改动 |
+| --- | --- | --- |
+| `Cargo.toml` 的 `[profile.release]` | statecraft-draft `118403e`:`Cargo.toml` 的 `[profile.release]` | 加 `codegen-units = 1`；移到 workspace 根 |
+| `.cargo/config.toml` 的 `[target.wasm32-unknown-unknown]` | statecraft-draft `118403e`:`.cargo/config.toml`（与 wasm-sdk `7245c98`:`examples/rust/*/.cargo/config.toml` 相同） | 去掉 `[build] target`，让 `cargo test` 跑宿主；注释改写 |
+
+## 参考但未拷贝
+
+| 新路径 | 参考 | 说明 |
+| --- | --- | --- |
+| `scripts/check-wasm.py` | vera20k `bbc59d12b3`:`crates/wasm-ext/src/module.rs`（`check`、`SimModuleOn::load`）、`crates/wasm-ext/abi/src/lib.rs`（`IMPORTS`、`Export`）、`src/sim/ext_modules/rules.rs`（`add_bot`）、RFC 0001 §3、§6j、§15.4 | 新写的 Python 检查，只抄了导入函数名表和限额数字 |

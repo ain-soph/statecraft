@@ -1,0 +1,20 @@
+[package]
+name = "statecraft-wasm"
+description = "StateCraft bot: the thin vera:sim@1.0 shell around statecraft-core (statecraft.wasm)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is statecraft.wasm.
+name = "statecraft"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+statecraft-core.workspace = true
+
+# The SDK only links into the wasm build; on the host (`cargo test`) this
+# crate is empty, so the workspace tests run without the engine ABI.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true
