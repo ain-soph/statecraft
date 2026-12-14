@@ -24,6 +24,7 @@
 | `.cargo/config.toml` 的 `[target.wasm32-unknown-unknown]` | statecraft-draft `118403e`:`.cargo/config.toml`（与 wasm-sdk `7245c98`:`examples/rust/*/.cargo/config.toml` 相同） | 去掉 `[build] target`，让 `cargo test` 跑宿主；注释改写 |
 | `crates/core/src/logic.rs` | statecraft-draft `118403e`:`src/logic.rs` | 无（`lib.rs` 加 `pub mod logic;`） |
 | `crates/core/src/banter/logic.rs` | statecraft-draft `118403e`:`src/banter/logic.rs` | 无（新建 `banter/mod.rs`，`lib.rs` 加 `pub mod banter;`） |
+| `crates/core/src/banter/triggers.rs` | statecraft-draft `118403e`:`src/banter/triggers.rs` | 无（`banter/mod.rs` 加 `pub mod triggers;`） |
 
 ## 参考但未拷贝
 
