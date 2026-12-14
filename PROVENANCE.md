@@ -26,6 +26,7 @@
 | `crates/core/src/banter/logic.rs` | statecraft-draft `118403e`:`src/banter/logic.rs` | 无（新建 `banter/mod.rs`，`lib.rs` 加 `pub mod banter;`） |
 | `crates/core/src/banter/triggers.rs` | statecraft-draft `118403e`:`src/banter/triggers.rs` | 无（`banter/mod.rs` 加 `pub mod triggers;`） |
 | `BANTER.md` | statecraft-draft `118403e`:`BANTER.md` | 无（`banter/lines.rs` 的测试读它） |
+| `crates/core/src/banter/lines.rs` | statecraft-draft `118403e`:`src/banter/lines.rs` | `include_str!` 路径 `../../BANTER.md` → `../../../../BANTER.md`；`banter/mod.rs` 加 `pub mod lines;` |
 
 ## 参考但未拷贝
 
