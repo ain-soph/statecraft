@@ -3,6 +3,78 @@
 version = 4
 
 [[package]]
+name = "fault-addmoney"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "fault-ops"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-common"
+version = "0.1.0"
+dependencies = [
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-conn"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "statecraft-core",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-empty"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-ini"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-noop-m15"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-noop-m3"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-noop-m7"
+version = "0.1.0"
+dependencies = [
+ "probe-common",
+ "vera20k-sdk",
+]
+
+[[package]]
 name = "statecraft-core"
 version = "0.1.0"
 

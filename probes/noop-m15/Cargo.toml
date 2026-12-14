@@ -1,0 +1,19 @@
+[package]
+name = "probe-noop-m15"
+description = "P0 probe (W2, T3): claims ControlDomains=15, gives no orders, logs its state every 900 frames"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is noop-m15.wasm (scripts/wasm-install.py turns '_' into '-').
+name = "noop_m15"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true

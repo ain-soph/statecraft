@@ -45,6 +45,29 @@ strip = true
 opt-level = 1
 lto = true
 
+# The probes' debug builds at opt-level 1 keep the formatting code of the
+# bounds-check panics (core::fmt, compiled with reference types), whose
+# call_indirect the engine refuses ("zero byte expected"); at "s" the
+# panic paths fold into the trap and the code goes. Only the probe
+# cdylibs (P0-TASKS W2, W3), which index arrays; statecraft.wasm still
+# loads at opt-level 1 and keeps it. Checked with scripts/check-wasm.py.
+[profile.dev.package.probe-empty]
+opt-level = "s"
+[profile.dev.package.probe-noop-m3]
+opt-level = "s"
+[profile.dev.package.probe-noop-m7]
+opt-level = "s"
+[profile.dev.package.probe-noop-m15]
+opt-level = "s"
+[profile.dev.package.fault-ops]
+opt-level = "s"
+[profile.dev.package.fault-addmoney]
+opt-level = "s"
+[profile.dev.package.probe-ini]
+opt-level = "s"
+[profile.dev.package.probe-conn]
+opt-level = "s"
+
 # Host tests need neither.
 [profile.test]
 opt-level = 0

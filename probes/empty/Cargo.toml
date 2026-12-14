@@ -1,0 +1,19 @@
+[package]
+name = "probe-empty"
+description = "P0 probe (W2, T2): hands every control domain back in on_scenario_start, then does nothing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+# The artifact is empty.wasm (scripts/wasm-install.py turns '_' into '-').
+name = "empty"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+probe-common = { path = "../common" }
+
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vera20k-sdk.workspace = true
