@@ -57,7 +57,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `tok/<词表>` | 词表里的一个词（≤8 字符） | 原样 | 词表最长词 |
 | `list` | 1..=8 个 i32 | 逗号分隔 | 95 |
 
-每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `oc` 155、`cd` 153、`ft` 148。
+每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 153、`ft` 148。
 
 ## 3. 记录
 
@@ -74,7 +74,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `pr` | learn | `op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm` | 交战预测（行动开始时必写；之后的思考可再写）：真接触概率、接触条件下我方损失比例、敌方损失比例、持续帧数，以及规则基线（兰彻斯特）的两个比例 |
 | `ft` | learn | `op:n th:n? g:tok/g v:list` | 预测的决策前特征，每组一行（§6），紧跟同一 `op`、`th`、`t` 的 `pr` |
 | `eo` | core | `eng:n op:n n:n val:u en:n ev:u at:pt? who:hex` | **交战开始**（一个接触窗的第一次接触）：交战号、行动号、我方参与数和值、接触中的敌方数和值、位置、参与者哈希 |
-| `ec` | core | `eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n` | **交战结束**：结束方式、首末接触样本的帧差、接触帧（接触样本数 × 采样间隔）、双方损失（值、数）、开窗后加入的我方单位数 |
+| `ec` | core | `eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n jval:u` | **交战结束**：结束方式、首末接触样本的帧差、接触帧（接触样本数 × 采样间隔）、双方损失（值、数）、开窗后加入的我方单位数和它们的价值（`eo val` + `jval` 是我方损失比例的分母） |
 | `err` | core | `code:tok/code at:tok/erat a:i? b:i?` | bot 自己发现并活下来的错误（命令被拒、读失败、`find` 超预算等）；`a`、`b` 是附带数字（如命令号、句柄低位） |
 | `bud` | core | `kind:tok/kind used:u lim:u task:tok/task n:n` | 预算告警：超软上限 22 万、接近 35 万、宽扫描开始时已用量超线、任务被推迟、一次性预算偏高；`used`/`lim` 是自计量值和比较的门槛，`n` 推迟的任务数 |
 | `gap` | core | `lost:u from:u to:u` | `Writer` 为守每帧上限丢掉的行数和首末帧（§4）；不受类别掩码限制 |
@@ -89,7 +89,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `why` | `goal timeout ratio urgent budget tgone nounits other` |
 | `end`（交战结束） | `gap retr wiped clear opend` |
 | `src` | `rule model clamp off`（§4.3：规则、规则 × 夹紧后的模型修正、修正撞夹紧、模型跳过取规则值） |
-| `g` | `fo fe cr rg df rf ot`（§6） |
+| `g` | `fo fe ho he cr rg df rf ot`（§6） |
 | `what` / `dwhy` | `urg lvl prof aggr share tech expand other` / `threat econ loss gain timer ini other` |
 | `code` / `erat` | `refused invalid notfound readfail oob format invariant other` / `order read find write tick init event log other` |
 | `kind` / `task` | `soft near scan defer init` / `percep infl decide prod ore orders log other` |
@@ -100,18 +100,19 @@ ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` �
 
 - 引擎在两次排空之间保留 **256 行，所有模块共用**（`ext_state::LOG_KEPT`），满了丢最旧的；U1 的 sim-bench 每帧排空一次，
   某帧写满时多打一行 `(the log is full …)`。
-- `Writer::new(mask, cap)` 每帧最多发 `cap` 行（默认 `DEFAULT_LINES_PER_FRAME` = 256/8 = 32：8 个 bot 座位都写满也不溢出）。
-  超出的行不发、不占 `q`，计入待报数；下一次有空位时（下一次 `emit`，或每帧开头调用的 `flush`）先发一行 `gap lost= from= to=`。
-  上限至少 2（留给 `gap` 行）。
-- 所以缺口有三种证据，解析器都报：`gap` 行（bot 自己丢的）、`q` 跳号（发出后被引擎丢的）、sim-bench 的 full 行
-  （本帧可能有模块丢行，不分座位）。
+- `Writer::new(mask, cap)` 每帧最多发 `cap` 行（默认 `DEFAULT_LINES_PER_FRAME` = 31：8 个 bot 座位都写满是 248 行，
+  给其他模块和台词留 8 行）。超出的行不发、不占 `q`，计入待报数；下一次有空位时（下一次 `emit`，或每帧开头调用的 `flush`）
+  先发一行 `gap lost= from= to=`。`cap` 夹在 2（留给 `gap` 行）到 256（`ENGINE_LOG_KEPT`）之间。
+- 所以缺口有三种证据，解析器都报：`gap` 行（bot 自己丢的，区间 `[from, to]`）、`q` 跳号（发出后被引擎丢的，丢失发生在
+  跳号前后两行的 tick 之间，解析器记这个区间）、sim-bench 的 full 行（本帧可能有模块丢行，不分座位）。
+  **局末的丢行检测不出来**：最后一行之后丢的行没有后继行来暴露跳号；sim-bench 若在那一帧写了 full 行则仍可见。
 - 自由文本（台词）也占 256 行的份额，不经 `Writer`，不计入 `cap`；台词本来就限频（BANTER.md）。
 - 显示：引擎每帧把前 8 行（所有模块合计）截到 160 字符（含前缀）显示给玩家；日志文件和 `module_log` 是整行。结构化行
   是诊断输出，发布构建应关掉（`mask=0`，§0.1 问 9），否则会挤占台词的 8 行显示位。
 - op：每次 `log` 引擎收 50 + 行字节数（`log_host_ops`，即每行最多 210）；格式化本身另算指令。`LINE_OPS_ESTIMATE` = 4,000/行
-  是**未实测**的保守估计，调度器按它申报（§2.8 策略 1）；W4 式的微基准实测后替换。按估计，一帧写满 32 行约 13 万 op，
+  是**未实测**的保守估计，调度器按它申报（§2.8 策略 1）；W4 式的微基准实测后替换。按估计，一帧写满 31 行约 12.4 万 op，
   所以常态应远低于上限：`core` 类只在行动和交战的边沿写，`decide`/`learn` 只在思考的那一帧写（一次思考约
-  `tk` + 预筛候选数 + 每个新行动 `oo` + `pr` + 7 行 `ft`）。
+  `tk` + 预筛候选数 + 每个新行动 `oo` + `pr` + 9 行 `ft`）。
 
 ## 5. 交战：定义、去重、和 T9 的计数
 
@@ -121,22 +122,34 @@ ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` �
 1. 每次战术轮对每个运行中的行动采样一次 `contact`：该行动的单位本轮受到敌方伤害，或有敌方对象在其武器射程内。
    `stride` 是距上次采样的帧数。
 2. 无窗时遇到接触 → 开窗，写 `eo`（参与者 = 行动当前的单位，`who` = 它们的 `Who` 哈希）。
-3. 窗内：接触样本累加 `ctc += stride`；没有接触的时间**超过 `cgap` 帧**（默认 `CONTACT_GAP_FRAMES` = 90，写在 `hi` 行）才关窗，
-   写 `ec end=gap`；撤退、全灭、无敌、行动结束时用 `close()` 立即关窗，`end` 分别是 `retr wiped clear opend`。
-4. 关窗后再接触是新的交战（新 `eng` 号）。开窗后加入的单位只计入 `ec join=`，不另开交战；两个行动打同一场仗各算一次
-   （各是一个决策）。
+3. 窗内：接触样本累加 `ctc += stride`；距最后一次接触**超过 `cgap` 帧**（默认 `CONTACT_GAP_FRAMES` = 90，写在 `hi` 行）就关窗，
+   写 `ec end=gap`：没有接触的样本到了这个间隔返回 `Step::Closed`；采样稀疏、下一个样本已经隔了 `cgap` 以上却又有接触时返回
+   `Step::Reopened`（旧窗写 `ec end=gap`，新窗写 `eo`），不会把隔得更久的两段并成一个。撤退、全灭、无敌、行动结束时用
+   `close()` 立即关窗，`end` 分别是 `retr wiped clear opend`。
+4. **以 `retr`、`wiped`、`clear`、`opend` 结束的交战就此结束，之后再接触一律是新的交战**（新 `eng` 号），哪怕只隔了几帧；
+   开窗后加入的单位只计入 `ec join=`/`jval=`，不另开交战；两个行动打同一场仗各算一次（各是一个决策）。
 
 旧计数的毛病（§4.4：StateCraft 进入 `M_ENGAGE` 就加一，无接触的行军超时也算）由此去掉：没有接触就没有 `eo`；
 这类行动以 `oc res=noc`（无接触）或 `oc res=rway`（途中撤退）结束。
 
-解析器的去重（防写入侧出错）：同一座位里，`eo` 的 `(op, who)` 与一个仍开着的交战相同，或在它最后一次接触后 ≤`cgap` 帧内，
-就并入那个交战（计 `eng_dup`）；合并后的结束值是各段之和，`dur` 从第一次开窗算到最后一次接触。
+解析器的去重只防写入侧出错，以上面的写入侧定义为准。同一座位里一条 `eo` 与之前某交战的 `(op, who)` 相同时，只在两种情况下
+并入那个交战（计 `eng_dup`）：(a) 那个交战还开着（两段在时间上重叠：写入侧对同一窗开了两次）；(b) 那个交战以 `end=gap` 结束，
+且新 `eo` 在它最后一次接触后 ≤`cgap` 帧内（写入侧关窗过早）。以 `retr`/`wiped`/`clear`/`opend` 结束的交战之后再接触，不合并。
+合并后的结束值是各段之和（`ctc lo ko lc kc join jval`），`end` 取最后一段的，`dur` 从第一次开窗算到最后一次接触。
+`ec` 的 `op` 与开着的同号交战对不上时，这条 `ec` 记为孤立（`eng_orphan_close`），不关闭那个交战。
 
-`python3 eval/botlog.py summary LOG...` 每个 bot 座位一行（TSV，`--json` 另存），T9 用的列：
+一致性检查：已结束行动（有 `oc`）的交战，解析器数出的个数（`eng_closed`）必须等于这些行动 `oc eng=` 之和（`eng_oc`）；
+不等时 `flags` 带 `eng_mismatch`，`check` 退出码 1（通常说明写入侧对一个窗开了两次 `eo`，或交战号用错）。
+
+`python3 eval/botlog.py summary LOG...` 每个 bot 座位一行（TSV，`--json` 另存）：局末 `bot` 行列出的每个座位都有一行，
+一行日志都没有的座位 `sc1=0`、`flags` 带 `nolog`（不会从表里消失）；日志里有、局末行没有的 launch 座位记作 `L<L>`，带 `no_end_line`。
+T9 用的列：
 
 | 列 | 含义 |
 | --- | --- |
 | `eng` | 真接触交战数（去重后） |
+| `eng_closed` / `eng_oc` | 已结束行动的交战数（解析器）/ 这些行动 `oc eng=` 之和；应相等 |
+| `flags` | `nolog`、`no_end_line`、`eng_mismatch`，没有时 `-` |
 | `eng_dup` / `eng_open` / `eng_orphan_close` | 被并入的重复 `eo` / 局末仍开着的交战 / 没有对应 `eo` 的 `ec` |
 | `noc` / `rway` | 无接触结束的行动 / 途中撤退的行动；其余结果在 `res_*` 列 |
 | `ops` / `ops_open` | 行动数 / 局末未结束的行动 |
@@ -144,20 +157,31 @@ ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` �
 | `bad` / `text` / `sc1` | 不合格式的 `SC1` 行 / 自由文本行 / 合格的结构化行 |
 | `stopped` `stop_tick` `ops_p99` `ops_max` | 取自局末 `bot` 行和 `BOT_OPS` 行（有 `BOT_OPS` 时用它） |
 
-`python3 eval/botlog.py check LOG...` 列出所有不合格行、跳号和 full 行，有不合格行时退出码 1。
+`python3 eval/botlog.py check LOG...` 列出所有不合格行、跳号区间、full 行和 `eng_mismatch`，有不合格行或 `eng_mismatch` 时退出码 1。
 
 ## 6. engagement-predictor 的标签和特征
 
-**标签**（`python3 eval/botlog.py labels LOG... [--horizon 900]`，每个 `pr` 一个 JSON 对象）：取 `pr` 之后
-`LABEL_HORIZON_FRAMES` = 900 帧（§4.4"900 帧看交换"）内开窗的、同一 `op` 的交战（去重后）：
+**标签**（`python3 eval/botlog.py labels LOG... [--horizon 900]`，每个 `pr` 一个 JSON 对象）：标签窗口是
+`[t, t + LABEL_HORIZON_FRAMES]`（900 帧，§4.4"900 帧看交换"）。同一 `op` 的交战（去重后）里，**接触区间**
+`[eo.t, eo.t + ec.dur]`（还开着的：到该座位日志结束）与窗口有重叠的都算，包括 `pr` 写出时已经开着的交战（此时标记
+`open_at_t`，后续思考的 `pr` 就是这种情况）：
 
-- `contact` = 有无这样的交战；`n_eng` = 个数；
-- 有接触时：`lo` = ⌊1000 × Σ`ec.lo` / Σ`eo.val`⌋，`ko` = ⌊1000 × Σ`ec.ko` / Σ`eo.ev`⌋（与 `pr.lo`/`pr.ko` 同为接触条件下的损失比例），
-  `dur` = Σ`ec.dur`，`ctc` = Σ`ec.ctc`；
-- `censored`：窗口超出局末且行动未结束（`run ended`）、有交战没关（`engagement open`）、窗口内有缺口证据（`log gap`）。
+- `contact` = 有无这样的交战；`n_eng` = 个数；`open_at_t` = 其中有在 `t` 之前开窗的。
+- **损失按窗口截断**：每个交战的 `lo`、`ko`、`ctc` 按"接触区间落在窗口内的长度 / 接触区间长度"线性折算（向下取整；
+  长度为 0 的交战整个计入），即假设损失在接触区间内均匀发生；`dur` = 各交战落在窗口内的长度之和。日志只有交战的合计，
+  没有逐帧损失，所以这是近似。
+- 比例：`lo` = ⌊1000 × Σ截断后 `ec.lo` / Σ(`eo.val` + `ec.jval`)⌋，`ko` = ⌊1000 × Σ截断后 `ec.ko` / Σ`eo.ev`⌋（与 `pr.lo`/`pr.ko`
+  同为接触条件下的损失比例）。分母是投入的全部价值，所以写入正确时 `lo` ≤ 1000；`ko` 可能因后到的敌方援军被击毁而超过
+  `ev`。两者都夹到 1000，夹过时 `clamped` = true。
+- `censored`（`why_censored` 列原因）：
+  - `bot stopped` / `run ended`：需要观察到的终点（窗口末，或行动在窗口内结束时的 `oc` 帧）晚于该座位日志的结束点。
+    日志结束点 = 局末帧；bot 停机（局末 `bot … stopped=yes`）时取 `min(stop_tick, 局末帧)`，越过它的窗口记 `bot stopped`。
+    行动没结束、但局在窗口之后才结束，不删失。
+  - `engagement open`：计入的交战里有没关的。
+  - `log gap`：观察区间内有缺口证据（`gap` 行区间、`q` 跳号区间、full 行任一与之重叠）。
   删失样本留给训练端决定取舍，不丢。
-- 每条带同一 `(op, th, t)` 的 `ft` 特征（`feat`，按组）和 `feat_complete`（7 组齐全）。快照分叉的标签（§4.4 三类分叉）
-  在 P1 由场景工具产生，行格式相同。
+- 每条带同一 `(op, th, t)` 的 `ft` 特征（`feat`，按组）和 `feat_complete`（9 组齐全，与写入顺序无关）。快照分叉的标签
+  （§4.4 三类分叉）在 P1 由场景工具产生，行格式相同。
 
 **特征组**（`ft g=`，每组元素顺序固定，见 schema 的 `group` 行）。覆盖 DESIGN §4.2 交战预测器特征表的每一组；
 24 维特征由训练端从这些原始量算出（比例、差值、对数等），日志只记原始量：
@@ -166,11 +190,17 @@ ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` �
 | --- | --- | --- | --- |
 | `fo` 我方兵力 | `at ai aa sg hl hp hpin n`：反甲、反步兵、对空、攻城、治疗各能力类的价值，总血量，**射程内**有效血量，单位数 | 双方兵力 | 价值 = 造价；血量 = Strength 点 |
 | `fe` 敌方兵力 | 同 `fo` | 双方兵力 | 同上 |
-| `cr` 克制与溅射 | `dpo dpe dpoin dpein splo sple dnso dnse`：我→敌、敌→我按对方护甲构成加权的 DPS，射程内的同两项，双方溅射火力占比，双方密集度 | 克制、溅射 | DPS = 每 100 帧伤害；占比千分比；密集度 = 每 3×3 格平均单位数 × 100 |
+| `ho` 我方各类血量 | `at ai aa sg hl`：反甲、反步兵、对空、攻城、治疗各能力类的血量 | 双方兵力（"按能力类聚合的价值和血量"的血量一半） | Strength 点 |
+| `he` 敌方各类血量 | 同 `ho` | 同上 | 同上 |
+| `cr` 克制与溅射 | `dpo dpe dpoin dpein splo sple dnso dnse`：我→敌、敌→我的 DPS，射程内的同两项，双方溅射火力占比，双方密集度 | 克制、溅射 | DPS = 每 100 帧伤害；占比千分比；密集度 = 每 3×3 格平均单位数 × 100 |
 | `rg` 射程 | `r50o r90o r50e r90e inro inre`：双方射程 50/90 分位，双方射程内兵力比例 | 射程 | 射程 lepton（每格 256）；比例千分比 |
 | `df` 固定防御与地形 | `dpg dpa dtg dta choke water land fire`：路径上和目标处的对地/对空防御价值，隘口数，渡水（0/1），登陆（0/1），可达射击格比例 | 固定防御、地形 | 价值；可达射击格千分比 |
 | `rf` 援军 | `ro3 ro6 ro9 re3 re6 re9`：双方 300/600/900 帧内可到达的价值 | 援军 | 价值 |
 | `ot` 其他 | `veto vete mulo mule stale`：双方老兵比例，双方难度倍率，信息陈旧度 | 其他 | 千分比；倍率 ×1000；帧 |
+
+`cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记
+按对方当前护甲构成（各护甲种类的血量占比）加权求和后的一个数，每个方向两项（全部、射程内）。需要矩阵时由能力表和
+`fe`/`he`（或 `fo`/`ho`）的构成在离线重算。
 
 单位一栏是本格式的约定；某项 bot 暂时算不出时写 0 并在提交说明里记下，不改列。改动元素表就是改 schema（§8）。
 
@@ -191,6 +221,7 @@ match win.sample(frame, contact, stride, u32::from(botlog::CONTACT_GAP_FRAMES)) 
         w.emit(frame, &EngOpen { eng, op, n, val, en, ev, at: Some(Cell { x, y }), who }, &mut sink);
     }
     Step::Closed(c) => { /* emit EngClose { dur: c.dur, ctc: c.ctc, end: EngEnd::Gap, .. } */ }
+    Step::Reopened(c) => { /* emit EngClose for c (end=gap), then EngOpen with a new eng id */ }
     Step::Quiet | Step::Continued => {}
 }
 if w.enabled(class::LEARN) { /* 开了才去算特征 */ }
@@ -232,10 +263,10 @@ sc-port 在旧仓库（`statecraft-draft` 分支 `p0/sc-port`），可以用路�
 1. **160 的含义**：P0-TASKS S3 和 DESIGN §0.1 问 9 说 bot `log` "每行上限 160"。`bbc59d12b3` 的引擎实际是：只把**显示给玩家**的
    前 8 行截到 160 字符（含 `文件名 (seat N): ` 前缀），日志文件和 sim-bench 的 `module_log` 不截断（`SimHost::log`、
    `wasm-ext host::log` 只按字节收 op）。本格式按任务要求把**行体**限在 160 字节以内；带前缀后可能超过 160，只影响屏显。
-2. **256 行是全模块共用、两次排空之间的总数**（不是每个 bot 每帧 256）；默认每 bot 每帧 32 行由此而来。
+2. **256 行是全模块共用、两次排空之间的总数**（不是每个 bot 每帧 256）；默认每 bot 每帧 31 行由此而来（8 × 31 = 248，留 8 行给其他模块和台词）。
 3. **"core 里的行格式编码/解析器"**：Rust 侧做了编码和解析；sim-bench 输出的读取和统计放在 `eval/botlog.py`（与 `pair.py`
    同处），因为 T9 的验收在宿主上用 Python 跑。
-4. **24 维特征**：日志记 7 组共 49 个原始量（§6），不是 24 维成品；24 维由训练端从原始量算出，这样改特征工程不用改 bot。
+4. **24 维特征**：日志记 9 组共 59 个原始量（§6），不是 24 维成品；克制矩阵按对方护甲构成压缩成 DPS 标量；24 维由训练端从原始量算出，这样改特征工程不用改 bot。
 5. **格式化 op 未实测**：`LINE_OPS_ESTIMATE` 是估计值，见 §4。
 6. **`pair.py` 未改**：`eval/botlog.py` 复用 `pair.parse_log`（局末行）和 `pair.kv`，没有再写一份；`pair.py` 本身不读 `module_log`
    和 `BOT_OPS`，需要时从 `botlog.read_run` 取。

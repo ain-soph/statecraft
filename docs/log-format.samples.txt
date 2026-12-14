@@ -1,7 +1,7 @@
 # SC1 sample line bodies (docs/log-format.md): every record type at least once.
 # Both parsers round-trip each line byte for byte: crates/core/src/botlog.rs (samples_round_trip)
 # and eval/tests/test_botlog.py. Lines starting with # and empty lines are skipped.
-SC1 hi q=0 t=0 house=3 mask=15 diag=7 cgap=90 cap=32 build=0572e942
+SC1 hi q=0 t=0 house=3 mask=15 diag=7 cgap=90 cap=31 build=0572e942
 SC1 dec q=1 t=1200 what=urg from=0 to=2 why=threat
 SC1 dec q=2 t=1350 what=prof from=- to=1 why=ini
 SC1 tk q=3 t=1500 th=4 cand=11 pre=3 pick=1 keep=2 cost=26400
@@ -12,6 +12,8 @@ SC1 oo q=7 t=1500 op=12 th=4 fam=main tgt=81,64 n=14 val=11200 eta=420
 SC1 pr q=8 t=1500 op=12 th=4 src=model pc=820 lo=310 ko=560 dur=240 blo=350 bko=500
 SC1 ft q=9 t=1500 op=12 th=4 g=fo v=5400,1200,0,2600,0,4100,2900,14
 SC1 ft q=10 t=1500 op=12 th=4 g=fe v=3100,900,800,0,0,3600,1200,11
+SC1 ft q=10 t=1500 op=12 th=4 g=ho v=2400,500,0,1200,0
+SC1 ft q=10 t=1500 op=12 th=4 g=he v=1900,300,1400,0,0
 SC1 ft q=11 t=1500 op=12 th=4 g=cr v=118,74,64,41,150,320,4,6
 SC1 ft q=12 t=1500 op=12 th=4 g=rg v=1536,1792,1280,2048,450,380
 SC1 ft q=13 t=1500 op=12 th=4 g=df v=0,0,1800,600,1,0,0,720
@@ -19,7 +21,7 @@ SC1 ft q=14 t=1500 op=12 th=4 g=rf v=0,1400,2600,800,2200,4100
 SC1 ft q=15 t=1500 op=12 th=4 g=ot v=70,0,1000,1000,45
 SC1 oo q=16 t=1510 op=13 th=- fam=defend tgt=- n=4 val=2400 eta=-
 SC1 eo q=17 t=1935 eng=7 op=12 n=14 val=11200 en=6 ev=4300 at=79,66 who=9f0c11a2
-SC1 ec q=18 t=2190 eng=7 op=12 end=gap dur=150 ctc=135 lo=1800 ko=4200 lc=2 kc=5 join=1
+SC1 ec q=18 t=2190 eng=7 op=12 end=gap dur=150 ctc=135 lo=1800 ko=4200 lc=2 kc=5 join=1 jval=900
 SC1 oc q=19 t=2400 op=12 res=done dur=900 eng=1 ctc=135 lo=1800 ko=5100 lc=2 kc=6 goal=1000 why=goal
 SC1 oc q=20 t=2410 op=13 res=noc dur=900 eng=0 ctc=0 lo=0 ko=0 lc=0 kc=0 goal=- why=timeout
 SC1 oc q=21 t=2500 op=14 res=rway dur=330 eng=0 ctc=0 lo=600 ko=0 lc=1 kc=0 goal=0 why=urgent

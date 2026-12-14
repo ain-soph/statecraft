@@ -78,6 +78,9 @@ class SchemaAndLines(unittest.TestCase):
             ('SC1 ft q=1 t=10 op=1 th=- g=ot v=1,2,3', 'list_len', 3),
             ('SC1 ft q=1 t=10 op=1 th=- g=fo v=1,2,3,4,5,6,7,8,9', 'value', 3),
             ('SC1 gap q=1 t=10 lost=3 from=8 to=9' + ' ' * 160, 'too_long', None),
+            # 120 characters but 180 UTF-8 bytes: too long by bytes, as in Rust (checked before the text).
+            ('SC1 gap q=1 t=10 lost=3 from=8 to=9 ' + '\u00e9' * 84, 'too_long', None),
+            ('SC1 gap q=1 t=10 lost=3 from=8 to=\u00e9', 'text', None),
         ]
         for text, code, at in cases:
             with self.assertRaises(botlog.LineError, msg=text) as cm:
@@ -113,17 +116,35 @@ class Lines:
         self.q = (self.q + 1) % 65536
 
 
+FEATS = {'fo': '1,2,3,4,5,6,7,8', 'fe': '1,2,3,4,5,6,7,8', 'ho': '1,2,3,4,5', 'he': '1,2,3,4,5',
+         'cr': '1,2,3,4,5,6,7,8', 'rg': '1,2,3,4,5,6', 'df': '1,2,3,4,5,6,7,8', 'rf': '1,2,3,4,5,6',
+         'ot': '1,2,3,4,5'}
+
+
+def end_lines(ticks=2000, bots=((1, 2, 'no', '-'),)):
+    """End of a sim-bench run: (seat, launch seat, stopped, stop_tick) per bot."""
+    out = [f'ticks={ticks} total_s=5.84 mean_ms=0.21 p50_ms=0.14 p95_ms=0.67 max_ms=9.12']
+    for seat, launch, stopped, stop_tick in bots:
+        out.append(f'bot seat={seat} house=Computer{seat} launch_seat={launch} file=statecraft.wasm sha256='
+                   + 'ab' * 32 + f' stopped={stopped} stop_tick={stop_tick} frames={ticks} ops_p50=1000'
+                   ' ops_p99=40000 ops_max=120000 domains=0xf domains_seen=0xf reason=-')
+        out.append(f'bot_audit seat={seat} add_money=0 add_money_credits=0 ignore_prerequisites=0'
+                   ' instant_production=0 ignore_prerequisites_end=0 instant_production_end=0x0')
+    out += ['final_hash=d08ee77f783e23f2',
+            'computer Computer1 (computer, VERA AI) defeated=false buildings=3 objects=5 credits=100 spent=200',
+            'computer Computer2 (computer, Original AI) defeated=false buildings=3 objects=5 credits=100 spent=200']
+    return out
+
+
 def game_log():
     """Seat 1 is a bot (launch seat 2) against a Brutal seat 2; ends at tick 2000."""
     b = Lines()
-    b.sc(1, 'hi', 'house=3 mask=15 diag=7 cgap=90 cap=32 build=0572e942')
+    b.sc(1, 'hi', 'house=3 mask=15 diag=7 cgap=90 cap=31 build=0572e942')
     b.raw(1, 'statecraft: seat claimed')
-    feats = {'fo': '1,2,3,4,5,6,7,8', 'fe': '1,2,3,4,5,6,7,8', 'cr': '1,2,3,4,5,6,7,8', 'rg': '1,2,3,4,5,6',
-             'df': '1,2,3,4,5,6,7,8', 'rf': '1,2,3,4,5,6', 'ot': '1,2,3,4,5'}
-    # op 1: main attack; two contact windows; the second eo of the first window is a duplicate.
+    # op 1: main attack, three engagements: retreat at 510 and contact again at 560 is a new one (M1).
     b.sc(100, 'oo', 'op=1 th=1 fam=main tgt=50,50 n=10 val=1000 eta=300')
     b.sc(100, 'pr', 'op=1 th=1 src=rule pc=800 lo=300 ko=500 dur=200 blo=300 bko=500')
-    for g, v in feats.items():
+    for g, v in reversed(list(FEATS.items())):  # any order of the groups is complete
         b.sc(100, 'ft', f'op=1 th=1 g={g} v={v}')
     # op 2: defend, never in contact; op 3: harass, retreats on the way.
     b.sc(200, 'oo', 'op=2 th=- fam=defend tgt=- n=4 val=400 eta=-')
@@ -131,14 +152,13 @@ def game_log():
     b.sc(300, 'oo', 'op=3 th=2 fam=harass tgt=90,10 n=3 val=300 eta=500')
     b.sc(400, 'eo', 'eng=1 op=1 n=10 val=1000 en=5 ev=800 at=60,60 who=aaaa0001')
     b.sc(500, 'oc', 'op=3 res=rway dur=200 eng=0 ctc=0 lo=0 ko=0 lc=0 kc=0 goal=0 why=urgent')
+    b.sc(510, 'ec', 'eng=1 op=1 end=retr dur=100 ctc=90 lo=200 ko=400 lc=2 kc=4 join=0 jval=0')
     b.raw(550, 'SC status f=550 seat=1 en_units=4')  # the reference arm's legacy free-text line
-    # Retreat at 510 (last contact 500), back in contact at 560: within cgap=90, so the same engagement.
-    b.sc(510, 'ec', 'eng=1 op=1 end=retr dur=100 ctc=90 lo=200 ko=400 lc=2 kc=4 join=0')
     b.sc(560, 'eo', 'eng=2 op=1 n=8 val=800 en=2 ev=200 at=61,61 who=aaaa0001')
-    b.sc(700, 'ec', 'eng=2 op=1 end=clear dur=40 ctc=30 lo=100 ko=100 lc=1 kc=1 join=1')
+    b.sc(700, 'ec', 'eng=2 op=1 end=clear dur=40 ctc=30 lo=100 ko=100 lc=1 kc=1 join=1 jval=200')
     b.sc(900, 'eo', 'eng=3 op=1 n=7 val=1000 en=3 ev=200 at=70,70 who=aaaa0001')
-    b.sc(1000, 'ec', 'eng=3 op=1 end=clear dur=0 ctc=15 lo=0 ko=50 lc=0 kc=1 join=0')
-    b.sc(1100, 'oc', 'op=1 res=done dur=1000 eng=2 ctc=135 lo=300 ko=550 lc=3 kc=6 goal=1000 why=goal')
+    b.sc(1000, 'ec', 'eng=3 op=1 end=clear dur=0 ctc=15 lo=0 ko=50 lc=0 kc=1 join=0 jval=0')
+    b.sc(1100, 'oc', 'op=1 res=done dur=1000 eng=3 ctc=135 lo=300 ko=550 lc=3 kc=6 goal=1000 why=goal')
     b.sc(1100, 'oc', 'op=2 res=noc dur=900 eng=0 ctc=0 lo=0 ko=0 lc=0 kc=0 goal=- why=timeout')
     # Log trouble after 1100: a writer gap, a q jump (2 lines lost), a full engine log, a bad line.
     b.sc(1120, 'gap', 'lost=2 from=1119 to=1119')
@@ -153,30 +173,34 @@ def game_log():
     lines = ['loaded XMP08T2.MAP seed 0x00000001 in 0.3s: 5 houses (2 computer), 0 spawned, 34 live objects',
              'module_log tick=1 a map module says hello']
     lines += b.out
-    lines += ['BOT_OPS seat=1 p50=1000 p99=40000 max=120000 max_tick=1234',
-              'ticks=2000 total_s=5.84 mean_ms=0.21 p50_ms=0.14 p95_ms=0.67 max_ms=9.12',
-              'bot seat=1 house=Computer1 launch_seat=2 file=statecraft.wasm sha256=' + 'ab' * 32 +
-              ' stopped=no stop_tick=- frames=2000 ops_p50=1000 ops_p99=40000 ops_max=120000 domains=0xf'
-              ' domains_seen=0xf reason=-',
-              'bot_audit seat=1 add_money=0 add_money_credits=0 ignore_prerequisites=0 instant_production=0'
-              ' ignore_prerequisites_end=0 instant_production_end=0x0',
-              'final_hash=d08ee77f783e23f2',
-              'computer Computer1 (computer, VERA AI) defeated=false buildings=3 objects=5 credits=100 spent=200',
-              'computer Computer2 (computer, Original AI) defeated=false buildings=3 objects=5 credits=100 spent=200']
+    lines += ['BOT_OPS seat=1 p50=1000 p99=40000 max=120000 max_tick=1234']
+    lines += end_lines()
     return '\n'.join(lines) + '\n'
 
 
-class Runs(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.path = os.path.join(self.dir, 'XMP08T2-s1-Russia-A1.txt')
-        with open(self.path, 'w') as f:
-            f.write(game_log())
-        with open(self.path + '.exit', 'w') as f:
-            f.write('0\n')
 
     def tearDown(self):
         shutil.rmtree(self.dir)
+
+    def write(self, text, name='XMP08T2-s1-Russia-A1.txt'):
+        path = os.path.join(self.dir, name)
+        with open(path, 'w') as f:
+            f.write(text)
+        with open(path + '.exit', 'w') as f:
+            f.write('0\n')
+        return path
+
+    def run_of(self, b, **end):
+        return botlog.read_run(self.write('\n'.join(b.out + end_lines(**end)) + '\n'))
+
+
+class Runs(Base):
+    def setUp(self):
+        super().setUp()
+        self.path = self.write(game_log())
 
     def test_end_facts_are_pair_parse_log(self):
         run = botlog.read_run(self.path)
@@ -191,77 +215,57 @@ class Runs(unittest.TestCase):
         self.assertEqual(seat.text, 2)
         self.assertEqual(len(seat.bad), 1)
         self.assertEqual(seat.bad[0][2].code, 'value')
-        self.assertEqual(seat.q_jumps, [(1130, 2)])
+        self.assertEqual(seat.q_jumps, [(1120, 1130, 2)])
         self.assertEqual(run['full'], [1140])
         self.assertEqual(run['modules'], 1)
         self.assertEqual(run['bot_ops'][1]['max'], '120000')
         self.assertEqual(run['last_tick'], 2000)
 
-    def test_engagements_are_deduplicated(self):
+    def test_engagements_follow_the_writer(self):
         seat = botlog.read_run(self.path)['seats'][1]
         engs, dups, orphans = botlog.engagements(seat)
-        self.assertEqual([e['eng'] for e in engs], [1, 3, 4])
-        self.assertEqual((dups, orphans), (1, 0))
-        first = engs[0]['close']
-        self.assertEqual(engs[0]['dups'], 1)
-        self.assertEqual((first['ctc'], first['lo'], first['ko'], first['join']), (120, 300, 500, 1))
-        # From the first open (400) to the last contact (560 + 40).
-        self.assertEqual((first['dur'], first['end']), (200, 'clear'))
-        self.assertEqual(engs[1]['close']['dur'], 0)
-        self.assertIsNone(engs[2]['close'])
-
-    def test_an_eo_while_open_is_a_duplicate(self):
-        seat = botlog.SeatLog(1, 'x.wasm', 2)
-        for i, body in enumerate([
-                'eo q=0 t=100 eng=1 op=5 n=2 val=200 en=1 ev=100 at=- who=00000001',
-                'eo q=1 t=130 eng=2 op=5 n=2 val=200 en=1 ev=100 at=- who=00000001',
-                'eo q=2 t=140 eng=3 op=5 n=1 val=100 en=1 ev=100 at=- who=00000002',
-                'ec q=3 t=300 eng=1 op=5 end=gap dur=90 ctc=60 lo=10 ko=20 lc=0 kc=0 join=0',
-                'ec q=4 t=310 eng=2 op=5 end=gap dur=100 ctc=75 lo=5 ko=5 lc=0 kc=0 join=0',
-                'ec q=5 t=320 eng=9 op=5 end=gap dur=1 ctc=15 lo=0 ko=0 lc=0 kc=0 join=0']):
-            seat.add(100 + i, 'SC1 ' + body, botlog.SCHEMA)
-        engs, dups, orphans = botlog.engagements(seat)
-        self.assertEqual((len(engs), dups, orphans), (2, 1, 1))
-        self.assertEqual((engs[0]['close']['dur'], engs[0]['close']['ctc']), (130, 135))
-        self.assertIsNone(engs[1]['close'])  # who=00000002 is another participant set: its own engagement
+        self.assertEqual([e['eng'] for e in engs], [1, 2, 3, 4])
+        self.assertEqual((dups, orphans), (0, 0))
+        self.assertEqual(engs[1]['close']['jval'], 200)
+        self.assertIsNone(engs[3]['close'])
 
     def test_summary(self):
         (row,) = botlog.summarize(botlog.read_run(self.path))
-        want = {'seat': 1, 'bot': 'statecraft.wasm', 'stopped': 'no', 'sc1': 28, 'text': 2, 'bad': 1, 'ops': 4,
-                'ops_open': 1, 'eng': 3, 'eng_dup': 1, 'eng_open': 1, 'eng_orphan_close': 0, 'noc': 1, 'rway': 1,
-                'res_done': 1, 'gap_lines': 2, 'q_lost': 2, 'log_full': 1, 'err': 1, 'bud': 1, 'pr': 3,
-                'ops_max': '120000'}
+        want = {'seat': 1, 'bot': 'statecraft.wasm', 'stopped': 'no', 'sc1': 30, 'text': 2, 'bad': 1, 'ops': 4,
+                'ops_open': 1, 'eng': 4, 'eng_closed': 3, 'eng_oc': 3, 'eng_dup': 0, 'eng_open': 1,
+                'eng_orphan_close': 0, 'noc': 1, 'rway': 1, 'res_done': 1, 'gap_lines': 2, 'q_lost': 2,
+                'log_full': 1, 'err': 1, 'bud': 1, 'pr': 3, 'ops_max': '120000', 'flags': '-'}
         self.assertEqual({k: row[k] for k in want}, want)
 
     def test_labels(self):
         labs = botlog.labels(botlog.read_run(self.path))
         self.assertEqual([(l['op'], l['t']) for l in labs], [(1, 100), (2, 200), (4, 1200)])
         one, two, four = labs
-        self.assertEqual(dict(one['label']), {'contact': 1, 'n_eng': 2, 'lo': 150, 'ko': 550, 'dur': 200,
-                                              'ctc': 135})
+        # Own: (200 + 100 + 0) / (1000 + 800 + 200 + 1000); enemy: (400 + 100 + 50) / (800 + 200 + 200).
+        self.assertEqual(dict(one['label']), {'contact': 1, 'n_eng': 3, 'open_at_t': False, 'lo': 100,
+                                              'ko': 458, 'clamped': False, 'dur': 140, 'ctc': 135})
         self.assertFalse(one['censored'])
         self.assertTrue(one['feat_complete'])
         self.assertEqual(one['pred']['pc'], 800)
-        self.assertEqual(dict(two['label']), {'contact': 0, 'n_eng': 0})
+        self.assertEqual(dict(two['label']), {'contact': 0, 'n_eng': 0, 'open_at_t': False})
         self.assertFalse(two['censored'])
         self.assertFalse(two['feat_complete'])
         self.assertTrue(four['censored'])
         self.assertEqual(four['why_censored'], ['run ended', 'engagement open'])
-        # A window holding a log loss is censored.
-        self.assertEqual(botlog.labels(botlog.read_run(self.path), horizon=950)[1]['why_censored'], ['log gap'])
 
     def test_cli(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(botlog.main(['summary', self.path, '--json', os.path.join(self.dir, 's.json')]), 0)
         head, row = buf.getvalue().splitlines()
-        self.assertEqual(dict(zip(head.split('\t'), row.split('\t')))['eng'], '3')
+        self.assertEqual(dict(zip(head.split('\t'), row.split('\t')))['eng'], '4')
         with open(os.path.join(self.dir, 's.json')) as f:
-            self.assertEqual(json.load(f)[0]['eng_dup'], 1)
+            self.assertEqual(json.load(f)[0]['eng_dup'], 0)
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(botlog.main(['check', self.path]), 1)
         self.assertIn('1 invalid SC1 line', buf.getvalue())
+        self.assertIn('ticks 1120..1130 seat=1: 2 line(s) lost (q jump)', buf.getvalue())
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(botlog.main(['labels', self.path]), 0)
@@ -271,6 +275,170 @@ class Runs(unittest.TestCase):
         run = botlog.read_run(os.path.join(self.dir, 'nope.txt'))
         self.assertEqual(run['seats'], {})
         self.assertEqual(botlog.summarize(run), [])
+
+
+def op1(b, t=100, pr=True):
+    b.sc(t, 'oo', 'op=1 th=1 fam=main tgt=- n=5 val=500 eta=-')
+    if pr:
+        b.sc(t, 'pr', 'op=1 th=1 src=rule pc=500 lo=100 ko=100 dur=100 blo=100 bko=100')
+
+
+class Regressions(Base):
+    """One case per review item (M1-M6, L1, L4) and per gap evidence."""
+
+    def labels_of(self, b, **end):
+        return botlog.labels(self.run_of(b, **end))
+
+    # M1: the writer's definition rules; the parser merges only gap-ended or overlapping windows.
+    def test_m1_contact_after_clear_or_retreat_is_a_new_engagement(self):
+        for end in ('clear', 'retr', 'wiped', 'opend'):
+            b = Lines()
+            op1(b, pr=False)
+            b.sc(200, 'eo', 'eng=1 op=1 n=5 val=500 en=2 ev=200 at=- who=0000abcd')
+            b.sc(260, 'ec', f'eng=1 op=1 end={end} dur=60 ctc=75 lo=0 ko=200 lc=0 kc=2 join=0 jval=0')
+            b.sc(290, 'eo', 'eng=2 op=1 n=5 val=500 en=3 ev=300 at=- who=0000abcd')
+            b.sc(400, 'ec', 'eng=2 op=1 end=gap dur=15 ctc=30 lo=100 ko=0 lc=1 kc=0 join=0 jval=0')
+            b.sc(500, 'oc', 'op=1 res=done dur=400 eng=2 ctc=105 lo=100 ko=200 lc=1 kc=2 goal=- why=goal')
+            (row,) = botlog.summarize(self.run_of(b))
+            self.assertEqual((row['eng'], row['eng_dup'], row['flags']), (2, 0, '-'), end)
+
+    def test_m1_reopen_within_cgap_after_a_gap_close_is_merged(self):
+        b = Lines()
+        op1(b, pr=False)
+        b.sc(200, 'eo', 'eng=1 op=1 n=5 val=500 en=2 ev=200 at=- who=0000abcd')
+        b.sc(260, 'ec', 'eng=1 op=1 end=gap dur=10 ctc=15 lo=0 ko=200 lc=0 kc=2 join=0 jval=0')
+        b.sc(300, 'eo', 'eng=2 op=1 n=5 val=500 en=3 ev=300 at=- who=0000abcd')  # 90 after 210: merged
+        b.sc(450, 'ec', 'eng=2 op=1 end=clear dur=30 ctc=45 lo=100 ko=0 lc=1 kc=0 join=1 jval=50')
+        b.sc(500, 'oc', 'op=1 res=done dur=400 eng=2 ctc=60 lo=100 ko=200 lc=1 kc=2 goal=- why=goal')
+        run = self.run_of(b)
+        engs, dups, _ = botlog.engagements(run['seats'][1])
+        self.assertEqual((len(engs), dups), (1, 1))
+        c = engs[0]['close']
+        self.assertEqual((c['end'], c['dur'], c['ctc'], c['lo'], c['jval']), ('clear', 130, 60, 100, 50))
+        # The bot counted 2, the parser 1: the summary flags it and check fails.
+        (row,) = botlog.summarize(run)
+        self.assertEqual((row['eng_closed'], row['eng_oc'], row['flags']), (1, 2, 'eng_mismatch'))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(botlog.main(['check', run['path']]), 1)
+        self.assertIn('eng_mismatch', buf.getvalue())
+
+    def test_m1_overlapping_open_windows_are_merged(self):
+        seat = botlog.SeatLog(1, 'x.wasm', 2)
+        for i, body in enumerate([
+                'eo q=0 t=100 eng=1 op=5 n=2 val=200 en=1 ev=100 at=- who=00000001',
+                'eo q=1 t=130 eng=2 op=5 n=2 val=200 en=1 ev=100 at=- who=00000001',
+                'eo q=2 t=140 eng=3 op=5 n=1 val=100 en=1 ev=100 at=- who=00000002',
+                'ec q=3 t=300 eng=1 op=5 end=gap dur=90 ctc=60 lo=10 ko=20 lc=0 kc=0 join=0 jval=0',
+                'ec q=4 t=310 eng=2 op=5 end=gap dur=100 ctc=75 lo=5 ko=5 lc=0 kc=0 join=0 jval=0',
+                'ec q=5 t=320 eng=9 op=5 end=gap dur=1 ctc=15 lo=0 ko=0 lc=0 kc=0 join=0 jval=0']):
+            seat.add(100 + i, 'SC1 ' + body, botlog.SCHEMA)
+        engs, dups, orphans = botlog.engagements(seat)
+        self.assertEqual((len(engs), dups, orphans), (2, 1, 1))
+        self.assertEqual((engs[0]['close']['dur'], engs[0]['close']['ctc']), (130, 135))
+        self.assertIsNone(engs[1]['close'])  # who=00000002 is another participant set: its own engagement
+
+    def test_l4_ec_of_another_op_does_not_close(self):
+        seat = botlog.SeatLog(1, 'x.wasm', 2)
+        for i, body in enumerate([
+                'eo q=0 t=100 eng=1 op=5 n=2 val=200 en=1 ev=100 at=- who=00000001',
+                'ec q=1 t=300 eng=1 op=6 end=gap dur=90 ctc=60 lo=10 ko=20 lc=0 kc=0 join=0 jval=0',
+                'ec q=2 t=310 eng=1 op=5 end=gap dur=90 ctc=60 lo=10 ko=20 lc=0 kc=0 join=0 jval=0']):
+            seat.add(100 + i, 'SC1 ' + body, botlog.SCHEMA)
+        engs, dups, orphans = botlog.engagements(seat)
+        self.assertEqual(orphans, 1)
+        self.assertEqual(engs[0]['close'].t, 310)
+
+    # M2: every bot seat of the end lines has a row.
+    def test_m2_bot_seat_without_lines_has_a_row(self):
+        b = Lines()
+        op1(b, pr=False)
+        rows = botlog.summarize(self.run_of(b, bots=((1, 2, 'no', '-'), (2, 3, 'yes', '40'))))
+        self.assertEqual([(r['seat'], r['sc1'], r['flags']) for r in rows], [(1, 1, '-'), (2, 0, 'nolog')])
+        self.assertEqual(rows[1]['launch_seat'], 3)
+
+    # M3: a prediction made while an engagement is open.
+    def test_m3_engagement_open_at_prediction_time(self):
+        b = Lines()
+        op1(b)
+        b.sc(200, 'eo', 'eng=1 op=1 n=5 val=500 en=2 ev=200 at=- who=0000abcd')
+        b.sc(300, 'pr', 'op=1 th=2 src=rule pc=900 lo=100 ko=100 dur=100 blo=100 bko=100')
+        b.sc(1500, 'ec', 'eng=1 op=1 end=wiped dur=1300 ctc=1300 lo=500 ko=130 lc=5 kc=1 join=0 jval=0')
+        b.sc(1500, 'oc', 'op=1 res=wiped dur=1400 eng=1 ctc=1300 lo=500 ko=100 lc=5 kc=1 goal=0 why=other')
+        first, second = self.labels_of(b, ticks=6000)
+        # [100, 1000] holds 800 of the 1300 contact frames [200, 1500].
+        self.assertEqual(dict(first['label']), {'contact': 1, 'n_eng': 1, 'open_at_t': False, 'lo': 614,
+                                                'ko': 400, 'clamped': False, 'dur': 800, 'ctc': 800})
+        # [300, 1200] holds 900 of them, and the engagement was already open at 300.
+        self.assertEqual(dict(second['label']), {'contact': 1, 'n_eng': 1, 'open_at_t': True, 'lo': 692,
+                                                 'ko': 450, 'clamped': False, 'dur': 900, 'ctc': 900})
+        self.assertFalse(second['censored'])
+
+    def test_l1_join_value_in_the_denominator_and_clamp(self):
+        b = Lines()
+        op1(b)
+        b.sc(200, 'eo', 'eng=1 op=1 n=5 val=500 en=2 ev=200 at=- who=0000abcd')
+        b.sc(300, 'ec', 'eng=1 op=1 end=wiped dur=100 ctc=100 lo=1000 ko=900 lc=9 kc=3 join=4 jval=500')
+        b.sc(300, 'oc', 'op=1 res=wiped dur=200 eng=1 ctc=100 lo=1000 ko=900 lc=9 kc=3 goal=0 why=other')
+        (lab,) = self.labels_of(b)
+        self.assertEqual((lab['label']['lo'], lab['label']['ko'], lab['label']['clamped']), (1000, 1000, True))
+
+    # M4: a stopped bot's log ends at stop_tick.
+    def test_m4_bot_stopped_censors_windows_past_the_stop(self):
+        b = Lines()
+        op1(b, t=800)
+        (lab,) = self.labels_of(b, ticks=6000, bots=((1, 2, 'yes', '1000'),))
+        self.assertTrue(lab['censored'])
+        self.assertEqual(lab['why_censored'], ['bot stopped'])
+        (lab,) = self.labels_of(b, ticks=6000, bots=((1, 2, 'yes', '1700'),))
+        self.assertFalse(lab['censored'])
+
+    def test_open_operation_with_the_run_ending_after_the_window(self):
+        b = Lines()
+        op1(b)
+        (lab,) = self.labels_of(b, ticks=1000)
+        self.assertEqual((lab['label']['contact'], lab['censored']), (0, False))
+        (lab,) = self.labels_of(b, ticks=999)
+        self.assertEqual(lab['why_censored'], ['run ended'])
+
+    # Gap evidence, one at a time.
+    def test_gap_line_censors(self):
+        b = Lines()
+        op1(b)
+        b.sc(700, 'gap', 'lost=3 from=650 to=650')
+        (lab,) = self.labels_of(b)
+        self.assertEqual(lab['why_censored'], ['log gap'])
+
+    def test_q_jump_censors(self):
+        b = Lines()
+        op1(b)
+        b.sc(600, 'err', 'code=other at=tick a=- b=-', skip=1)
+        (lab,) = self.labels_of(b)
+        self.assertEqual(lab['why_censored'], ['log gap'])
+
+    def test_m5_q_jump_reaching_into_the_window_censors(self):
+        # The lines lost fall between 100 and 1200; the line after the loss is past the window [100, 1000].
+        b = Lines()
+        op1(b)
+        b.sc(1200, 'oc', 'op=1 res=done dur=1100 eng=1 ctc=100 lo=0 ko=0 lc=0 kc=0 goal=- why=goal', skip=2)
+        run = self.run_of(b)
+        self.assertEqual(run['seats'][1].q_jumps, [(100, 1200, 2)])
+        (lab,) = botlog.labels(run)
+        self.assertEqual(lab['why_censored'], ['log gap'])
+        # A jump wholly after the window does not.
+        b = Lines()
+        op1(b)
+        b.sc(1100, 'err', 'code=other at=tick a=- b=-')
+        b.sc(1200, 'err', 'code=other at=tick a=- b=-', skip=2)
+        (lab,) = self.labels_of(b)
+        self.assertFalse(lab['censored'])
+
+    def test_full_marker_censors(self):
+        b = Lines()
+        op1(b)
+        b.out.append('module_log tick=500 (the log is full: older lines of this frame may be lost)')
+        (lab,) = self.labels_of(b)
+        self.assertEqual(lab['why_censored'], ['log gap'])
 
 
 if __name__ == '__main__':

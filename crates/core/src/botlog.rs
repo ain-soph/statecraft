@@ -32,8 +32,9 @@ pub const LIST_MAX: usize = 8;
 /// (vera20k `ext_state::LOG_KEPT`); past it the oldest are dropped.
 pub const ENGINE_LOG_KEPT: u16 = 256;
 /// Default structured lines a bot writes per frame: the engine's 256 kept
-/// lines shared by up to eight bot seats.
-pub const DEFAULT_LINES_PER_FRAME: u16 = ENGINE_LOG_KEPT / 8;
+/// lines shared by up to eight bot seats, with 8 left for other modules and
+/// free text (8 x 31 = 248).
+pub const DEFAULT_LINES_PER_FRAME: u16 = 31;
 /// Default frames without contact that close an engagement's window.
 pub const CONTACT_GAP_FRAMES: u16 = 90;
 /// Frames after a prediction in which its labels are taken (DESIGN 4.4:
@@ -583,7 +584,12 @@ vocab! {
         Fo = "fo",
         /// Enemy force.
         Fe = "fe",
-        /// Counters and splash.
+        /// Own hit points by capability class.
+        Ho = "ho",
+        /// Enemy hit points by capability class.
+        He = "he",
+        /// Counters (compressed: DPS weighted by the other side's armour
+        /// mix) and splash.
         Cr = "cr",
         /// Range.
         Rg = "rg",
@@ -597,9 +603,11 @@ vocab! {
 }
 
 /// Elements of each feature group, in [`FeatGroup`] order.
-pub const FEAT_ELEMENTS: [&[&str]; 7] = [
+pub const FEAT_ELEMENTS: [&[&str]; 9] = [
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
+    &["at", "ai", "aa", "sg", "hl"],
+    &["at", "ai", "aa", "sg", "hl"],
     &[
         "dpo", "dpe", "dpoin", "dpein", "splo", "sple", "dnso", "dnse",
     ],
@@ -891,6 +899,9 @@ record! {
     kc: u16,
     /// Own units that joined after the open.
     join: u16,
+    /// Their value (credits): with `eo val=` the denominator of the own
+    /// loss ratio.
+    jval: u32,
 }
 
 record! {
@@ -1312,11 +1323,18 @@ pub struct Writer {
 
 impl Writer {
     /// A writer sending classes `mask` (see [`class`]), at most `cap` lines
-    /// a frame (at least 2: room for a `gap` line and one more).
+    /// a frame, clamped to 2 (room for a `gap` line and one more) ..=
+    /// [`ENGINE_LOG_KEPT`].
     pub const fn new(mask: u8, cap: u16) -> Self {
         Self {
             mask,
-            cap: if cap < 2 { 2 } else { cap },
+            cap: if cap < 2 {
+                2
+            } else if cap > ENGINE_LOG_KEPT {
+                ENGINE_LOG_KEPT
+            } else {
+                cap
+            },
             q: 0,
             frame: 0,
             used: 0,
@@ -1444,6 +1462,10 @@ pub enum Step {
     Continued,
     /// The window closed: log `ec` with these.
     Closed(Closed),
+    /// Contact again, but more than `gap` frames after the last contact
+    /// (sparse samples): the old window closed (log its `ec`) and a new one
+    /// opened at this sample (log `eo`).
+    Reopened(Closed),
 }
 
 /// A closed window's times.
@@ -1453,15 +1475,18 @@ pub struct Closed {
     pub opened: u32,
     /// Frame of the last contact sample.
     pub last: u32,
-    /// `last - opened`.
+    /// `last - opened` (0 if that would be negative).
     pub dur: u32,
     /// Contact samples times their strides.
     pub ctc: u32,
 }
 
 /// One operation's contact window (the engagement de-duplication rule,
-/// DESIGN 4.4): an engagement is one operation's continuous contact, and
-/// samples without contact shorter than `gap` frames do not split it.
+/// DESIGN 4.4): an engagement is one operation's continuous contact; a
+/// break of at most `gap` frames since the last contact does not split it,
+/// a longer one does, whether the next sample has contact or not. A window
+/// closed by [`ContactWindow::close`] (retreat, wipe-out, no enemy left,
+/// operation end) is over: the next contact opens a new engagement.
 /// Sample once per tactics pass with whether any of the operation's units
 /// is in contact (it took damage from, or has an enemy object within
 /// weapon range of, one of them).
@@ -1504,6 +1529,21 @@ impl ContactWindow {
                 };
                 Step::Opened
             }
+            (true, true) if frame.saturating_sub(self.last) > gap => {
+                let old = self.close();
+                *self = Self {
+                    open: true,
+                    opened: frame,
+                    last: frame,
+                    ctc: stride,
+                };
+                Step::Reopened(old.unwrap_or(Closed {
+                    opened: frame,
+                    last: frame,
+                    dur: 0,
+                    ctc: 0,
+                }))
+            }
             (true, true) => {
                 self.last = frame;
                 self.ctc = self.ctc.saturating_add(stride);
@@ -1530,7 +1570,7 @@ impl ContactWindow {
         Some(Closed {
             opened: self.opened,
             last: self.last,
-            dur: self.last - self.opened,
+            dur: self.last.saturating_sub(self.opened),
             ctc: self.ctc,
         })
     }
@@ -1679,6 +1719,7 @@ mod tests {
             lc: 2,
             kc: 5,
             join: 1,
+            jval: 900,
         }
     }
 
@@ -1686,7 +1727,7 @@ mod tests {
     fn records_format_in_schema_order() {
         assert_eq!(
             line(12, 3000, &eng_close()),
-            "SC1 ec q=12 t=3000 eng=7 op=3 end=gap dur=240 ctc=195 lo=1800 ko=4200 lc=2 kc=5 join=1"
+            "SC1 ec q=12 t=3000 eng=7 op=3 end=gap dur=240 ctc=195 lo=1800 ko=4200 lc=2 kc=5 join=1 jval=900"
         );
         let cand = Candidate {
             th: 4,
@@ -1878,6 +1919,9 @@ mod tests {
             FeatGroup::Ot.elements(),
             &["veto", "vete", "mulo", "mule", "stale"]
         );
+        // ho/he: hit points of the five capability classes of fo/fe.
+        assert_eq!(FeatGroup::Ho.elements(), &FeatGroup::Fo.elements()[..5]);
+        assert_eq!(FeatGroup::He.elements(), FeatGroup::Ho.elements());
     }
 
     fn collect(writer: &mut Writer, frame: u32, out: &mut Vec<String>) -> Emit {
@@ -1960,9 +2004,24 @@ mod tests {
     }
 
     #[test]
+    fn writer_sequence_wraps_at_65536() {
+        let mut w = Writer::new(class::ALL, DEFAULT_LINES_PER_FRAME);
+        let mut last = String::new();
+        for i in 0..65537u32 {
+            assert_eq!(
+                w.emit(i / 16, &eng_close(), &mut |s| last = s.to_owned()),
+                Emit::Sent
+            );
+        }
+        assert!(last.starts_with("SC1 ec q=0 t=4096 "), "{last}");
+    }
+
+    #[test]
     fn writer_cap_has_room_for_a_gap() {
         assert_eq!(Writer::new(class::ALL, 0).cap(), 2);
-        assert_eq!(Writer::new(class::ALL, DEFAULT_LINES_PER_FRAME).cap(), 32);
+        assert_eq!(Writer::new(class::ALL, DEFAULT_LINES_PER_FRAME).cap(), 31);
+        assert_eq!(Writer::new(class::ALL, 1000).cap(), ENGINE_LOG_KEPT);
+        const { assert!(DEFAULT_LINES_PER_FRAME * 8 < ENGINE_LOG_KEPT) };
     }
 
     #[test]
@@ -1972,16 +2031,16 @@ mod tests {
         assert_eq!(w.sample(115, true, 15, 90), Step::Opened);
         assert_eq!(w.opened(), Some(115));
         assert_eq!(w.sample(130, true, 15, 90), Step::Continued);
-        // 90 frames without contact keep the window (the gap must be passed).
-        assert_eq!(w.sample(220, false, 15, 90), Step::Quiet);
-        assert_eq!(w.sample(235, true, 15, 90), Step::Continued);
-        assert_eq!(w.sample(250, false, 15, 90), Step::Quiet);
+        // Up to 90 frames without contact keep the window (the gap must be passed).
+        assert_eq!(w.sample(205, false, 15, 90), Step::Quiet);
+        assert_eq!(w.sample(220, true, 15, 90), Step::Continued);
+        assert_eq!(w.sample(235, false, 15, 90), Step::Quiet);
         assert_eq!(
-            w.sample(326, false, 15, 90),
+            w.sample(311, false, 15, 90),
             Step::Closed(Closed {
                 opened: 115,
-                last: 235,
-                dur: 120,
+                last: 220,
+                dur: 105,
                 ctc: 45
             })
         );
@@ -1998,6 +2057,36 @@ mod tests {
             })
         );
         assert_eq!(w.close(), None);
+    }
+
+    #[test]
+    fn contact_after_a_longer_break_is_a_new_window() {
+        // Sparse samples: no sample without contact in between, but the
+        // break (104 frames) is longer than the gap.
+        let mut w = ContactWindow::new();
+        assert_eq!(w.sample(100, true, 15, 90), Step::Opened);
+        assert_eq!(w.sample(115, true, 15, 90), Step::Continued);
+        assert_eq!(
+            w.sample(219, true, 104, 90),
+            Step::Reopened(Closed {
+                opened: 100,
+                last: 115,
+                dur: 15,
+                ctc: 30
+            })
+        );
+        assert_eq!(w.opened(), Some(219));
+        // Exactly the gap still continues.
+        assert_eq!(w.sample(309, true, 90, 90), Step::Continued);
+        assert_eq!(
+            w.close(),
+            Some(Closed {
+                opened: 219,
+                last: 309,
+                dur: 90,
+                ctc: 194
+            })
+        );
     }
 
     #[test]

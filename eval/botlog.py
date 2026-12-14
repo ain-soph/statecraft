@@ -165,7 +165,7 @@ def _list_len_ok(tag, f, schema):
 
 def parse_body(body, schema=SCHEMA):
     """The Rec of a line body (without the engine's prefix); LineError if it is not canonical SC1."""
-    if len(body) > schema.max_line:
+    if len(body.encode('utf-8', 'surrogatepass')) > schema.max_line:  # bytes, as the Rust parser counts
         raise LineError('too_long')
     if any(not (0x20 <= ord(c) < 0x7f) for c in body):
         raise LineError('text')
@@ -258,10 +258,13 @@ class SeatLog:
         self.ticks = []      # module_log tick of each Rec
         self.text = 0        # other lines of this bot (banter, legacy `SC ...` lines)
         self.bad = []        # (tick, body, LineError)
-        self.q_jumps = []    # (tick, lines missing before this one)
+        self.q_jumps = []    # (tick of the line before, tick of this line, lines missing in between)
+        self.nolog = True    # no line at all from this seat
         self._q = None
+        self._tick = 0
 
     def add(self, tick, body, schema):
+        self.nolog = False
         if not is_sc1(body, schema):
             self.text += 1
             return
@@ -272,8 +275,9 @@ class SeatLog:
             return
         expect = 0 if self._q is None else (self._q + 1) % 65536
         if rec.q != expect:
-            self.q_jumps.append((tick, (rec.q - expect) % 65536))
+            self.q_jumps.append((self._tick, tick, (rec.q - expect) % 65536))
         self._q = rec.q
+        self._tick = tick
         self.recs.append(rec)
         self.ticks.append(tick)
 
@@ -281,14 +285,17 @@ class SeatLog:
 def read_run(path, schema=SCHEMA):
     """One sim-bench output: {'path', 'end' (pair.parse_log), 'seats' {key: SeatLog}, 'full' [ticks],
     'modules' (non-bot module lines), 'bot_ops' {seat: dict}, 'last_tick'}. A seat's key is its --bot seat
-    number (int) when the end lines map its launch seat, else 'L<launch seat>'."""
+    number (int) when the end lines map its launch seat, else 'L<launch seat>'. Every seat with a `bot` end
+    line has a SeatLog, with or without lines (`nolog`)."""
     end = pair.parse_log(path)
     by_launch = {}
-    for seat, d in end['bots'].items():
-        if str(d.get('launch_seat', '')).isdigit():
-            by_launch[int(d['launch_seat'])] = int(seat)
     run = {'path': path, 'end': end, 'seats': OrderedDict(), 'full': [], 'modules': 0, 'bot_ops': {},
            'last_tick': end['ticks']}
+    for seat, d in sorted(end['bots'].items(), key=lambda kv_: int(kv_[0])):
+        launch = int(d['launch_seat']) if str(d.get('launch_seat', '')).isdigit() else None
+        if launch is not None:
+            by_launch[launch] = int(seat)
+        run['seats'][int(seat)] = SeatLog(int(seat), d.get('file', '-'), launch)
     last = 0
     if end['missing']:
         return run
@@ -329,12 +336,17 @@ def _cgap(seat, schema):
 
 
 def engagements(seat, schema=SCHEMA):
-    """The seat's engagements after de-duplication (operation + participants + continuous contact window,
-    docs/log-format.md §5): a list of dicts {eng, op, who, open (Rec), close (Rec or None while open), dups},
-    the number of `eo` lines merged as duplicates, and the number of `ec` lines without an open `eo`.
-    An `eo` with the (op, who) of an engagement still open, or opened at most `cgap` frames (the `hi` line's,
-    else the schema's) after its last contact, continues that engagement; the merged close sums the parts'
-    contact frames, losses, kills and joins and runs `dur` from the first open to the last contact."""
+    """The seat's engagements after the parser's de-duplication (docs/log-format.md §5): a list of dicts
+    {eng, op, who, open (Rec), close (Rec, None while open), dups}, the number of `eo` lines merged as duplicates,
+    and the number of `ec` lines without an open `eo` of the same operation.
+
+    The writer's definition rules: an engagement that ended `retr`, `wiped`, `clear` or `opend` is over, and a
+    later contact is a new engagement. The parser merges an `eo` into an earlier engagement with the same
+    (op, who) only when (a) that engagement is still open (overlapping windows: the writer opened twice), or
+    (b) it ended `end=gap` and the new `eo` comes at most `cgap` frames (the `hi` line's, else the schema's)
+    after its last contact (the writer closed too early). The merged close sums the parts' contact frames,
+    losses, kills, joins and join values, takes the last part's `end`, and runs `dur` from the first open to
+    the last contact."""
     cgap = _cgap(seat, schema)
     out, by_id, by_key = [], {}, {}
     dups = orphans = 0
@@ -342,7 +354,8 @@ def engagements(seat, schema=SCHEMA):
         if rec.tag == 'eo':
             key = (rec['op'], rec['who'])
             prev = by_key.get(key)
-            if prev is not None and (prev['pending'] > 0 or rec.t - prev['last'] <= cgap):
+            if prev is not None and (prev['pending'] > 0 or (
+                    prev['parts'] and prev['parts'][-1]['end'] == 'gap' and rec.t - prev['last'] <= cgap)):
                 prev['dups'] += 1
                 prev['pending'] += 1
                 dups += 1
@@ -354,10 +367,11 @@ def engagements(seat, schema=SCHEMA):
             by_id[rec['eng']] = (e, rec.t)
             by_key[key] = e
         elif rec.tag == 'ec':
-            entry = by_id.pop(rec['eng'], None)
+            entry = by_id.get(rec['eng'])
             if entry is None or entry[0]['op'] != rec['op']:
                 orphans += 1
                 continue
+            del by_id[rec['eng']]
             e, seg_t = entry
             e['parts'].append(rec)
             e['pending'] -= 1
@@ -368,7 +382,7 @@ def engagements(seat, schema=SCHEMA):
         last = e['parts'][-1]
         f = OrderedDict([('eng', e['eng']), ('op', e['op']), ('end', last['end']),
                          ('dur', e['last'] - e['open'].t)])
-        for k in ('ctc', 'lo', 'ko', 'lc', 'kc', 'join'):
+        for k in ('ctc', 'lo', 'ko', 'lc', 'kc', 'join', 'jval'):
             f[k] = sum(p[k] for p in e['parts'])
         e['close'] = Rec('ec', last.q, last.t, f)
     return out, dups, orphans
@@ -384,44 +398,71 @@ def operations(seat):
     return ops
 
 
+def log_end(run, key):
+    """(last frame the seat's log covers, whether the bot stopped before the run's end): min(stop_tick,
+    last tick) for a bot whose end line says stopped=yes."""
+    end = run['last_tick']
+    bot = run['end']['bots'].get(str(key), {})
+    if bot.get('stopped') in pair.YES and str(bot.get('stop_tick', '')).isdigit():
+        stop = int(bot['stop_tick'])
+        if stop < end:
+            return stop, True
+    return end, False
+
+
 def summarize(run, schema=SCHEMA):
-    """One dict per bot seat (T9 counts and log health)."""
+    """One dict per bot seat (T9 counts and log health). `flags`: nolog (a bot seat without any line),
+    no_end_line (lines of a launch seat no `bot` end line names), eng_mismatch (the engagements of the closed
+    operations differ from the sum of their `oc eng=`)."""
     rows = []
     for key, seat in run['seats'].items():
         bot = run['end']['bots'].get(str(key), {})
         engs, dups, orphans = engagements(seat, schema)
         ops = operations(seat)
-        res = Counter(o['close']['res'] for o in ops.values() if o['close'] is not None)
+        closed = {op for op, o in ops.items() if o['close'] is not None}
+        eng_oc = sum(ops[op]['close']['eng'] for op in closed)
+        eng_closed = sum(1 for e in engs if e['op'] in closed)
+        res = Counter(ops[op]['close']['res'] for op in closed)
         tags = Counter(r.tag for r in seat.recs)
         ops_d = run['bot_ops'].get(key, {})
+        flags = []
+        if seat.nolog:
+            flags.append('nolog')
+        if not bot:
+            flags.append('no_end_line')
+        if eng_closed != eng_oc:
+            flags.append('eng_mismatch')
         row = OrderedDict([
             ('file', os.path.basename(run['path'])), ('seat', key), ('bot', seat.file),
             ('launch_seat', seat.launch_seat), ('stopped', bot.get('stopped', '-')),
             ('stop_tick', bot.get('stop_tick', '-')), ('last_tick', run['last_tick']),
             ('sc1', len(seat.recs)), ('text', seat.text), ('bad', len(seat.bad)),
-            ('ops', len(ops)), ('ops_open', sum(1 for o in ops.values() if o['close'] is None)),
-            ('eng', len(engs)), ('eng_dup', dups), ('eng_open', sum(1 for e in engs if e['close'] is None)),
-            ('eng_orphan_close', orphans),
+            ('ops', len(ops)), ('ops_open', len(ops) - len(closed)),
+            ('eng', len(engs)), ('eng_closed', eng_closed), ('eng_oc', eng_oc), ('eng_dup', dups),
+            ('eng_open', sum(1 for e in engs if e['close'] is None)), ('eng_orphan_close', orphans),
             ('noc', res['noc']), ('rway', res['rway']),
         ])
         for r in RESULTS:
             if r not in ('noc', 'rway'):
                 row['res_' + r] = res[r]
         row['gap_lines'] = sum(r['lost'] for r in seat.recs if r.tag == 'gap')
-        row['q_lost'] = sum(n for _, n in seat.q_jumps)
+        row['q_lost'] = sum(n for _, _, n in seat.q_jumps)
         row['log_full'] = len(run['full'])
         row['err'] = tags['err']
         row['bud'] = tags['bud']
         row['pr'] = tags['pr']
         row['ops_p99'] = ops_d.get('p99', bot.get('ops_p99', '-'))
         row['ops_max'] = ops_d.get('max', bot.get('ops_max', '-'))
+        row['flags'] = ','.join(flags) or '-'
         rows.append(row)
     return rows
 
 
 def _losses(seat, lo_t, hi_t, run):
-    """Whether the seat's log may miss lines in [lo_t, hi_t]: a q jump, a gap record or a full log marker."""
-    if any(lo_t <= t <= hi_t for t, _ in seat.q_jumps):
+    """Whether the seat's log may miss lines in [lo_t, hi_t]: a `gap` record, a q jump (lines lost between the
+    two lines around it) or a full-log marker overlapping it. Lines lost after the seat's last line leave no
+    trace."""
+    if any(before <= hi_t and after >= lo_t for before, after, _ in seat.q_jumps):
         return True
     if any(r.tag == 'gap' and r['to'] >= lo_t and r['from'] <= hi_t for r in seat.recs):
         return True
@@ -429,12 +470,19 @@ def _losses(seat, lo_t, hi_t, run):
 
 
 def labels(run, horizon=None, schema=SCHEMA):
-    """Engagement-predictor labels (docs/log-format.md §6): one dict per `pr` record."""
+    """Engagement-predictor labels (docs/log-format.md §6): one dict per `pr` record.
+
+    Window [t, t + horizon]. Every engagement of the same operation whose contact interval [open, last contact]
+    (an open one: to the end of the seat's log) overlaps the window counts, also one already open at t
+    (flag `open_at_t`). Its losses, kills and contact frames count in proportion to the overlap
+    (floor(x * overlap / length); a zero-length interval counts whole); `dur` is the summed overlap. Loss ratios
+    are permille of eo val + ec jval (own) and eo ev (enemy), clamped to 1000 (`clamped`)."""
     horizon = schema.consts['label_horizon'] if horizon is None else horizon
     out = []
     for key, seat in run['seats'].items():
         engs, _, _ = engagements(seat, schema)
         ops = operations(seat)
+        obs_end, stopped = log_end(run, key)
         feats = {}
         for r in seat.recs:
             if r.tag == 'ft':
@@ -444,30 +492,52 @@ def labels(run, horizon=None, schema=SCHEMA):
                 continue
             t, op = r.t, r['op']
             end_t = t + horizon
-            mine = [e for e in engs if e['op'] == op and t <= e['open'].t <= end_t]
             close = ops.get(op, {}).get('close')
+            need = min(end_t, close.t) if close is not None and close.t >= t else end_t
+            mine = []
+            for e in engs:
+                if e['op'] != op:
+                    continue
+                a = e['open'].t
+                b = a + e['close']['dur'] if e['close'] is not None else max(a, obs_end)
+                if a <= end_t and b >= t:
+                    mine.append((e, a, b))
             why = []
-            if close is None and run['last_tick'] < end_t:
-                why.append('run ended')
-            if any(e['close'] is None for e in mine):
+            if need > obs_end:
+                why.append('bot stopped' if stopped else 'run ended')
+            if any(e['close'] is None for e, _, _ in mine):
                 why.append('engagement open')
-            if _losses(seat, t, min(end_t, run['last_tick']), run):
+            if _losses(seat, t, min(need, obs_end), run):
                 why.append('log gap')
             f = feats.get((op, r['th'], t), {})
-            lab = OrderedDict([('contact', 1 if mine else 0), ('n_eng', len(mine))])
+            lab = OrderedDict([('contact', 1 if mine else 0), ('n_eng', len(mine)),
+                               ('open_at_t', any(a < t for _, a, _ in mine))])
             if mine:
-                val = sum(e['open']['val'] for e in mine)
-                ev = sum(e['open']['ev'] for e in mine)
-                closed = [e['close'] for e in mine if e['close'] is not None]
-                lab['lo'] = 1000 * sum(c['lo'] for c in closed) // val if val else None
-                lab['ko'] = 1000 * sum(c['ko'] for c in closed) // ev if ev else None
-                lab['dur'] = sum(c['dur'] for c in closed)
-                lab['ctc'] = sum(c['ctc'] for c in closed)
+                val = ev = lo = ko = ctc = dur = 0
+                for e, a, b in mine:
+                    val += e['open']['val'] + (e['close']['jval'] if e['close'] is not None else 0)
+                    ev += e['open']['ev']
+                    if e['close'] is None:
+                        continue
+                    ov = max(0, min(b, end_t) - max(a, t))
+                    part = (lambda x: x) if b == a else (lambda x, ov=ov, n=b - a: x * ov // n)
+                    lo += part(e['close']['lo'])
+                    ko += part(e['close']['ko'])
+                    ctc += part(e['close']['ctc'])
+                    dur += ov
+                lab['lo'] = 1000 * lo // val if val else None
+                lab['ko'] = 1000 * ko // ev if ev else None
+                lab['clamped'] = any(x is not None and x > 1000 for x in (lab['lo'], lab['ko']))
+                for k in ('lo', 'ko'):
+                    if lab[k] is not None:
+                        lab[k] = min(lab[k], 1000)
+                lab['dur'] = dur
+                lab['ctc'] = ctc
             out.append(OrderedDict([
                 ('file', os.path.basename(run['path'])), ('seat', key), ('op', op), ('th', r['th']), ('t', t),
                 ('src', r['src']),
                 ('pred', OrderedDict((k, r[k]) for k in ('pc', 'lo', 'ko', 'dur', 'blo', 'bko'))),
-                ('feat', f), ('feat_complete', list(f) == list(schema.groups)),
+                ('feat', f), ('feat_complete', set(f) == set(schema.groups)),
                 ('label', lab), ('censored', bool(why)), ('why_censored', why),
             ]))
     return out
@@ -489,19 +559,24 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == 'check':
-        bad = 0
+        bad = mism = 0
         for path in args.logs:
             run = read_run(path)
             for seat in run['seats'].values():
                 for tick, body, err in seat.bad:
                     print(f'{path}: tick={tick} seat={seat.key}: {err}: {body}')
                     bad += 1
-                for tick, n in seat.q_jumps:
-                    print(f'{path}: tick={tick} seat={seat.key}: {n} line(s) lost before this one (q jump)')
+                for before, tick, n in seat.q_jumps:
+                    print(f'{path}: ticks {before}..{tick} seat={seat.key}: {n} line(s) lost (q jump)')
             for tick in run['full']:
                 print(f'{path}: tick={tick}: module log full, older lines of this frame may be lost')
-        print(f'check: {len(args.logs)} file(s), {bad} invalid SC1 line(s)')
-        return 1 if bad else 0
+            for row in summarize(run):
+                if 'eng_mismatch' in row['flags']:
+                    print(f"{path}: seat={row['seat']}: {row['eng_closed']} engagements of closed operations "
+                          f"(parser) vs sum of oc eng= {row['eng_oc']} (eng_mismatch)")
+                    mism += 1
+        print(f'check: {len(args.logs)} file(s), {bad} invalid SC1 line(s), {mism} engagement count mismatch(es)')
+        return 1 if bad or mism else 0
     if args.cmd == 'summary':
         rows = [row for path in args.logs for row in summarize(read_run(path))]
         if rows:

@@ -5,7 +5,7 @@ version	SC1
 const	max_line	160
 const	list_max	8
 const	engine_log_kept	256
-const	lines_per_frame	32
+const	lines_per_frame	31
 const	contact_gap	90
 const	label_horizon	900
 class	core	1
@@ -21,7 +21,7 @@ rec	oc	core	op:n res:tok/res dur:u eng:n ctc:u lo:u ko:u lc:n kc:n goal:pm? why:
 rec	pr	learn	op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm
 rec	ft	learn	op:n th:n? g:tok/g v:list
 rec	eo	core	eng:n op:n n:n val:u en:n ev:u at:pt? who:hex
-rec	ec	core	eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n
+rec	ec	core	eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n jval:u
 rec	err	core	code:tok/code at:tok/erat a:i? b:i?
 rec	bud	core	kind:tok/kind used:u lim:u task:tok/task n:n
 rec	gap	core	lost:u from:u to:u
@@ -31,7 +31,7 @@ vocab	res	done fail wiped retr rway noc cancel recall merge
 vocab	why	goal timeout ratio urgent budget tgone nounits other
 vocab	end	gap retr wiped clear opend
 vocab	src	rule model clamp off
-vocab	g	fo fe cr rg df rf ot
+vocab	g	fo fe ho he cr rg df rf ot
 vocab	what	urg lvl prof aggr share tech expand other
 vocab	dwhy	threat econ loss gain timer ini other
 vocab	code	refused invalid notfound readfail oob format invariant other
@@ -40,6 +40,8 @@ vocab	kind	soft near scan defer init
 vocab	task	percep infl decide prod ore orders log other
 group	fo	at ai aa sg hl hp hpin n
 group	fe	at ai aa sg hl hp hpin n
+group	ho	at ai aa sg hl
+group	he	at ai aa sg hl
 group	cr	dpo dpe dpoin dpein splo sple dnso dnse
 group	rg	r50o r90o r50e r90e inro inre
 group	df	dpg dpa dtg dta choke water land fire
