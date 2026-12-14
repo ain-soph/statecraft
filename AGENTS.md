@@ -29,6 +29,11 @@
 - `[profile.dev]` 的 `opt-level = 1` + `lto = true` 不要去掉：rustc 预编译的 wasm32 `core` 带 reference types，
   不经 LTO 重编时 debug 产物会被引擎拒载（"zero byte expected"，已用 `bbc59d12b3` 的加载器核实）。
 - `scripts/build-wasm.sh` 只更新 `$OUT/SHA256SUMS` 里自己写出的那几行，`OUT` 可以指向共用的 Bots 目录。
+- **SHA256SUMS 规则**（P0 编排者 2026-12-14 定，W5 审稿第 4 节）：每个产物在 `SHA256SUMS` 里**只占一行**。重建时
+  **原地替换**自己那一行（位置不动），新产物的行加在末尾；**不追加重复行**，不重排别人的行。`build-wasm.sh`
+  （`wasm-install.py`）就是这样写的；手工改也照此办。历史版本靠两处保留：各批次启动时冻结的 `$R/<批>/bots/`
+  （连同它自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `~/workspace/new-ai/runs/p0/w3/fix/bots-pre-fix/`）。
+  重建前若旧产物还没被任何批次冻结、又要留作对照，先拷进本任务的 `bots-pre-fix/`；旧 sha 记进本任务的 checkpoint。
 - 本机工具链 rustc 1.100.1，已装 `wasm32-unknown-unknown`。构建不需要网络（SDK 已 vendored，core 无依赖）。
 - P0 全程不用 GPU；本仓库的构建和测试不需要 gpu-lock。
 

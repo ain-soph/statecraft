@@ -48,23 +48,87 @@ vera20k-sdk.workspace = true
 
 | 目录 | 包名 | 产物 | 做什么 | 用在 |
 | --- | --- | --- | --- | --- |
-| `kit/` | `probe-kit` | （rlib，不是 bot） | 宿主可测的几何（3×3 块、最密块、路线等待点）；wasm 下的 `sim`：读类型/格/超武状态、`REFUSED` 行、对象行，`Kit` 用探针作弊（`IgnorePrerequisites`、`InstantProduction`、`AddMoney`）按清单展开基地、造兵 | T12、T14 |
-| `t12/` | `probe-t12` | `probe-t12.wasm` | 引擎行为七项，每局一项，由 `[StateCraft] T12Item=heli\|crush\|sink\|ivan\|repair\|repack\|ally` 选（crush 另读 `T12Targets=own,building,enemy,ally`）；只打原始行 `T12 item= ev=`，不下可行性结论 | T12 |
-| `t14/` | `probe-t14` | `probe-t14.wasm` | 分段行军：`[StateCraft] T14Arm=move\|stop\|guard`；苏军 12 个单位集结后按 10 格等待点走向敌方基地，每点持守 300 帧，打出界、提前交战、补发命令的计数 | T14 |
-| `r10/` | `probe-r10` | `probe-r10.wasm` | 不认领、不下令：每帧一次 `Health==0` 的 find，数还在地图上的己方/他方；每个 `Killed` 记下到离开地图的帧差 | R10 |
+| `kit/` | `probe-kit` | （rlib，不是 bot） | 宿主可测的几何（3×3 块、最密块、路线等待点）；wasm 下的 `sim`：读类型/格/超武状态、`REFUSED` 行、对象行，`Kit` 用探针作弊（`IgnorePrerequisites`、`InstantProduction`、`AddMoney`）按清单展开基地、造兵；造兵前给步兵/车辆工厂下集结点（命令 8，`KIT rally`）；开局 1,500 帧还没 `KIT done` 打一行 `KIT timeout` | T12、T14 |
+| `t12/` | `probe-t12` | `probe-t12.wasm` | 引擎行为七项，每局一项，由 `[StateCraft] T12Item=heli\|crush\|sink\|ivan\|repair\|repack\|ally` 选（crush 另读 `T12Targets=own,building,enemy,ally`）；只打原始行 `T12 item= ev=`，不下可行性结论；超武在发射前丢了打 `ev=sw_lost` | T12 |
+| `t14/` | `probe-t14` | `probe-t14.wasm` | 分段行军：`[StateCraft] T14Arm=move\|stop\|guard`；苏军 12 个单位集结后按 10 格等待点走向敌方基地，每点持守 300 帧，打出界、提前交战、补发命令的计数和敌情（`enemy_near`）；最后一个等待点在"对方最大射程 + 4 格"之外 | T14 |
+| `r10/` | `probe-r10` | `probe-r10.wasm` | 不认领、不下令：每帧一次 `Health==0` 的 find，数还在地图上的己方/他方；每个 `Killed` 记下到离开地图的帧差，以及跟踪期间每帧读到的 `Health`（`hp0_frames`/`hp_pos_frames`） | R10 |
 
-T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `~/workspace/new-ai/runs/p0/w5/make_probe_map.py` 写进地图副本）：
+T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `~/workspace/new-ai/runs/p0/w5/make_probe_map.py` 写进地图副本，
+例如 `make_probe_map.py XMP03T4.MAP T12-crush-ally-XMP03T4.MAP T12Item=crush T12Targets=ally`）：
 
 | 项 | 国家 | 地图/队伍 | 至少帧数 | 说明 |
 | --- | --- | --- | --- | --- |
 | `heli` | 苏联系 | XMP08T2 | 2,600 | 攻城直升机移出工厂后命令 6；再 6；移动中 6 |
-| `crush` | 盟军系 | XMP08T2 | 8,000（每多一发 +6,300） | 超时空充能约 6,300 帧；我方超时空常在第二发前被敌人拆掉，所以每个目标类一局：`T12Targets=own`、`building`、`enemy` |
+| `crush` own/building/enemy | 盟军系 | XMP08T2 | 8,000（每多一发 +6,300） | 超时空充能约 6,300 帧；我方超时空常在第二发前被敌人拆掉，所以每个目标类一局：`T12Targets=own`、`building`、`enemy` |
+| `crush` ally | 盟军系 + 盟友 | XMP03T4，`--computers 3 --teams 1,1,2 --countries America,America,Russia` | 8,000 | `T12Targets=ally`：3 辆灰熊坦克传到盟友最密块上，问"超时空压爆是否波及盟友"（DESIGN §6 第 31 行） |
 | `sink` | 盟军系 | XMP08T2 | 8,000 | 敌方最密载具块传进最近的全水 3×3 |
 | `ivan` | 苏联系 | XMP08T2 | 1,500 | 疯狂伊文对己方坦克、己方建筑、己方坦克所在格（强制攻击） |
-| `repair` | 美国 | XMP08T2 | 3,500 | 驱逐舰、鹞式打伤后 Enter 船坞 |
+| `repair` | 美国 | XMP08T2 | 3,500 | 驱逐舰、鹞式用强制攻击格打到 60% 后 Enter 船坞 |
 | `repack` | 苏联系 | XMP08T2 | 600 | 基地车打包（命令 7），被拒后卖掉 |
-| `ally` | 盟军系 + 盟友 | XMP03T4，`--computers 3 --teams 1,1,2` | 9,000 | 铁幕（NAIRON，靠 `IgnorePrerequisites`）罩盟友块，我方坦克打它；之后超时空搬盟友块 |
+| `ally` | 盟军系 + 盟友 | XMP03T4，`--computers 3 --teams 1,1,2` | 9,000 | 铁幕（NAIRON，靠 `IgnorePrerequisites`）罩盟友块，我方坦克强制攻击其中一辆车；之后超时空搬盟友块 |
 
-W2/W3/W4/W5 的产物先建到 `out/`（`scripts/build-wasm.sh -p <包>`），再拷进共用 Bots 目录
-`$B=~/workspace/new-ai/bots`，校验和行**追加**到 `$B/SHA256SUMS` 末尾（不重排、不改原有行；
-`OUT=$B scripts/build-wasm.sh` 会按文件名重排整个文件）。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、`w3/`、`w4/`、`w5/`。
+R10 两局：XMP08T2 `--computers 2 --difficulty vera,hard` 18,000 帧；XMP03T4 `--computers 4 --difficulty vera,hard,hard,hard`
+（四家各自为战，不加 `--teams`）18,000 帧。
+
+### V8 读法（每个探针；取自 `~/workspace/new-ai/runs/p0/w5/REVIEW.md` 第 2、3 节）
+
+只看 `KIT done` 之后的行；`KIT` 阶段的 `REFUSED`（cmd 9 QueueFull、cmd 27 CannotPlace）是造兵噪声。出现 `KIT timeout`
+就是开局没展开好，这一局不判，记"未到下令步骤"。命令 7 被拒、伊文对己方 Attack 被丢、对盟友/己方 Attack 被丢，都是
+**引擎有意的电脑家规则，与原版一致**（审稿第 2 节），不记成 bug。
+
+**T12 heli**：第一个 `ev=order what=deploy` 之后的 `ev=state unit=0`：`deployed` 变成 1、`layer` 变成 2 的帧（冒烟约
++200）；`deploy_again` 之后 `deployed` 回到 0；`deploy_moving` 之后停下、就地展开。
+
+**T12 crush**（own/building/enemy/ally 同一读法）：`ev=land_plan` 每辆源坦克一行，`in_src=1` 的会被传走，落点格是
+`land_x,land_y`（= 原格 + `dst − src`）。`ev=after dt=75/150` 时，`pre block=dst` 里原本就在某个落点格上的对象，
+`hp=0` 或 `Gone` 就是被压了；不在落点格上的活着是正常的（所以只能说"落点上的被压"，不能说"某类全活"）。
+building：落点在建筑上时建筑不毁，坦克落在旁边。**ally 的判据**：`pre block=dst` 里 `owner` 是盟友的对象，落点格上的
+`Gone`/`hp=0` 就是"压爆波及盟友"；落点格上没有盟友对象时记"不确定"。源坦克自己 `Gone`（落在建筑或被挤掉）单独记。
+出现 `ev=sw_lost` 而没有 `launch` 就是超时空在发射前被拆，这一局记"未到下令步骤"。
+
+**T12 sink**：`ev=launch sw=ChronoWarpSpecial order=ok` 而且没有 REFUSED，说明可以对敌方单位发超时空；`T12 cells` 的
+`land=` 全是 2（水），而且被传单位在 `in_dst=1` 之后变成 `Gone`，说明落水即毁。
+
+**T12 ivan**：三条 `watch_ivan`：0 号 `target=0 mission=5`（Attack 被丢），1 号先 `mission=2` 再 5，2 号 `mission=1`、目标是
+格子，走到后变 5；三个 `watch_target` 900 帧内 hp 都没掉、坦克开出去也没有爆。结论记"bot 不能给己方单位绑伊文炸弹"
+（Attack 被电脑家规则丢掉，打格子绑不上，原因见审稿第 2 节）。
+
+**T12 repair**：`repair_hp unit=destroyer` 的 `hp` 在 `mission=7`（Enter）、`dist_yard≤4` 时上升，记速率（帧差/hp 差）；
+`unit=harrier` 在船坞旁不涨，就是"飞机不能在船厂修"（它若一直停在机场 `dist_yard` 大，记"没进船坞"，看 `ORCA` 的
+`mission`）。`damaged` 行给出开修前的 hp（目标约 60%）。
+
+**T12 repack**：`REFUSED cmd=7 reason=0 type=NACNST` 表示命令 7 被拒；`sell_yard` 之后 `mcvs=0`、`money` 增加、yard 变
+`Gone`，表示带集结点卖掉只是出售。判"不可行"。
+
+**T12 ally**：铁幕：`launch sw=IronCurtainSpecial order=ok` 且没有 REFUSED 就是被接受；`after` 行里盟友 E1 在 +5 时
+hp=0（YR 铁幕杀步兵）说明打中了。被罩的盟友车辆：在 `shot_hp` 里找 `tank_dist ≤ 3` 且 `tank_mission=1` 的帧，hp 在
+dt<750 时不变、dt>750 后下降，才算"罩住时打不动"；dt<750 期间没有一帧 `tank_dist ≤ 3`，这一小项记"不确定"
+（`curtain_plan` 的 `tanks_near`/`tank_dist` 给出放铁幕时坦克离块多远）。超时空：`warp_plan` 之后盟友单位 `in_dst=1`
+就是可以搬盟友。
+
+**T14**（每臂每段一行 `ev=seg`，全局一行 `ev=end`）：
+- 越界率 = `over_samples / alive_samples`；**有敌时的越界率** = `over_samples_enemy / alive_samples_enemy`（只算持守采样里
+  等待点 12 格内有活着的敌方对象的那些，`enemy_samples` 是这种采样的个数，`hold_samples` 是持守采样总数，正常 20）。
+  `enemy_samples=0` 的段只说明"无敌时站不站得住"，不能用来比 GuardArea 守不守得住；"守卫臂漂移"看无敌段的越界，
+  "被敌人拉走"看有敌段的越界。三臂之间比有敌越界率时，各臂的 `enemy_samples` 要相近才可比。
+- 提前接敌 = `ev=end engaged_before_contact / squad`；重发 = `reissue_orders`（只算在 8 格外且没有目标的单位，追敌的
+  不算）。
+- 接触点：`ev=contact` 的 `reach`（对方最大射程格数 + 4）和 `stop_short`（最后一个等待点离敌方建造厂的距离）；
+  `ev=contact_check`（最后一段出发时）的 `nearest_enemy < reach` 说明敌人已经长过来，最后一段的数据按"接敌段"读。
+- 集结时 `gather_drop` 的单位不进统计（卡在工厂门口，见 kit 一节）；同一种子下三臂剔除结果一样，臂间比较不受影响。
+  每臂只有 2 个种子，只能看方向。
+
+**R10**：直接看 `R10_GONE at_record=0` 的 `hp_pos_frames`：**大于 0 就是"垂死期间 Health 不为 0"，也就是 R10 成立**；
+`R10_SUM victims_hp_pos` 是这种受害者的个数。交叉核对（审稿第 3 节的关联读法）：每条 `R10_GONE at_record=0` 应有一条
+同一对象（`victim=` = `obj=`）的 `R10_ZERO_GONE`，且 `frames ≥ dt − 1`（`hp0_frames` 一般就是 `dt − 1`）。`at_record=1`
+（送到时已离开地图）不影响感知。`R10_ZERO_GONE killed_tick=-1` 的行：Health 已经是 0，但还没收到 Killed。
+多家混战下同时垂死的数量看 `zero_onmap_max`。
+
+### SHA256SUMS（P0 编排者 2026-12-14 定）
+
+W2/W3/W4/W5 的产物建到共用 Bots 目录 `$B=~/workspace/new-ai/bots`（`OUT=$B scripts/build-wasm.sh -p <包>`，或先建到
+`out/` 再拷）。**每个产物在 `$B/SHA256SUMS` 里只占一行**；重建时**原地替换**自己那一行（位置不动），新产物的行加在末尾，
+**不追加重复行**，不重排别人的行（`scripts/wasm-install.py` 就是这样写的）。历史版本靠两处保留：各批次启动时冻结的
+`$R/<批>/bots/`（带自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `runs/p0/w3/fix/bots-pre-fix/`、
+`runs/p0/w5/fix/bots-pre-fix/`）。旧 sha 写进对应任务的 checkpoint。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、
+`w3/`、`w4/`、`w5/`（W5 审稿修复：`w5/fix/`）。

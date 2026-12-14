@@ -8,17 +8,18 @@
 //! | Item | DESIGN row | What it does | Raw lines | What the lines settle (X8 reads them) |
 //! | --- | --- | --- | --- | --- |
 //! | `heli` | 11 | two Siege Choppers (SCHP) moved off the factory; command 6 (DeployMcv) on one while it hovers, 6 again after 450 frames, then a Move and 6 while it moves | `state` every 15 frames: `Deployed`, `Z`, `Layer`, `Mission`, `Moving`, type | 6 accepted or `REFUSED`; frames from 6 to `Deployed` 1 and `Layer` 2; whether a second 6 undeploys; where a moving one lands |
-//! | `crush` | 31 | Chronosphere: a tank group warped onto, in turn, `T12Targets=` (default `own,building,enemy`; also `ally`): own parked units, an enemy building's cell, the densest enemy unit block, the densest ally block | `pre`/`after` object lines of both 3x3 blocks at [`WATCH_AT`], the target block's cells | which occupants of the destination are `Gone` right after the arrival (and which source tanks), against their health just before |
+//! | `crush` | 31 | Chronosphere: a tank group warped onto, in turn, `T12Targets=` (default `own,building,enemy`; also `ally`): own parked units, an enemy building's cell, the densest enemy unit block, the densest ally block | `pre`/`after` object lines of both 3x3 blocks at [`WATCH_AT`], the target block's cells; `land_plan` per source tank (its cell + (dst - src)) | which occupants of the destination are `Gone` right after the arrival (and which source tanks), against their health just before |
 //! | `sink` | 59 | Chronosphere with the densest enemy vehicle block (else any enemy unit block) as the source, the nearest all-water 3x3 block as the destination; again every recharge | the same lines; whether the order is refused | order accepted for enemy units; the moved units' health and `Gone` frames on water |
 //! | `ivan` | 19 | three Crazy Ivans: Attack (3) an own Rhino, Attack an own power plant, ForceAttackCell (21) on the other Rhino; after 150 frames the first Rhino drives toward the enemy | `watch` every 15 frames: Ivans' `Mission`/`Target`, targets' health and `OnMap` | each order's resulting `Mission`/`Target` (dropped, moved, attacking); whether any own target loses health |
-//! | `repair` | 36 | a Destroyer and a Harrier, damaged by own Grizzlies (Attack, else ForceAttackCell) to about 60 %, then Enter (25) the Naval Yard; 450 frames later a Move next to it | `repair_hp` every 30 frames: health, `Mission`, distance to the yard | health rising near the yard, per unit, and how fast |
+//! | `repair` | 36 | a Destroyer and a Harrier, damaged by own Grizzlies (ForceAttackCell on the unit's cell, aimed again every 45 frames if it moved) to about 60 % (or 900 frames), then Enter (25) the Naval Yard; 450 frames later a Move next to it | `repair_hp` every 30 frames: health, `Mission`, distance to the yard | health rising near the yard, per unit, and how fast |
 //! | `repack` | 34, 71 | command 7 (UndeployBuilding) on the construction yard; if no MCV appears, SellBuilding (13); an MCV that comes out moves 8 cells and deploys again | `yard` lines every 15 frames (yard, MCV count, money); `REFUSED` | 7 accepted or refused (reason); what selling the yard leaves |
-//! | `ally` | 54 | needs an ally (`--teams`): own Grizzlies drive to the densest ally block; Iron Curtain on that block once they are near (or after 1,500 frames); they Attack, then ForceAttackCell, an ally vehicle in it until +1,050 (the curtain lasts 750); then the Chronosphere moves the densest ally block next to the own base | block object lines; `shot_hp` every 15 frames (target health, tank `Target`, `Mission`, distance) | the curtain accepted on ally units and its effect on them (infantry); ally health under fire with and without the curtain; the warp accepted for ally units |
+//! | `ally` | 54 | needs an ally (`--teams`): own Grizzlies drive to the densest ally block as soon as the kit is done and follow it while the curtain charges; Iron Curtain on that block once the curtain is ready and they are within 6 cells (or 3,000 frames after ready); from +30 they ForceAttackCell an ally vehicle in it (aimed again every 45 frames if it moved) until +1,050 (the curtain lasts 750); then the Chronosphere moves the densest ally block next to the own base | block object lines; `shot_hp` every 15 frames (target health, tank `Target`, `Mission`, distance) | the curtain accepted on ally units and its effect on them (infantry); ally health under fire with and without the curtain; the warp accepted for ally units |
 //!
 //! Every scenario first builds what it needs with the probe cheats
 //! (`probe_kit::sim::Kit`: `AddMoney`, `IgnorePrerequisites`,
 //! `InstantProduction`), keeps every control domain (native AI idle for the
-//! seat), logs each refused order (`REFUSED`), and judges nothing: X8 and
+//! seat), logs each refused order (`REFUSED`) and a superweapon lost before
+//! its shot (`sw_lost`), and judges nothing: X8 and
 //! its reviewer read the lines. Superweapons charge at their own pace
 //! (Iron Curtain 5 minutes, Chronosphere 7: about 4,500 and 6,300
 //! frames after the building stands), so `crush`, `sink` and `ally` need
@@ -131,8 +132,13 @@ mod bot {
         /// A handle the scenario follows (yard, MCV, shot vehicle).
         x: i64,
         y: i64,
-        flag: bool,
         hp0: i64,
+        /// The cell the last ForceAttackCell aimed at (`repair`, `ally`).
+        aim: Xy,
+        /// Per superweapon (0 Chronosphere, 1 Iron Curtain): granted at
+        /// the last poll, and its charge then (`sw_lost`).
+        sw_granted: [bool; 2],
+        sw_pct: [i64; 2],
     }
 
     static STATE: Slot<State> = Slot::new(State {
@@ -154,8 +160,10 @@ mod bot {
         shot: 0,
         x: 0,
         y: 0,
-        flag: false,
         hp0: 0,
+        aim: (0, 0),
+        sw_granted: [false; 2],
+        sw_pct: [0; 2],
     });
 
     /// `T12 item=<item> ev=<ev> tick=<now>`.
@@ -504,9 +512,20 @@ mod bot {
     }
 
     /// Polls superweapon `name`: `true` when ready; a `charge` line every
-    /// 900 frames.
-    fn sw_ready(s: &State, name: &str, now: i32) -> bool {
+    /// 900 frames; `sw_lost` once when a granted one is no longer granted
+    /// (its building destroyed or captured).
+    fn sw_ready(s: &mut State, name: &str, now: i32) -> bool {
         let (granted, ready, pct) = sw_state(s.kit.me, sw_type(name));
+        let k = usize::from(name.starts_with("Iron"));
+        if granted {
+            s.sw_granted[k] = true;
+            s.sw_pct[k] = pct;
+        } else if s.sw_granted[k] {
+            s.sw_granted[k] = false;
+            let mut line = ev(s, "sw_lost");
+            line.kw("sw", name).kv("last_pct", s.sw_pct[k]);
+            emit(&line);
+        }
         if now % 900 == 0 {
             let mut line = ev(s, "charge");
             line.kw("sw", name)
@@ -757,6 +776,7 @@ mod bot {
                 }
             }
             snapshot(s, "pre");
+            land_plan(s);
             let src = s.src;
             launch(s, "ChronoSphereSpecial", src);
             s.phase = 3;
@@ -774,6 +794,51 @@ mod bot {
             s.shot += 1;
             s.phase = 0;
         }
+    }
+
+    /// `land_plan` per source tank: its cell, whether it stands in the
+    /// source block (only those are warped), and its landing cell = its
+    /// cell + (`dst` - `src`) (W5 review S3).
+    fn land_plan(s: &State) {
+        let off = (s.dst.0 - s.src.0, s.dst.1 - s.src.1);
+        for i in 0..s.na {
+            let o = s.a[i];
+            let mut line = ev(s, "land_plan");
+            line.kv("obj", o);
+            match cell_of(o) {
+                Some(at) => {
+                    line.kv("x", at.0 as i64).kv("y", at.1 as i64);
+                    line.kv("in_src", i64::from(probe_kit::in_block(s.src, at)));
+                    line.kv("land_x", (at.0 + off.0) as i64)
+                        .kv("land_y", (at.1 + off.1) as i64);
+                }
+                None => {
+                    line.kw("cell", "none");
+                }
+            }
+            emit(&line);
+        }
+    }
+
+    /// ForceAttackCell (21) by group `a` on `v`'s cell when it is not the
+    /// cell aimed at last (the first time, or `v` moved); returns whether
+    /// an order went out. A cell target is never "allied", so unlike Attack
+    /// (3) on an own or ally object a computer house keeps it (W5 review
+    /// section 2).
+    fn aim_at(s: &mut State, what: &str, v: i64, first: bool) -> bool {
+        let Some(at) = cell_of(v) else {
+            return false;
+        };
+        if !first && at == s.aim {
+            return false;
+        }
+        s.aim = at;
+        let a = s.a;
+        let na = s.na;
+        send(s, what, &a[..na], |u| {
+            Order::new(Command::ForceAttackCell, cell(at).0, 0, u)
+        });
+        true
     }
 
     fn sink(s: &mut State, now: i32) {
@@ -831,6 +896,32 @@ mod bot {
         }
     }
 
+    /// The densest 3x3 block of living ally vehicles and infantry.
+    fn ally_block(me: House) -> Option<(Xy, usize)> {
+        let mut objs = [0i64; 128];
+        let mut n = related(me, 1, 1, &mut objs);
+        n += related(me, 1, 0, &mut objs[n..]);
+        densest(&objs[..n])
+    }
+
+    /// Sends the tanks to the densest ally block again if it moved more
+    /// than 3 cells (`tanks_follow_ally`).
+    fn follow_ally(s: &mut State, _now: i32) {
+        let Some((at, _)) = ally_block(s.kit.me) else {
+            return;
+        };
+        if dist2(at, s.dst) <= 9 {
+            return;
+        }
+        s.dst = at;
+        s.na = group(s.kit.me, "MTNK", &mut s.a);
+        let a = s.a;
+        let na = s.na;
+        send(s, "tanks_follow_ally", &a[..na], |u| {
+            Order::move_to(u, cell(at))
+        });
+    }
+
     fn ally(s: &mut State, now: i32) {
         let me = s.kit.me;
         match s.phase {
@@ -851,16 +942,13 @@ mod bot {
                 }
                 s.phase = 1;
             }
-            // Iron Curtain ready: own Grizzlies first drive to the densest
-            // ally block (so they can shoot it while curtained).
+            // Own Grizzlies drive to the densest ally block at once and
+            // follow it (every 300 frames) while the Iron Curtain charges,
+            // so they are next to it when the curtain goes up (W5 review
+            // S1: waiting for the charge first left them about 285 frames
+            // of the curtain).
             1 => {
-                if !sw_ready(s, "IronCurtainSpecial", now) {
-                    return;
-                }
-                let mut objs = [0i64; 128];
-                let mut n = related(me, 1, 1, &mut objs);
-                n += related(me, 1, 0, &mut objs[n..]);
-                let Some((at, _)) = densest(&objs[..n]) else {
+                let Some((at, _)) = ally_block(me) else {
                     if now % 900 == 0 {
                         let line = ev(s, "no_ally_units");
                         emit(&line);
@@ -874,22 +962,44 @@ mod bot {
                 send(s, "tanks_to_ally", &a[..na], |u| {
                     Order::move_to(u, cell(at))
                 });
+                s.y = -1;
                 s.phase = 7;
                 s.t0 = now;
             }
-            // Tanks within 6 cells (or 1,500 frames): curtain the densest
-            // ally block of that moment.
+            // Curtain ready: the densest ally block of that moment once the
+            // first tank is within 6 cells of it (checked every 15 frames;
+            // after 3,000 frames without that, curtained anyway with
+            // `tanks_near=0`).
             7 => {
-                let near = s.na > 0 && cell_of(s.a[0]).is_some_and(|c| dist2(c, s.dst) <= 36);
-                if !near && now - s.t0 < 1500 {
+                let ready = sw_ready(s, "IronCurtainSpecial", now);
+                if !ready {
+                    if (now - s.t0) % 300 == 0 {
+                        follow_ally(s, now);
+                    }
                     return;
                 }
-                let mut objs = [0i64; 128];
-                let mut n = related(me, 1, 1, &mut objs);
-                n += related(me, 1, 0, &mut objs[n..]);
-                let Some((at, count)) = densest(&objs[..n]) else {
+                if s.y < 0 {
+                    s.y = i64::from(now);
+                }
+                let waited = now - s.y as i32;
+                if waited % 15 != 0 {
+                    return;
+                }
+                let Some((at, count)) = ally_block(me) else {
                     return end(s, "ally_units_gone");
                 };
+                let tank_d2 = if s.na > 0 {
+                    cell_of(s.a[0]).map_or(i32::MAX, |c| dist2(c, at))
+                } else {
+                    i32::MAX
+                };
+                let near = tank_d2 <= 36;
+                if !near && waited < 3000 {
+                    if waited % 300 == 0 {
+                        follow_ally(s, now);
+                    }
+                    return;
+                }
                 s.src = at;
                 s.dst = at;
                 let mut line = ev(s, "curtain_plan");
@@ -897,16 +1007,26 @@ mod bot {
                     .kv("y", at.1 as i64)
                     .kv("in_block", count as i64);
                 line.kv("tanks_near", i64::from(near))
-                    .kv("waited", i64::from(now - s.t0));
+                    .kv("waited", i64::from(waited));
+                line.kv(
+                    "tank_dist",
+                    if tank_d2 == i32::MAX {
+                        -1
+                    } else {
+                        i64::from(isqrt(tank_d2))
+                    },
+                );
                 emit(&line);
                 snapshot(s, "pre_curtain");
                 launch(s, "IronCurtainSpecial", at);
                 s.phase = 2;
                 s.t0 = now;
             }
-            // Follow the block; at +30 own Grizzlies shoot one curtained
-            // ally vehicle (Attack; at +90 ForceAttackCell if no target) and
-            // keep shooting past the curtain's 750 frames ([CombatDamage]
+            // Follow the block; at +30 own Grizzlies fire on one curtained
+            // ally vehicle with ForceAttackCell on its cell (Attack (3) on
+            // an ally is dropped by a computer house, review section 2),
+            // aimed again every 45 frames if it moved; they keep firing
+            // past the curtain's 750 frames ([CombatDamage]
             // IronCurtainDuration) to +1050, the uncurtained control.
             2 => {
                 let dt = now - s.t0;
@@ -927,17 +1047,17 @@ mod bot {
                     s.na = group(me, "MTNK", &mut s.a);
                     if veh != NO_HANDLE && s.na > 0 {
                         s.hp0 = get(Techno(veh), Prop::Health).unwrap_or(-1);
-                        let a = s.a;
-                        let na = s.na;
-                        send(s, "shoot_curtained_ally", &a[..na], |u| {
-                            Order::attack(u, Techno(veh))
-                        });
+                        aim_at(s, "force_fire_ally", veh, true);
                     } else {
                         s.x = NO_HANDLE;
                         let mut line = ev(s, "no_shot");
                         line.kv("vehicle", veh).kv("tanks", s.na as i64);
                         emit(&line);
                     }
+                }
+                if dt > 30 && dt < 1050 && s.x != NO_HANDLE && (dt - 30) % 45 == 0 && alive(s.x) {
+                    let v = s.x;
+                    aim_at(s, "force_fire_ally_again", v, false);
                 }
                 if dt > 30 && s.x != NO_HANDLE && dt % 15 == 0 {
                     let mut line = obj_ev(s, "shot_hp", s.x);
@@ -956,17 +1076,6 @@ mod bot {
                     };
                     line.kv("tank_dist", tank_d);
                     emit(&line);
-                }
-                if dt == 90
-                    && s.x != NO_HANDLE
-                    && get(Techno(s.a[0]), Prop::Target).unwrap_or(0) == 0
-                    && let Some(at) = cell_of(s.x)
-                {
-                    let a = s.a;
-                    let na = s.na;
-                    send(s, "force_fire_ally", &a[..na], |u| {
-                        Order::new(Command::ForceAttackCell, cell(at).0, 0, u)
-                    });
                 }
                 if followed && dt >= 1050 {
                     if s.na > 0 {
@@ -1119,16 +1228,19 @@ mod bot {
             // Damage the destroyer (y = 0), then the Harrier (y = 1).
             1 => {
                 let v = s.b[s.y as usize];
-                let a = s.a;
-                let na = s.na;
                 let what = if s.y == 0 {
                     "damage_destroyer"
                 } else {
                     "damage_harrier"
                 };
-                send(s, what, &a[..na], |u| Order::attack(u, Techno(v)));
+                // ForceAttackCell from the start: Attack (3) on an own unit
+                // is dropped by a computer house (W5 review section 2, S2).
+                if !aim_at(s, what, v, true) {
+                    let a = s.a;
+                    let na = s.na;
+                    send(s, what, &a[..na], |u| Order::attack(u, Techno(v)));
+                }
                 s.hp0 = get(Techno(v), Prop::Health).unwrap_or(-1);
-                s.flag = false;
                 s.phase = 2;
                 s.t0 = now;
             }
@@ -1142,17 +1254,10 @@ mod bot {
                     line.kv("dt", i64::from(dt)).kv("strength", full);
                     emit(&line);
                 }
-                if dt == 60
-                    && hp >= s.hp0
-                    && !s.flag
-                    && let Some(at) = cell_of(v)
-                {
-                    s.flag = true;
-                    let a = s.a;
-                    let na = s.na;
-                    send(s, "force_fire_cell", &a[..na], |u| {
-                        Order::new(Command::ForceAttackCell, cell(at).0, 0, u)
-                    });
+                // Aim again when the unit moved off the cell (a hit ship
+                // shifts; the tanks would keep shelling the old cell).
+                if dt > 0 && dt % 45 == 0 && hp > 0 {
+                    aim_at(s, "force_fire_cell_again", v, false);
                 }
                 if hp * 100 <= full * 60 || dt >= 900 || hp <= 0 {
                     let a = s.a;

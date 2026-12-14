@@ -422,6 +422,15 @@ const MAX_UNITS: usize = 16;
 const STEP: i32 = 3;
 /// Placement search radii (cells), one more per two failed tries.
 const RADII: [i32; 6] = [10, 14, 20, 28, 40, 56];
+/// A plan still not complete this many frames after [`Kit::start`] gets
+/// one `KIT timeout` line.
+pub const KIT_TIMEOUT: i32 = 1500;
+/// Infantry and vehicle factories (YR, three sides): each gets a rally
+/// point before the first unit is queued.
+const FACTORIES: [&str; 6] = ["GAPILE", "NAHAND", "YABRCK", "GAWEAP", "NAWEAP", "YAWEAP"];
+/// Rally points lie this many cells (squared bounds) from their factory.
+const RALLY_MIN: i32 = 6;
+const RALLY_MAX: i32 = 8;
 
 #[derive(Clone, Copy)]
 struct UnitReq {
@@ -451,12 +460,16 @@ pub struct Kit {
     ready_seen: [bool; 6],
     /// Frame of the last unit queue order per factory kind.
     queued_at: [i32; 6],
+
     mcv_frame: i32,
     money_frame: i32,
     pub money_calls: i32,
     pub done_frame: i32,
     /// Units are queued only once every building stands.
     units_after_builds: bool,
+    start_frame: i32,
+    timeout_logged: bool,
+    rallied: bool,
 }
 
 impl Kit {
@@ -485,6 +498,9 @@ impl Kit {
             money_calls: 0,
             done_frame: 0,
             units_after_builds: true,
+            start_frame: 0,
+            timeout_logged: false,
+            rallied: false,
         }
     }
 
@@ -528,6 +544,7 @@ impl Kit {
     /// all six kinds, `AddMoney` 100,000. One `KIT start` line.
     pub fn start(&mut self, me: House) {
         self.me = me;
+        self.start_frame = vera20k_sdk::frame();
         let ip = set(me, Prop::IgnorePrerequisites, 1);
         let ins = set(me, Prop::InstantProduction, 0b11_1111);
         let money = Action::add_money(me, 100_000);
@@ -555,11 +572,19 @@ impl Kit {
             return;
         }
         self.money(now);
+        if !self.timeout_logged && now - self.start_frame >= KIT_TIMEOUT {
+            self.timeout_logged = true;
+            self.timeout_line(now);
+        }
         if !self.find_yard(now) {
             return;
         }
         let builds_done = self.step_build(now);
         if builds_done || !self.units_after_builds {
+            if builds_done && !self.rallied {
+                self.rallied = true;
+                self.rally(now);
+            }
             self.take_products();
             let units_done = self.step_units(now);
             if builds_done && units_done && self.done_frame == 0 {
@@ -571,6 +596,72 @@ impl Kit {
                 line.kv("money_calls", i64::from(self.money_calls));
                 line.kv("yard_x", self.home.0 as i64)
                     .kv("yard_y", self.home.1 as i64);
+                emit(&line);
+            }
+        }
+    }
+
+    /// `KIT timeout`: the plan is not complete after [`KIT_TIMEOUT`]
+    /// frames (yard found, buildings standing of planned, unit types still
+    /// short).
+    fn timeout_line(&self, now: i32) {
+        let mut short = 0;
+        for i in 0..self.nunits {
+            let mut have = [0i64; 64];
+            if own_of_type(self.me, self.units[i].ty, &mut have) < usize::from(self.units[i].want) {
+                short += 1;
+            }
+        }
+        let mut line = Line::new();
+        line.s(self.prefix)
+            .s(" KIT timeout")
+            .kv("tick", i64::from(now));
+        line.kv("yard", i64::from(self.yard != NO_HANDLE));
+        line.kv("built", self.next as i64)
+            .kv("builds", self.nbuilds as i64);
+        line.kv("unit_types_short", short)
+            .kv("unit_types", self.nunits as i64);
+        line.kv("place_tries", self.place_tries as i64);
+        emit(&line);
+    }
+
+    /// Rally points (command 8) for the own infantry and vehicle
+    /// factories, once, before the first unit is queued, so finished units
+    /// leave the factory door instead of piling up on it (W5 review S6).
+    /// Fix smoke 2026-12-14: the order is accepted, but the first vehicle
+    /// out of a war factory can still stay on the door cell (AreaGuard,
+    /// a Move does not take it away); T14 keeps dropping such units
+    /// (`gather_drop`).
+    /// The point is a passable, unobstructed cell [`RALLY_MIN`] to
+    /// [`RALLY_MAX`] cells from the factory, in the ground zone most of
+    /// the nearby open cells share, the one farthest from the yard. One
+    /// `KIT rally` line per factory.
+    fn rally(&self, now: i32) {
+        for name in FACTORIES {
+            let mut objs = [0i64; 8];
+            let n = own_of_type(self.me, ty(name), &mut objs);
+            for &f in &objs[..n] {
+                let mut line = Line::new();
+                line.s(self.prefix)
+                    .s(" KIT rally")
+                    .kv("tick", i64::from(now));
+                line.kv("factory", f).kw("type", name);
+                let Some(at) = cell_of(f) else {
+                    line.kw("cell", "none");
+                    emit(&line);
+                    continue;
+                };
+                match rally_cell(at, self.home) {
+                    Some((p, zone)) => {
+                        let r = order(self.me, &Order::set_rally(&[Techno(f)], cell(p)));
+                        line.kv("x", p.0 as i64).kv("y", p.1 as i64);
+                        line.kv("dist", i64::from(crate::isqrt(dist2(p, at))));
+                        line.kv("zone", zone).kw("order", r);
+                    }
+                    None => {
+                        line.kw("cell", "none");
+                    }
+                }
                 emit(&line);
             }
         }
@@ -766,6 +857,60 @@ impl Kit {
         }
         all
     }
+}
+
+/// A rally cell for a factory at `at` (see [`Kit::rally`]) and its
+/// `Zone_Normal`.
+fn rally_cell(at: Xy, home: Xy) -> Option<(Xy, i64)> {
+    let mut find = Find::cells()
+        .near(cell(at), (RALLY_MAX + 1) * 256)
+        .where_prop(Prop::Passable_Track, Op::Eq, 1)
+        .where_prop(Prop::Obstructed, Op::Eq, 0);
+    let mut cand = [((0i32, 0i32), 0i64); 320];
+    let mut nc = 0;
+    let mut cells = [0i64; 64];
+    let mut after = 0;
+    for _ in 0..8 {
+        let Ok((n, next)) = find.page(&mut cells, after) else {
+            break;
+        };
+        for &c in &cells[..n] {
+            if nc < cand.len() {
+                let zone = get(Cell(c), Prop::Zone_Normal).unwrap_or(-1);
+                cand[nc] = (xy(c), zone);
+                nc += 1;
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        after = next;
+    }
+    // The zone most open cells around the factory share (its ground).
+    let mut zones = [(0i64, 0usize); 8];
+    let mut nz = 0;
+    for &(_, z) in &cand[..nc] {
+        if let Some(e) = zones[..nz].iter_mut().find(|e| e.0 == z) {
+            e.1 += 1;
+        } else if nz < zones.len() {
+            zones[nz] = (z, 1);
+            nz += 1;
+        }
+    }
+    let zone = zones[..nz].iter().max_by_key(|e| e.1)?.0;
+    let (lo2, hi2) = (RALLY_MIN * RALLY_MIN, RALLY_MAX * RALLY_MAX);
+    let mut best: Option<(i32, Xy)> = None;
+    for &(p, z) in &cand[..nc] {
+        let d2 = dist2(p, at);
+        if z != zone || d2 < lo2 || d2 > hi2 {
+            continue;
+        }
+        let far = dist2(p, home);
+        if best.is_none_or(|(b, bp)| far > b || (far == b && p < bp)) {
+            best = Some((far, p));
+        }
+    }
+    best.map(|(_, p)| (p, zone))
 }
 
 /// The own units of type `name` (up to `out.len()`) as `Techno`s.

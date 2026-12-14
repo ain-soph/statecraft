@@ -18,12 +18,17 @@
 //!   record arrives (reference `Gone` or `OnMap` 0), `R10_GONE` at once
 //!   with `at_record=1`, the record's event frame and the delivery frame;
 //!   otherwise it is followed every frame until it leaves, then `R10_GONE`
-//!   with `at_record=0`. `dt` = leave (or delivery) frame - event frame.
+//!   with `at_record=0` and its `Health` over the frames it was followed
+//!   on the map (the delivery frame included): `hp0_frames` (read 0),
+//!   `hp_pos_frames` (read above 0) and `hp_pos_max` (W5 review S5: a
+//!   dying object reading `Health` > 0 shows here without matching lines). `dt` = leave (or delivery) frame - event frame.
 //!   A victim still on the map [`STUCK`] frames after its kill gets
 //!   `R10_STUCK`. `house` is the record's house index (the victim's owner
 //!   is unreadable once it is gone).
 //! - every [`SUMMARY`] frames: `R10_SUM` (kills, gone at record, gone
-//!   later, stuck, zero-health frames and peak, a histogram of `dt`).
+//!   later, stuck, zero-health frames and peak, `victims_hp_pos`: followed
+//!   victims that read `Health` > 0 on at least one frame, a histogram of
+//!   `dt`).
 //!
 //! Only raw lines; X8 runs it (XMP08T2 s1 `vera,hard` 18k, and XMP03T4
 //! with four houses).
@@ -77,6 +82,11 @@ mod bot {
         house: i64,
         cat: i64,
         ty: i64,
+        hp0: i32,
+        hp_pos: i32,
+        hp_pos_max: i64,
+        /// Frame of the last `Health` read (one read a frame).
+        read_at: i32,
     }
 
     const NO_VICTIM: Victim = Victim {
@@ -85,7 +95,27 @@ mod bot {
         house: -1,
         cat: -1,
         ty: NO_HANDLE,
+        hp0: 0,
+        hp_pos: 0,
+        hp_pos_max: 0,
+        read_at: -1,
     };
+
+    /// Counts one `Health` read of a followed victim (once per frame).
+    fn count_hp(v: &mut Victim, now: i32) {
+        if v.read_at == now {
+            return;
+        }
+        v.read_at = now;
+        match get(Techno(v.obj), Prop::Health) {
+            Ok(0) => v.hp0 += 1,
+            Ok(h) if h > 0 => {
+                v.hp_pos += 1;
+                v.hp_pos_max = v.hp_pos_max.max(h);
+            }
+            _ => {}
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct Zero {
@@ -125,6 +155,7 @@ mod bot {
         zero_max: i64,
         zero_objects: i64,
         hist: [i64; BUCKETS],
+        victims_hp_pos: i64,
         dup: i64,
         dropped: i64,
         lines: usize,
@@ -148,6 +179,7 @@ mod bot {
         zero_max: 0,
         zero_objects: 0,
         hist: [0; BUCKETS],
+        victims_hp_pos: 0,
         dup: 0,
         dropped: 0,
         lines: 0,
@@ -298,13 +330,19 @@ mod bot {
                 s.overflow += 1;
                 return;
             }
-            s.pending[s.npending] = Victim {
+            let mut v = Victim {
                 obj,
                 killed: rec.frame,
                 house,
                 cat: get(t, Prop::Category).unwrap_or(-1),
                 ty: get(t, Prop::Type).unwrap_or(NO_HANDLE),
+                hp0: 0,
+                hp_pos: 0,
+                hp_pos_max: 0,
+                read_at: -1,
             };
+            count_hp(&mut v, delivered);
+            s.pending[s.npending] = v;
             s.npending += 1;
         });
     }
@@ -414,8 +452,11 @@ mod bot {
     fn follow(s: &mut State, now: i32) {
         let mut i = 0;
         while i < s.npending {
+            let onmap = read_onmap(s.onmap, s.pending[i].obj);
+            if onmap == 1 {
+                count_hp(&mut s.pending[i], now);
+            }
             let v = s.pending[i];
-            let onmap = read_onmap(s.onmap, v.obj);
             let dt = now - v.killed;
             if onmap == 1 && dt < STUCK {
                 i += 1;
@@ -436,7 +477,13 @@ mod bot {
             if onmap == 0 {
                 line.kv("hp_now", get(Techno(v.obj), Prop::Health).unwrap_or(-1));
             }
+            line.kv("hp0_frames", i64::from(v.hp0))
+                .kv("hp_pos_frames", i64::from(v.hp_pos));
+            line.kv("hp_pos_max", v.hp_pos_max);
             put(s, &line);
+            if v.hp_pos > 0 {
+                s.victims_hp_pos += 1;
+            }
             if onmap == 1 {
                 s.stuck += 1;
             } else {
@@ -463,6 +510,7 @@ mod bot {
             .kv("zero_overflow", s.zero_overflow);
         line.kv("zero_onmap_frames", s.zero_frames)
             .kv("zero_onmap_max", s.zero_max);
+        line.kv("victims_hp_pos", s.victims_hp_pos);
         line.s(" dt_hist=");
         for (k, n) in s.hist.iter().enumerate() {
             if k > 0 {

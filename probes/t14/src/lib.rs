@@ -12,8 +12,16 @@
 //! Squad: 4 Rhino tanks (HTNK, speed 6), 4 Flak Tracks (HTK, 8), 4
 //! Conscripts (E2, 4), built with the probe cheats (`probe_kit`). Route:
 //! straight from the own yard to the enemy yard, a wait point every
-//! [`STEP`] cells, the last [`STOP_SHORT`] cells short of the enemy yard
-//! (the contact point); each point moves to the nearest cell within
+//! [`STEP`] cells, the last one outside "the enemy's longest range +
+//! [`RANGE_PAD`] cells" (DESIGN 5.1 step 4): R = the longest `Range` of the
+//! `Primary`/`Secondary` weapons of the enemy objects within
+//! [`RANGE_AREA`] cells of the enemy yard when the route is drawn; the
+//! last point is the first point back along the route from the enemy yard
+//! that is at least R + [`RANGE_PAD`] cells from every one of those
+//! objects ([`STOP_SHORT`] short of the yard when no range reads;
+//! `ev=contact` logs the choice, `ev=contact_check` the same distances
+//! again when the last segment starts, the enemy having grown meanwhile);
+//! each point moves to the nearest cell within
 //! [`SNAP`] that a tank can stand on in the squad's ground zone
 //! (`Zone_Normal`), so every point is reachable. Before the first segment
 //! the squad gathers [`GATHER`] cells out (up to [`GATHER_MAX`] frames);
@@ -25,9 +33,13 @@
 //! re-issue count). No other command is given; the probe does not attack.
 //!
 //! Raw lines (judging is X8's reviewer's): `T14 arm= ev=sample seg= t=
-//! alive= over= far= engaged= moving= reissue=` per sample;
-//! `ev=seg` per segment: travel frames, arrived, `over_max`,
+//! alive= over= far= engaged= moving= reissue= enemy_near=` per sample
+//! (`enemy_near`: living enemy objects within [`ENEMY_NEAR`] cells of the
+//! wait point); `ev=seg` per segment: travel frames, arrived, `over_max`,
 //! `over_samples` (unit-samples beyond [`LEASH`]), `alive_samples`,
+//! `hold_samples`, `enemy_samples` (hold samples with `enemy_near` > 0),
+//! `over_samples_enemy` and `alive_samples_enemy` (the `over_samples` and
+//! `alive_samples` of those samples),
 //! `engaged_units` (distinct units with a target during the segment),
 //! plus one `ev=outside` line per unit beyond [`LEASH`] at the segment end,
 //! `reissue_orders`, `reissue_units`, `stops`, `lost`; `ev=end` totals,
@@ -37,8 +49,17 @@
 
 /// Cells between wait points.
 pub const STEP: i32 = 10;
-/// The last wait point stops this many cells short of the enemy yard.
+/// The last wait point stops this many cells short of the enemy yard when
+/// no enemy weapon range reads (fallback of the contact point).
 pub const STOP_SHORT: i32 = 14;
+/// The contact point: the enemy's longest range plus this many cells.
+pub const RANGE_PAD: i32 = 4;
+/// Enemy objects within this many cells of the enemy yard count for the
+/// contact point (the enemy base and what stands around it).
+pub const RANGE_AREA: i32 = 30;
+/// `enemy_near`: enemies within this many cells of the wait point
+/// ([`REISSUE`] + 4).
+pub const ENEMY_NEAR: i32 = REISSUE + 4;
 /// "At the wait point": within this many cells (DESIGN 5.1 step 1, 6).
 pub const LEASH: i32 = 6;
 /// A holding unit farther than this gets its command again.
@@ -113,6 +134,8 @@ mod bot {
         points: [Xy; MAX_POINTS],
         npoints: usize,
         gather: Xy,
+        /// The enemy yard's cell (the route's end).
+        target: Xy,
         seg: usize,
         // Per segment.
         travel: i32,
@@ -120,6 +143,10 @@ mod bot {
         over_max: i64,
         over_samples: i64,
         alive_samples: i64,
+        hold_samples: i64,
+        enemy_samples: i64,
+        over_samples_enemy: i64,
+        alive_samples_enemy: i64,
         engaged_mask: u32,
         stopped_mask: u32,
         reissue_orders: i64,
@@ -132,6 +159,9 @@ mod bot {
         total_reissue_units: i64,
         total_over: i64,
         total_alive: i64,
+        total_enemy_samples: i64,
+        total_over_enemy: i64,
+        total_alive_enemy: i64,
     }
 
     static STATE: Slot<State> = Slot::new(State {
@@ -144,12 +174,17 @@ mod bot {
         points: [(0, 0); MAX_POINTS],
         npoints: 0,
         gather: (0, 0),
+        target: (0, 0),
         seg: 0,
         travel: 0,
         arrived: 0,
         over_max: 0,
         over_samples: 0,
         alive_samples: 0,
+        hold_samples: 0,
+        enemy_samples: 0,
+        over_samples_enemy: 0,
+        alive_samples_enemy: 0,
         engaged_mask: 0,
         stopped_mask: 0,
         reissue_orders: 0,
@@ -161,6 +196,9 @@ mod bot {
         total_reissue_units: 0,
         total_over: 0,
         total_alive: 0,
+        total_enemy_samples: 0,
+        total_over_enemy: 0,
+        total_alive_enemy: 0,
     });
 
     fn ev(s: &State, name: &str) -> Line {
@@ -283,7 +321,9 @@ mod bot {
             s.phase = Phase::Done;
             return;
         };
-        s.npoints = route_points(home, target, STEP, STOP_SHORT, &mut s.points);
+        let stop_short = contact_distance(s, me, home, target);
+        s.target = target;
+        s.npoints = route_points(home, target, STEP, stop_short, &mut s.points);
         line.kv("enemy_x", target.0 as i64)
             .kv("enemy_y", target.1 as i64);
         line.kv("points", s.npoints as i64);
@@ -330,6 +370,173 @@ mod bot {
         emit(&l);
         s.phase = Phase::Gather;
         s.t0 = now;
+    }
+
+    /// Enemy objects within [`RANGE_AREA`] cells of `at` (up to 128), their
+    /// cells in `cells`, and the longest weapon range among them: (count,
+    /// range in leptons, its type, distinct types read).
+    fn enemy_reach(me: House, at: Xy, cells: &mut [Xy; 128]) -> (usize, i64, i64, usize) {
+        let mut find = Find::objects()
+            .near(cell(at), RANGE_AREA * 256)
+            .seen_by(me)
+            .where_prop(Prop::Relation, Op::Eq, 2)
+            .where_prop(Prop::Health, Op::Gt, 0);
+        let mut objs = [0i64; 128];
+        let mut n = 0;
+        let mut after = 0;
+        for _ in 0..16 {
+            let Ok((got, next)) = find.page(&mut objs[n..], after) else {
+                break;
+            };
+            n += got;
+            if next == 0 || n == objs.len() {
+                break;
+            }
+            after = next;
+        }
+        // Types already read (each type once).
+        let mut seen = [NO_HANDLE; 48];
+        let mut nseen = 0;
+        let mut best: (i64, i64) = (0, NO_HANDLE);
+        let mut nc = 0;
+        for &o in &objs[..n] {
+            if let Some(c) = cell_of(o) {
+                cells[nc] = c;
+                nc += 1;
+            }
+            let Ok(t) = get(Techno(o), Prop::Type) else {
+                continue;
+            };
+            if seen[..nseen].contains(&t) {
+                continue;
+            }
+            if nseen < seen.len() {
+                seen[nseen] = t;
+                nseen += 1;
+            }
+            let r = type_range(t);
+            if r > best.0 {
+                best = (r, t);
+            }
+        }
+        (nc, best.0, best.1, nseen)
+    }
+
+    /// The nearest of `cells` to `p` (cells), -1 for none.
+    fn nearest(cells: &[Xy], p: Xy) -> i64 {
+        cells
+            .iter()
+            .map(|&c| dist2(c, p))
+            .min()
+            .map_or(-1, |d| i64::from(probe_kit::isqrt(d)))
+    }
+
+    /// The last wait point's distance from the enemy yard `target` along
+    /// the route from `home` (see the crate docs): the smallest d >= R +
+    /// [`RANGE_PAD`] whose route point is at least R + [`RANGE_PAD`] cells
+    /// from every enemy object near the yard; [`STOP_SHORT`] when no range
+    /// reads. One `ev=contact` line.
+    fn contact_distance(s: &State, me: House, home: Xy, target: Xy) -> i32 {
+        let mut cells = [(0, 0); 128];
+        let (nc, range, rtype, ntypes) = enemy_reach(me, target, &mut cells);
+        let len = probe_kit::isqrt(dist2(home, target));
+        let reach = ((range + 255) / 256) as i32 + RANGE_PAD;
+        let mut stop_short = STOP_SHORT;
+        if range > 0 && len > 0 {
+            stop_short = len;
+            let r2 = reach * reach;
+            for d in reach..=len {
+                let p = (
+                    target.0 + (home.0 - target.0) * d / len,
+                    target.1 + (home.1 - target.1) * d / len,
+                );
+                if cells[..nc].iter().all(|&c| dist2(c, p) >= r2) {
+                    stop_short = d;
+                    break;
+                }
+            }
+        }
+        let mut nb = [0u8; 32];
+        let mut line = ev(s, "contact");
+        line.kw(
+            "contact_point",
+            if range > 0 {
+                "outside_max_range_plus_4"
+            } else {
+                "fallback_14"
+            },
+        );
+        line.kv("enemies", nc as i64).kv("types", ntypes as i64);
+        line.kv("max_range_leptons", range)
+            .kw("max_range_type", type_name(rtype, &mut nb));
+        line.kv("reach", i64::from(reach))
+            .kv("stop_short", i64::from(stop_short));
+        line.kv("route_len", i64::from(len));
+        emit(&line);
+        stop_short
+    }
+
+    /// `ev=contact_check` when the last segment starts: the enemy reach
+    /// and nearest enemy object around the last wait point `w` now.
+    fn contact_check(s: &State, w: Xy, target: Xy) {
+        let mut cells = [(0, 0); 128];
+        let (nc, range, rtype, _) = enemy_reach(s.kit.me, target, &mut cells);
+        let mut nb = [0u8; 32];
+        let mut line = ev(s, "contact_check");
+        line.kv("x", w.0 as i64).kv("y", w.1 as i64);
+        line.kv("enemies", nc as i64)
+            .kv("max_range_leptons", range);
+        line.kw("max_range_type", type_name(rtype, &mut nb));
+        line.kv("reach", ((range + 255) / 256) + i64::from(RANGE_PAD));
+        line.kv("nearest_enemy", nearest(&cells[..nc], w));
+        emit(&line);
+    }
+
+    /// The longer `Range` (leptons) of TechnoType `t`'s `Primary` and
+    /// `Secondary` weapons, 0 when neither reads.
+    fn type_range(t: i64) -> i64 {
+        let mut nb = [0u8; 32];
+        let name = type_name(t, &mut nb);
+        let mut best = 0;
+        for key in ["Primary", "Secondary"] {
+            let mut wb = [0u8; 64];
+            let Ok(raw) = vera20k_sdk::Rules::get(name, key, &mut wb) else {
+                continue;
+            };
+            let w = probe_kit::ini_word(raw);
+            if w.is_empty() {
+                continue;
+            }
+            if let Ok(wt) = TypeRef::weapon(w)
+                && let Ok(r) = get(wt, Prop::Range)
+            {
+                best = best.max(r);
+            }
+        }
+        best
+    }
+
+    /// Living enemy objects within [`ENEMY_NEAR`] cells of `w`.
+    fn enemies_near(me: House, w: Xy) -> i64 {
+        let mut find = Find::objects()
+            .near(cell(w), ENEMY_NEAR * 256)
+            .seen_by(me)
+            .where_prop(Prop::Relation, Op::Eq, 2)
+            .where_prop(Prop::Health, Op::Gt, 0);
+        let mut objs = [0i64; 64];
+        let mut n = 0i64;
+        let mut after = 0;
+        for _ in 0..8 {
+            let Ok((got, next)) = find.page(&mut objs, after) else {
+                break;
+            };
+            n += got as i64;
+            if next == 0 {
+                break;
+            }
+            after = next;
+        }
+        n
     }
 
     /// The nearest cell within [`SNAP`] cells of `p` that tracked units
@@ -428,6 +635,9 @@ mod bot {
 
     fn go(s: &mut State, now: i32) {
         let w = s.points[s.seg];
+        if s.seg + 1 == s.npoints {
+            contact_check(s, w, s.target);
+        }
         let mut units = [Techno(NO_HANDLE); SQUAD];
         let n = alive_units(s, &mut units);
         let o = arm_order(s.arm, &units[..n], w);
@@ -445,6 +655,10 @@ mod bot {
         s.over_max = 0;
         s.over_samples = 0;
         s.alive_samples = 0;
+        s.hold_samples = 0;
+        s.enemy_samples = 0;
+        s.over_samples_enemy = 0;
+        s.alive_samples_enemy = 0;
         s.engaged_mask = 0;
         s.stopped_mask = 0;
         s.reissue_orders = 0;
@@ -525,10 +739,17 @@ mod bot {
             s.reissue_orders += 1;
             s.reissue_units += nagain as i64;
         }
+        let enemy_near = enemies_near(s.kit.me, w);
         if holding {
             s.over_samples += over;
             s.alive_samples += alive_n as i64;
             s.over_max = s.over_max.max(over);
+            s.hold_samples += 1;
+            if enemy_near > 0 {
+                s.enemy_samples += 1;
+                s.over_samples_enemy += over;
+                s.alive_samples_enemy += alive_n as i64;
+            }
         }
         let mut line = ev(s, "sample");
         line.kv("seg", s.seg as i64)
@@ -541,6 +762,7 @@ mod bot {
         line.kv("engaged", engaged).kv("moving", moving);
         line.kv("stopped", nstop as i64)
             .kv("reissued", nagain as i64);
+        line.kv("enemy_near", enemy_near);
         emit(&line);
         (alive_n, within as usize)
     }
@@ -592,7 +814,11 @@ mod bot {
             .kv("alive", alive_n as i64);
         line.kv("over_max", s.over_max)
             .kv("over_samples", s.over_samples);
-        line.kv("alive_samples", s.alive_samples);
+        line.kv("alive_samples", s.alive_samples)
+            .kv("hold_samples", s.hold_samples);
+        line.kv("enemy_samples", s.enemy_samples)
+            .kv("over_samples_enemy", s.over_samples_enemy);
+        line.kv("alive_samples_enemy", s.alive_samples_enemy);
         line.kv("engaged_units", i64::from(s.engaged_mask.count_ones()));
         line.kv("reissue_orders", s.reissue_orders)
             .kv("reissue_units", s.reissue_units);
@@ -621,6 +847,9 @@ mod bot {
         s.total_reissue_units += s.reissue_units;
         s.total_over += s.over_samples;
         s.total_alive += s.alive_samples;
+        s.total_enemy_samples += s.enemy_samples;
+        s.total_over_enemy += s.over_samples_enemy;
+        s.total_alive_enemy += s.alive_samples_enemy;
     }
 
     fn finish(s: &mut State) {
@@ -636,6 +865,9 @@ mod bot {
         line.kv("squad", s.n as i64).kv("alive", alive_n as i64);
         line.kv("over_samples", s.total_over)
             .kv("alive_samples", s.total_alive);
+        line.kv("enemy_samples", s.total_enemy_samples)
+            .kv("over_samples_enemy", s.total_over_enemy);
+        line.kv("alive_samples_enemy", s.total_alive_enemy);
         line.kv(
             "engaged_before_contact",
             i64::from(s.engaged_before_contact.count_ones()),
