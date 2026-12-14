@@ -22,6 +22,7 @@
 | --- | --- | --- |
 | `Cargo.toml` 的 `[profile.release]` | statecraft-draft `118403e`:`Cargo.toml` 的 `[profile.release]` | 加 `codegen-units = 1`；移到 workspace 根 |
 | `.cargo/config.toml` 的 `[target.wasm32-unknown-unknown]` | statecraft-draft `118403e`:`.cargo/config.toml`（与 wasm-sdk `7245c98`:`examples/rust/*/.cargo/config.toml` 相同） | 去掉 `[build] target`，让 `cargo test` 跑宿主；注释改写 |
+| `crates/core/src/logic.rs` | statecraft-draft `118403e`:`src/logic.rs` | 无（`lib.rs` 加 `pub mod logic;`） |
 
 ## 参考但未拷贝
 
