@@ -16,4 +16,6 @@ pub mod banter;
 pub mod botlog;
 pub mod conn;
 pub mod logic;
+pub mod ops;
 pub mod seat;
+pub mod solver;
