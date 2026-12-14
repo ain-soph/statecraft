@@ -12,6 +12,7 @@
 | wasm 构建（debug） | `cargo build --target wasm32-unknown-unknown` |
 | wasm 发布构建 + 检查 + 拷出 | `scripts/build-wasm.sh`（默认全部 cdylib → `out/`；`-p <包>` 只建一个；`OUT=<目录>` 改输出目录） |
 | 检查任意 `.wasm` 能否当 bot 加载 | `python3 scripts/check-wasm.py <文件>...` |
+| `train/` 单元测试（Python，需 `train/.venv`，见 `train/README.md`） | `cd train && .venv/bin/python -m pytest -q` |
 | 提交前全套 | `scripts/check.sh` |
 
 - `scripts/check.sh` 必须通过才能提交：宿主测试、core 不依赖 SDK 且保持 `no_std`、debug 和 release 的每个 wasm 都过

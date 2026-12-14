@@ -1,0 +1,13 @@
+[project]
+name = "statecraft-train"
+version = "0.0.0"
+description = "StateCraft QAT training, export and integer reference (not part of the bot or the engine)"
+requires-python = ">=3.12"
+dependencies = ["torch", "numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

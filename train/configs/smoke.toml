@@ -1,0 +1,20 @@
+# P0 smoke: random-teacher data, W8A8 MLP with a W8A16 output layer, CPU in about 10 seconds.
+run = "smoke"
+seed = 20261214
+device = "auto"
+data = "random-teacher"
+n_rows = 8192
+task = "classify"
+in_dim = 64
+hidden = [128, 128]
+out_dim = 8
+observer = "ema"
+steps = 300
+batch = 256
+lr = 3e-3
+fake_quant_from = 50
+freeze_observers_at = 200
+ckpt_dir = ""
+eval_every = 100
+eval_batches = 4
+export_check = true

@@ -11,6 +11,13 @@ cargo test --workspace
 echo "== eval/ unit tests (pair.py)"
 python3 -m unittest discover -s eval/tests
 
+echo "== train/ unit tests (train/.venv)"
+if [ -x train/.venv/bin/python ]; then
+    (cd train && .venv/bin/python -m pytest -q -p no:cacheprovider)
+else
+    echo "skipped: no train/.venv (setup in train/README.md)"
+fi
+
 echo "== statecraft-core stays SDK-free and no_std"
 if cargo tree -p statecraft-core -e normal --target all | grep -q vera20k-sdk; then
     echo "FAIL: statecraft-core depends on vera20k-sdk" >&2
