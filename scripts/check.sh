@@ -1,5 +1,5 @@
 #!/bin/sh
-# Everything a commit must pass (AGENTS.md): host tests, the core/SDK
+# Everything a commit must pass (AGENTS.md): host tests, eval/ tests, the core/SDK
 # boundary, and every wasm build loadable as a bot (debug and release).
 # Release artifacts land in $OUT (default out/).
 set -eu
@@ -7,6 +7,9 @@ cd "$(dirname "$0")/.."
 
 echo "== host tests"
 cargo test --workspace
+
+echo "== eval/ unit tests (pair.py)"
+python3 -m unittest discover -s eval/tests
 
 echo "== statecraft-core stays SDK-free and no_std"
 if cargo tree -p statecraft-core -e normal --target all | grep -q vera20k-sdk; then
