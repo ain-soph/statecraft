@@ -7,8 +7,19 @@
 # by default, so start from the MVP. Same flags as the SDK examples
 # (YuriPlanet/wasm-sdk 7245c98:examples/rust/*/.cargo/config.toml) and
 # statecraft-draft 118403e:.cargo/config.toml.
+#
+# The two link arguments are the one exception to "leave these flags
+# alone" (AGENTS.md section 1; approved by the P0 orchestrator 2026-12-14,
+# review runs/p0/w3/REVIEW.md S10). rustc's prebuilt `core` keeps
+# relocatable call_indirect table indices as padded 5-byte LEBs, which the
+# engine's loader refuses ("zero byte expected") whenever a panic's
+# formatting path survives (opt-level 1, any indexing). wasm-ld
+# --compress-relocations rewrites them minimally; it needs --strip-debug.
+# They change no target feature and no code.
 [target.wasm32-unknown-unknown]
 rustflags = [
     "-C", "target-cpu=mvp",
     "-C", "target-feature=+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory,+multivalue",
+    "-C", "link-arg=--compress-relocations",
+    "-C", "link-arg=--strip-debug",
 ]

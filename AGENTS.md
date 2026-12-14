@@ -18,6 +18,13 @@
   `check-wasm.py`。
 - `.cargo/config.toml` 不设默认 target：`cargo test` 跑宿主，wasm 构建要写 `--target wasm32-unknown-unknown`。
   它给 wasm32 加的 `target-cpu=mvp` 和特性表照 RFC 0001 §3，不要改。
+  - **唯一例外**：同一组 rustflags 里的两个链接参数 `-C link-arg=--compress-relocations -C link-arg=--strip-debug`
+    （P0 编排者 2026-12-14 批准，依据 `~/workspace/new-ai/runs/p0/w3/REVIEW.md` S10，W3 修复提交加入）。
+    原因：rustc 预编译的 wasm32 `core` 把 `call_indirect` 的表下标写成可重定位的 5 字节填充 LEB，wasm-ld 默认原样保留，
+    引擎加载器拒载（"zero byte expected"）；opt-level 1 下只要有数组下标，越界 panic 的格式化路径就会把它带进来。
+    压缩重定位把这些 LEB 改成最短编码（必须配 `--strip-debug`，否则链接器报错）。只是链接参数，不动特性表，
+    不改代码，release 产物只有 sha 变化。
+  - 因此**不许**再加 `[profile.*.package.*]` 的 opt-level 覆盖（`check.sh` 会拒绝）；debug 构建一律 opt-level 1。
 - `[profile.dev]` 的 `opt-level = 1` + `lto = true` 不要去掉：rustc 预编译的 wasm32 `core` 带 reference types，
   不经 LTO 重编时 debug 产物会被引擎拒载（"zero byte expected"，已用 `bbc59d12b3` 的加载器核实）。
 - `scripts/build-wasm.sh` 只更新 `$OUT/SHA256SUMS` 里自己写出的那几行，`OUT` 可以指向共用的 Bots 目录。

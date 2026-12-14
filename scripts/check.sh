@@ -21,6 +21,13 @@ grep -q '^#!\[cfg_attr(not(test), no_std)\]' crates/core/src/lib.rs || {
     exit 1
 }
 
+echo "== no per-package opt-level overrides (AGENTS.md section 1)"
+if grep -n '^\[profile\.[a-z]*\.package\.' Cargo.toml crates/*/Cargo.toml probes/*/Cargo.toml; then
+    echo "FAIL: [profile.*.package.*] overrides are not allowed; debug wasm loads at opt-level 1" >&2
+    echo "      through the link arguments in .cargo/config.toml" >&2
+    exit 1
+fi
+
 echo "== debug wasm build"
 cargo build --target wasm32-unknown-unknown --workspace
 python3 scripts/check-wasm.py target/wasm32-unknown-unknown/debug/*.wasm
