@@ -1,0 +1,241 @@
+# bot 结构化日志格式 `SC1`
+
+P0-TASKS S3 的产出。依据 DESIGN v1.0 §4.4（日志字段、真接触去重）、§4.7（engagement-predictor 的标签）、§4.2（预测器特征）、
+§2.8（op 预算、256 行日志缓冲）、§8.5 T9（真接触交战数/局、无接触、途中撤退、日志缺口）、§0.1 问 9（`log` 的行宽和前缀）。
+
+| 文件 | 内容 |
+| --- | --- |
+| `docs/log-format.md` | 本规格 |
+| `docs/log-format.schema.tsv` | 机器可读的 schema（记录、字段顺序和类型、词表、特征组、常数）。**由 Rust 生成，不手改**：`BOTLOG_BLESS=1 cargo test -p statecraft-core botlog`；测试 `schema_file_is_current` 保证它和代码一致 |
+| `docs/log-format.samples.txt` | 样例行，每种记录至少一行；Rust 和 Python 两个解析器都逐字节往返 |
+| `crates/core/src/botlog.rs` | 写入侧 API（类型化记录、`Writer`、`ContactWindow`、`Who`）、格式化器、解析器、宿主测试；`no_std`、无依赖 |
+| `eval/botlog.py` | Python 解析器：读 sim-bench 输出，按座位汇总（T9），导出预测器标签；局末行复用 `eval/pair.py` 的 `parse_log` |
+
+## 1. 和已有格式的关系（不重复定义）
+
+本格式只管 **bot 自己通过 `log` 写的行**（下表最后一行）。其余各行归各自的提交，这里只引用：
+
+| 行 | 谁写 | 定义在 | 解析 |
+| --- | --- | --- | --- |
+| `bot seat=N house= launch_seat= file= sha256= stopped= stop_tick= frames= ops_p50= ops_p99= ops_max= domains= domains_seen= reason=`、`bot_audit seat=N …` | sim-bench，U1（PR #6352，`6fe0d88f4e`） | `vera20k-wt/simbench-bot/src/bin/sim_bench_bots.rs` `report` | `pair.parse_log`（`g['bots']`、`g['audit']`） |
+| `module_log tick=N <模块的一行>`；整帧写满时 `module_log tick=N (the log is full: older lines of this frame may be lost)` | sim-bench，U1 | 同上 `drain_log` | `botlog.parse_module_log` |
+| `BOT_OPS seat= p50= p99= max= max_tick=` | E3 本地补丁（进行中） | P0-TASKS E3 / DESIGN §8.5 | `botlog.read_run(...)['bot_ops']`（只按 `key=value` 读，不定死字段） |
+| PROBE 行里的 bot 座位信息 | E3 本地补丁（进行中） | E3 | 未解析（格式未定；`pair.parse_log` 照旧只读 PROBE 的 `defeated=`） |
+| `ECON seat= tick= ev=start\|dock\|sell\|sum …` | E0 本地提交 | `new-ai/runs/p0/zero-bonus.md` §3 | `pair.parse_log`（`g['econ']`） |
+| **`SC1 …`**（本文） | bot（`statecraft.wasm`、W1 的 `sc-port.wasm`） | 本文 + `log-format.schema.tsv` | `botlog.parse_body`；Rust `statecraft_core::botlog::parse` |
+
+引擎给 bot 的每行加前缀 `<文件名> (seat <L>): `（`ext_modules/mod.rs` `SimHost::log`；模块没有名字时文件名处是 `bot`）。
+**`L` 是引擎的 launch 座位**（`raw_slot_index + 1`），不是 `--bot N` 的 `N`；两者的对应在局末 `bot seat=N … launch_seat=L`
+行里。`eval/botlog.py` 按这一行把 `L` 换成 `N`；没有局末行（崩溃）时座位记作 `L<L>`。
+
+同一个 `log` 调用里也有自由文本（嘲讽台词、旧代码的 `SC status …` 行）。规则：**自由文本不得以 `SC1 ` 开头**；解析器把
+不以 `SC1 ` 开头的行计入 `text`，不报错。
+
+## 2. 行的语法
+
+```
+SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
+```
+
+- 行体（bot 传给 `log` 的字符串，不含引擎前缀）只用可打印 ASCII（0x20–0x7E），单个空格分隔，首尾无空格，**≤160 字节**。
+- `SC1`：格式族和版本。`<rec>`：记录类型（§3）。
+- `q`：本 bot 已发出的结构化行序号，从 0 起，按 65536 回绕；`Writer` 自己丢弃的行**不占序号**（§4），所以 `q` 跳号 =
+  行在发出后丢了（引擎 256 行缓冲溢出）。
+- `t`：bot 写这行时的帧号（SDK `frame()`）。sim-bench 的 `module_log tick=` 是排空时的帧号，两者可能差 1，解析器不比较。
+- 之后是该记录的字段，**全部出现、顺序固定**（schema 的顺序）。可选字段没有值时写 `-`，不能省略。
+- 值是规范形式，解析器只认这一种写法（因此"解析后再格式化"逐字节相同）：
+
+| 类型 | 取值 | 写法 | 最宽 |
+| --- | --- | --- | --- |
+| `n` | 0..=65535 | 十进制，无前导 0 | 5 |
+| `u` | 0..=4294967295 | 同上 | 10 |
+| `i` | i32 | 十进制，负数带 `-`，无 `-0`、无 `+` | 11 |
+| `pm` | 0..=1000（千分比） | 同 `n` | 4 |
+| `b` | 0 或 1 | | 1 |
+| `pt` | 格坐标 | `x,y`，各为 `n` | 11 |
+| `hex` | u32 | 恰好 8 位小写十六进制 | 8 |
+| `tok/<词表>` | 词表里的一个词（≤8 字符） | 原样 | 词表最长词 |
+| `list` | 1..=8 个 i32 | 逗号分隔 | 95 |
+
+每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `oc` 155、`cd` 153、`ft` 148。
+
+## 3. 记录
+
+类别（`Writer` 的掩码位）：`core`=1、`decide`=2、`learn`=4。表中 `?` 表示可选（可写 `-`）。
+
+| 记录 | 类别 | 字段（顺序固定） | 何时写 |
+| --- | --- | --- | --- |
+| `hi` | core | `house:n mask:n diag:n cgap:n cap:n build:hex` | `on_scenario_start` 一次：家序号（`SeatHouse` 去掉引用位）、认领的 `ControlDomains`、本 `Writer` 的类别掩码、交战窗口间隔帧数、每帧行数上限、构建号（源提交或 wasm 摘要前 8 位） |
+| `dec` | decide | `what:tok/what from:i? to:i? why:tok/dwhy?` | 战略层改设定：紧急等级、战略档位、profile、进攻性、兵力份额等 |
+| `tk` | decide | `th:n cand:n pre:n pick:n keep:n cost:u` | 每次行动思考（多选求解，DESIGN §3.3）：思考号、生成候选数、公式预筛后进完整打分的数、新选中数、保留的运行中行动数、本次自计量 op（宿主公式） |
+| `cd` | decide | `th:n k:n fam:tok/fam tgt:pt? net:i adj:i? ps:pm lo:u dur:n sel:b rej:tok/rej?` | 预筛后的每个候选一行：名次、战术族、目标格、净值（§3.2，含模型修正）、模型修正量（无模型写 `-`）、成功概率、预计我方损失值、预计持续帧、是否选中、**放弃原因**（选中写 `-`） |
+| `oo` | core | `op:n th:n? fam:tok/fam tgt:pt? n:n val:u eta:n?` | 行动开始：行动号、选中它的思考号（求解器之外的行动写 `-`）、族、目标、兵数、兵值、预计到达帧数 |
+| `oc` | core | `op:n res:tok/res dur:u eng:n ctc:u lo:u ko:u lc:n kc:n goal:pm? why:tok/why?` | **行动结果行**：结果、历时、交战数、接触帧、我方损失值、击毁敌方值、我方损失数、击毁数、目标完成度（千分比；族没有目标时 `-`）、原因 |
+| `pr` | learn | `op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm` | 交战预测（行动开始时必写；之后的思考可再写）：真接触概率、接触条件下我方损失比例、敌方损失比例、持续帧数，以及规则基线（兰彻斯特）的两个比例 |
+| `ft` | learn | `op:n th:n? g:tok/g v:list` | 预测的决策前特征，每组一行（§6），紧跟同一 `op`、`th`、`t` 的 `pr` |
+| `eo` | core | `eng:n op:n n:n val:u en:n ev:u at:pt? who:hex` | **交战开始**（一个接触窗的第一次接触）：交战号、行动号、我方参与数和值、接触中的敌方数和值、位置、参与者哈希 |
+| `ec` | core | `eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n` | **交战结束**：结束方式、首末接触样本的帧差、接触帧（接触样本数 × 采样间隔）、双方损失（值、数）、开窗后加入的我方单位数 |
+| `err` | core | `code:tok/code at:tok/erat a:i? b:i?` | bot 自己发现并活下来的错误（命令被拒、读失败、`find` 超预算等）；`a`、`b` 是附带数字（如命令号、句柄低位） |
+| `bud` | core | `kind:tok/kind used:u lim:u task:tok/task n:n` | 预算告警：超软上限 22 万、接近 35 万、宽扫描开始时已用量超线、任务被推迟、一次性预算偏高；`used`/`lim` 是自计量值和比较的门槛，`n` 推迟的任务数 |
+| `gap` | core | `lost:u from:u to:u` | `Writer` 为守每帧上限丢掉的行数和首末帧（§4）；不受类别掩码限制 |
+
+词表（完整列表见 `log-format.schema.tsv`；含义见 `botlog.rs` 各枚举的文档）：
+
+| 词表 | 词 |
+| --- | --- |
+| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push` |
+| `rej`（放弃原因） | `low budget res excl prereq timing cap risk hold other` |
+| `res`（行动结果） | `done fail wiped retr rway noc cancel recall merge`；`rway` = 途中撤退（未接触就撤），`noc` = 无接触结束 |
+| `why` | `goal timeout ratio urgent budget tgone nounits other` |
+| `end`（交战结束） | `gap retr wiped clear opend` |
+| `src` | `rule model clamp off`（§4.3：规则、规则 × 夹紧后的模型修正、修正撞夹紧、模型跳过取规则值） |
+| `g` | `fo fe cr rg df rf ot`（§6） |
+| `what` / `dwhy` | `urg lvl prof aggr share tech expand other` / `threat econ loss gain timer ini other` |
+| `code` / `erat` | `refused invalid notfound readfail oob format invariant other` / `order read find write tick init event log other` |
+| `kind` / `task` | `soft near scan defer init` / `percep infl decide prod ore orders log other` |
+
+ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` 思考号、`op` 行动号、`eng` 交战号；同一座位内唯一。
+
+## 4. 每帧行数、日志缺口、op 成本
+
+- 引擎在两次排空之间保留 **256 行，所有模块共用**（`ext_state::LOG_KEPT`），满了丢最旧的；U1 的 sim-bench 每帧排空一次，
+  某帧写满时多打一行 `(the log is full …)`。
+- `Writer::new(mask, cap)` 每帧最多发 `cap` 行（默认 `DEFAULT_LINES_PER_FRAME` = 256/8 = 32：8 个 bot 座位都写满也不溢出）。
+  超出的行不发、不占 `q`，计入待报数；下一次有空位时（下一次 `emit`，或每帧开头调用的 `flush`）先发一行 `gap lost= from= to=`。
+  上限至少 2（留给 `gap` 行）。
+- 所以缺口有三种证据，解析器都报：`gap` 行（bot 自己丢的）、`q` 跳号（发出后被引擎丢的）、sim-bench 的 full 行
+  （本帧可能有模块丢行，不分座位）。
+- 自由文本（台词）也占 256 行的份额，不经 `Writer`，不计入 `cap`；台词本来就限频（BANTER.md）。
+- 显示：引擎每帧把前 8 行（所有模块合计）截到 160 字符（含前缀）显示给玩家；日志文件和 `module_log` 是整行。结构化行
+  是诊断输出，发布构建应关掉（`mask=0`，§0.1 问 9），否则会挤占台词的 8 行显示位。
+- op：每次 `log` 引擎收 50 + 行字节数（`log_host_ops`，即每行最多 210）；格式化本身另算指令。`LINE_OPS_ESTIMATE` = 4,000/行
+  是**未实测**的保守估计，调度器按它申报（§2.8 策略 1）；W4 式的微基准实测后替换。按估计，一帧写满 32 行约 13 万 op，
+  所以常态应远低于上限：`core` 类只在行动和交战的边沿写，`decide`/`learn` 只在思考的那一帧写（一次思考约
+  `tk` + 预筛候选数 + 每个新行动 `oo` + `pr` + 7 行 `ft`）。
+
+## 5. 交战：定义、去重、和 T9 的计数
+
+**交战 = 一个行动在一个连续接触窗里的战斗**（DESIGN §4.4"行动 + 参与者 + 连续接触窗"）。写入侧用
+`ContactWindow`（每个行动一个）实现：
+
+1. 每次战术轮对每个运行中的行动采样一次 `contact`：该行动的单位本轮受到敌方伤害，或有敌方对象在其武器射程内。
+   `stride` 是距上次采样的帧数。
+2. 无窗时遇到接触 → 开窗，写 `eo`（参与者 = 行动当前的单位，`who` = 它们的 `Who` 哈希）。
+3. 窗内：接触样本累加 `ctc += stride`；没有接触的时间**超过 `cgap` 帧**（默认 `CONTACT_GAP_FRAMES` = 90，写在 `hi` 行）才关窗，
+   写 `ec end=gap`；撤退、全灭、无敌、行动结束时用 `close()` 立即关窗，`end` 分别是 `retr wiped clear opend`。
+4. 关窗后再接触是新的交战（新 `eng` 号）。开窗后加入的单位只计入 `ec join=`，不另开交战；两个行动打同一场仗各算一次
+   （各是一个决策）。
+
+旧计数的毛病（§4.4：StateCraft 进入 `M_ENGAGE` 就加一，无接触的行军超时也算）由此去掉：没有接触就没有 `eo`；
+这类行动以 `oc res=noc`（无接触）或 `oc res=rway`（途中撤退）结束。
+
+解析器的去重（防写入侧出错）：同一座位里，`eo` 的 `(op, who)` 与一个仍开着的交战相同，或在它最后一次接触后 ≤`cgap` 帧内，
+就并入那个交战（计 `eng_dup`）；合并后的结束值是各段之和，`dur` 从第一次开窗算到最后一次接触。
+
+`python3 eval/botlog.py summary LOG...` 每个 bot 座位一行（TSV，`--json` 另存），T9 用的列：
+
+| 列 | 含义 |
+| --- | --- |
+| `eng` | 真接触交战数（去重后） |
+| `eng_dup` / `eng_open` / `eng_orphan_close` | 被并入的重复 `eo` / 局末仍开着的交战 / 没有对应 `eo` 的 `ec` |
+| `noc` / `rway` | 无接触结束的行动 / 途中撤退的行动；其余结果在 `res_*` 列 |
+| `ops` / `ops_open` | 行动数 / 局末未结束的行动 |
+| `gap_lines` / `q_lost` / `log_full` | `gap` 行报告的丢行数 / `q` 跳号丢行数 / sim-bench full 行数（整局，不分座位） |
+| `bad` / `text` / `sc1` | 不合格式的 `SC1` 行 / 自由文本行 / 合格的结构化行 |
+| `stopped` `stop_tick` `ops_p99` `ops_max` | 取自局末 `bot` 行和 `BOT_OPS` 行（有 `BOT_OPS` 时用它） |
+
+`python3 eval/botlog.py check LOG...` 列出所有不合格行、跳号和 full 行，有不合格行时退出码 1。
+
+## 6. engagement-predictor 的标签和特征
+
+**标签**（`python3 eval/botlog.py labels LOG... [--horizon 900]`，每个 `pr` 一个 JSON 对象）：取 `pr` 之后
+`LABEL_HORIZON_FRAMES` = 900 帧（§4.4"900 帧看交换"）内开窗的、同一 `op` 的交战（去重后）：
+
+- `contact` = 有无这样的交战；`n_eng` = 个数；
+- 有接触时：`lo` = ⌊1000 × Σ`ec.lo` / Σ`eo.val`⌋，`ko` = ⌊1000 × Σ`ec.ko` / Σ`eo.ev`⌋（与 `pr.lo`/`pr.ko` 同为接触条件下的损失比例），
+  `dur` = Σ`ec.dur`，`ctc` = Σ`ec.ctc`；
+- `censored`：窗口超出局末且行动未结束（`run ended`）、有交战没关（`engagement open`）、窗口内有缺口证据（`log gap`）。
+  删失样本留给训练端决定取舍，不丢。
+- 每条带同一 `(op, th, t)` 的 `ft` 特征（`feat`，按组）和 `feat_complete`（7 组齐全）。快照分叉的标签（§4.4 三类分叉）
+  在 P1 由场景工具产生，行格式相同。
+
+**特征组**（`ft g=`，每组元素顺序固定，见 schema 的 `group` 行）。覆盖 DESIGN §4.2 交战预测器特征表的每一组；
+24 维特征由训练端从这些原始量算出（比例、差值、对数等），日志只记原始量：
+
+| 组 | 元素 | §4.2 来源 | 单位 |
+| --- | --- | --- | --- |
+| `fo` 我方兵力 | `at ai aa sg hl hp hpin n`：反甲、反步兵、对空、攻城、治疗各能力类的价值，总血量，**射程内**有效血量，单位数 | 双方兵力 | 价值 = 造价；血量 = Strength 点 |
+| `fe` 敌方兵力 | 同 `fo` | 双方兵力 | 同上 |
+| `cr` 克制与溅射 | `dpo dpe dpoin dpein splo sple dnso dnse`：我→敌、敌→我按对方护甲构成加权的 DPS，射程内的同两项，双方溅射火力占比，双方密集度 | 克制、溅射 | DPS = 每 100 帧伤害；占比千分比；密集度 = 每 3×3 格平均单位数 × 100 |
+| `rg` 射程 | `r50o r90o r50e r90e inro inre`：双方射程 50/90 分位，双方射程内兵力比例 | 射程 | 射程 lepton（每格 256）；比例千分比 |
+| `df` 固定防御与地形 | `dpg dpa dtg dta choke water land fire`：路径上和目标处的对地/对空防御价值，隘口数，渡水（0/1），登陆（0/1），可达射击格比例 | 固定防御、地形 | 价值；可达射击格千分比 |
+| `rf` 援军 | `ro3 ro6 ro9 re3 re6 re9`：双方 300/600/900 帧内可到达的价值 | 援军 | 价值 |
+| `ot` 其他 | `veto vete mulo mule stale`：双方老兵比例，双方难度倍率，信息陈旧度 | 其他 | 千分比；倍率 ×1000；帧 |
+
+单位一栏是本格式的约定；某项 bot 暂时算不出时写 0 并在提交说明里记下，不改列。改动元素表就是改 schema（§8）。
+
+## 7. API
+
+**Rust**（`statecraft_core::botlog`，`no_std`、无分配、无依赖）：
+
+```rust
+use statecraft_core::botlog::{self, class, Cell, ContactWindow, EngOpen, Step, Who, Writer};
+
+// 壳的状态里（crates/wasm 的 Slot）：一个 Writer，每个运行中的行动一个 ContactWindow
+let mut w = Writer::new(class::ALL, botlog::DEFAULT_LINES_PER_FRAME);
+let mut sink = |s: &str| log(s); // SDK 的 log
+w.flush(frame, &mut sink);        // 每帧开头：补发待报的 gap 行
+match win.sample(frame, contact, stride, u32::from(botlog::CONTACT_GAP_FRAMES)) {
+    Step::Opened => {
+        let who = units.iter().fold(Who::new(), |h, u| h.with(*u)).value();
+        w.emit(frame, &EngOpen { eng, op, n, val, en, ev, at: Some(Cell { x, y }), who }, &mut sink);
+    }
+    Step::Closed(c) => { /* emit EngClose { dur: c.dur, ctc: c.ctc, end: EngEnd::Gap, .. } */ }
+    Step::Quiet | Step::Continued => {}
+}
+if w.enabled(class::LEARN) { /* 开了才去算特征 */ }
+```
+
+- 每种记录一个 `pub` 字段的结构体（`Hi Decision Think Candidate OpOpen OpClose Prediction Features EngOpen EngClose Fault Budget Gap`），
+  字段顺序就是行里的顺序；`Option<_>` 字段是可选字段。千分比用 `Permille`，坐标 `Cell`，哈希 `Hex32`，特征 `List::new(&[..])`。
+- `Writer::emit` 返回 `Sent`/`Off`（类别没开，不占序号）/`Dropped`（本帧满）。记录值越界（如 `Permille(1001)`、特征个数和组不符）
+  时不发原行，改发 `err code=format at=log a=<记录序号> b=<字段序号>`。
+- `format`/`format_vals` 只格式化；`parse` 解析行体（不含前缀）为 `Parsed`，`Parsed::format` 还原；`RECORDS`/`VOCABS`/`FEAT_ELEMENTS`
+  是 schema；`write_schema` 生成 `log-format.schema.tsv`。
+
+**Python**（`eval/botlog.py`，只用标准库）：`parse_body`、`format_rec`、`parse_module_log`、`read_run`（含 `pair.parse_log` 的
+结果 `['end']`）、`engagements`、`operations`、`summarize`、`labels`；命令行见 §5、§6。
+
+## 8. 版本和改动规则
+
+- schema 的唯一来源是 `crates/core/src/botlog.rs`。改完跑 `BOTLOG_BLESS=1 cargo test -p statecraft-core botlog` 重写
+  `log-format.schema.tsv`，同一提交里改本文和样例；`scripts/check.sh` 会因 schema 文件过期失败。
+- 只**加**记录类型或词，旧行仍然有效：版本不变（旧解析器会把新词报成不合格，升级解析器即可）。
+- 改已有记录的字段（增删、换顺序、换类型或单位）、删词或改特征组元素：版本升为 `SC2`，并保留读 `SC1` 的能力直到旧日志不再需要。
+
+## 9. 交给 W1（sc-port 第 5 步）
+
+sc-port 在旧仓库（`statecraft-draft` 分支 `p0/sc-port`），可以用路径依赖直接用本 crate
+（`statecraft-core = { path = "../../statecraft/crates/core" }`，core 无依赖、`no_std`），或按本文自己实现同样的行。
+参照臂至少写 `core` 类：`hi`、`oo`/`oc`、`eo`/`ec`、`err`、`bud`、`gap`（T9 只要这些）；`decide`/`learn` 可不写。
+对应关系建议：
+
+- 一个行动 = 一个行动槽的一次出击（从出发到回到 `M_IDLE`），每次出击分配新 `op` 号；`fam` 用槽名映射：`home`→`defend`、
+  `attack`→`main`、`harass`、`naval`，`emerg`、`reserve`、`sniper`、`push` 照用；`pool` 不是行动，不写。
+- 接触采样在 `after_tactics` 里：本轮该槽 `kills_now`/`losses_now` 有增量，或 `can_hit` 意义下有敌方在射程内。
+- `oc res`：到达并完成 → `done`；有过接触后按赔率撤退（`retreats` 加一）→ `retr`；未接触就撤（紧急回防）→ `rway`；
+  行军超时或目标消失且从未接触 → `noc`；全灭 → `wiped`。`lo`/`ko` 用 `sortie_losses`/`sortie_kills`。
+- squad 层（`squad::push`/`sniper`）自己的出击也按上面写，不能漏（`sc-port.md` 末节）。
+
+## 10. 和 P0-TASKS / DESIGN 的差异
+
+1. **160 的含义**：P0-TASKS S3 和 DESIGN §0.1 问 9 说 bot `log` "每行上限 160"。`bbc59d12b3` 的引擎实际是：只把**显示给玩家**的
+   前 8 行截到 160 字符（含 `文件名 (seat N): ` 前缀），日志文件和 sim-bench 的 `module_log` 不截断（`SimHost::log`、
+   `wasm-ext host::log` 只按字节收 op）。本格式按任务要求把**行体**限在 160 字节以内；带前缀后可能超过 160，只影响屏显。
+2. **256 行是全模块共用、两次排空之间的总数**（不是每个 bot 每帧 256）；默认每 bot 每帧 32 行由此而来。
+3. **"core 里的行格式编码/解析器"**：Rust 侧做了编码和解析；sim-bench 输出的读取和统计放在 `eval/botlog.py`（与 `pair.py`
+   同处），因为 T9 的验收在宿主上用 Python 跑。
+4. **24 维特征**：日志记 7 组共 49 个原始量（§6），不是 24 维成品；24 维由训练端从原始量算出，这样改特征工程不用改 bot。
+5. **格式化 op 未实测**：`LINE_OPS_ESTIMATE` 是估计值，见 §4。
+6. **`pair.py` 未改**：`eval/botlog.py` 复用 `pair.parse_log`（局末行）和 `pair.kv`，没有再写一份；`pair.py` 本身不读 `module_log`
+   和 `BOT_OPS`，需要时从 `botlog.read_run` 取。

@@ -1,0 +1,47 @@
+# StateCraft bot log schema. Generated from crates/core/src/botlog.rs by its test
+# schema_file_is_current (BOTLOG_BLESS=1 cargo test -p statecraft-core botlog); do not edit.
+# Read by eval/botlog.py. Spec: docs/log-format.md.
+version	SC1
+const	max_line	160
+const	list_max	8
+const	engine_log_kept	256
+const	lines_per_frame	32
+const	contact_gap	90
+const	label_horizon	900
+class	core	1
+class	decide	2
+class	learn	4
+common	q:n t:u
+rec	hi	core	house:n mask:n diag:n cgap:n cap:n build:hex
+rec	dec	decide	what:tok/what from:i? to:i? why:tok/dwhy?
+rec	tk	decide	th:n cand:n pre:n pick:n keep:n cost:u
+rec	cd	decide	th:n k:n fam:tok/fam tgt:pt? net:i adj:i? ps:pm lo:u dur:n sel:b rej:tok/rej?
+rec	oo	core	op:n th:n? fam:tok/fam tgt:pt? n:n val:u eta:n?
+rec	oc	core	op:n res:tok/res dur:u eng:n ctc:u lo:u ko:u lc:n kc:n goal:pm? why:tok/why?
+rec	pr	learn	op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm
+rec	ft	learn	op:n th:n? g:tok/g v:list
+rec	eo	core	eng:n op:n n:n val:u en:n ev:u at:pt? who:hex
+rec	ec	core	eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n
+rec	err	core	code:tok/code at:tok/erat a:i? b:i?
+rec	bud	core	kind:tok/kind used:u lim:u task:tok/task n:n
+rec	gap	core	lost:u from:u to:u
+vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push
+vocab	rej	low budget res excl prereq timing cap risk hold other
+vocab	res	done fail wiped retr rway noc cancel recall merge
+vocab	why	goal timeout ratio urgent budget tgone nounits other
+vocab	end	gap retr wiped clear opend
+vocab	src	rule model clamp off
+vocab	g	fo fe cr rg df rf ot
+vocab	what	urg lvl prof aggr share tech expand other
+vocab	dwhy	threat econ loss gain timer ini other
+vocab	code	refused invalid notfound readfail oob format invariant other
+vocab	erat	order read find write tick init event log other
+vocab	kind	soft near scan defer init
+vocab	task	percep infl decide prod ore orders log other
+group	fo	at ai aa sg hl hp hpin n
+group	fe	at ai aa sg hl hp hpin n
+group	cr	dpo dpe dpoin dpein splo sple dnso dnse
+group	rg	r50o r90o r50e r90e inro inre
+group	df	dpg dpa dtg dta choke water land fire
+group	rf	ro3 ro6 ro9 re3 re6 re9
+group	ot	veto vete mulo mule stale

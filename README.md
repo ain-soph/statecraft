@@ -19,14 +19,14 @@ VERA20K（红警 2 / 尤里的复仇引擎）的电脑对手 bot：一个 `vera:
 | `scripts/build-wasm.sh` | release 构建全部 cdylib，检查后拷到 `$OUT`（默认 `out/`），更新 `SHA256SUMS` |
 | `scripts/check-wasm.py` | 不用引擎，按 vera20k `bbc59d12b3` 的加载规则检查 `.wasm` 能否入座 |
 | `scripts/wasm-install.py` | `build-wasm.sh` 用：从 cargo 的 JSON 输出取产物、检查、拷贝、写校验和 |
-| `docs/`（S3 建） | 规格文档（`log-format.md` 等） |
-| `eval/` | 评估统计：`pair.py`（得分率、换座位配对差、按图分层 + 种子聚类自助法、硬目标检验，DESIGN §8.2，P0-TASKS S2），`tests/` 是它的单元测试 |
+| `docs/` | 规格文档：`log-format.md`（bot 结构化日志 `SC1`，S3）及其 `log-format.schema.tsv`（由 `crates/core/src/botlog.rs` 生成）、`log-format.samples.txt` |
+| `eval/` | 评估统计：`pair.py`（得分率、换座位配对差、按图分层 + 种子聚类自助法、硬目标检验，DESIGN §8.2，P0-TASKS S2）；`botlog.py`（读 bot 的 `SC1` 日志行：按座位汇总交战/行动/缺口，导出交战预测器标签，P0-TASKS S3）；`tests/` 是它们的单元测试 |
 | `PROVENANCE.md` | 搬运和 vendored 文件的来源表 |
 
 和 P0-TASKS R2 的建议结构相比的调整：
 - `crates/wasm` 的库名是 `statecraft`，所以产物直接叫 `statecraft.wasm`；
 - 多了 `scripts/check-wasm.py`、`scripts/wasm-install.py`（加载规则检查、共享输出目录的校验和合并）；
-- provenance 说明写在 `PROVENANCE.md` 和 `AGENTS.md` §5，`docs/` 留给 S3 创建。
+- provenance 说明写在 `PROVENANCE.md` 和 `AGENTS.md` §5，`docs/` 由 S3 创建。
 
 ## 快速开始
 

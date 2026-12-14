@@ -13,5 +13,6 @@
 #![forbid(unsafe_code)]
 
 pub mod banter;
+pub mod botlog;
 pub mod logic;
 pub mod seat;
