@@ -12,5 +12,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod banter;
 pub mod logic;
 pub mod seat;
