@@ -6,7 +6,7 @@
 //!
 //! | arm | candidates | solver |
 //! | --- | --- | --- |
-//! | `base` | 32 | none: instance and log line only (the overhead) |
+//! | `base`, `base8`, `base12` | 32, 8, 12 | none: instance and log line only (the overhead; W4 review S5) |
 //! | `gs8`, `gs12`, `gs32` | 8, 12, 32 | greedy, then swap improvement |
 //! | `g32` | 32 | greedy only (the swap phase's share at 32) |
 //! | `ex8` | 8 | every subset (the online "exhaust at most 8" question) |
@@ -172,12 +172,14 @@ pub struct Arm {
 }
 
 pub const BASE: Arm = Arm { name: "base", n: 32, solver: Solver::None };
+pub const BASE8: Arm = Arm { name: "base8", n: 8, solver: Solver::None };
+pub const BASE12: Arm = Arm { name: "base12", n: 12, solver: Solver::None };
 pub const GS8: Arm = Arm { name: "gs8", n: 8, solver: Solver::GreedySwap };
 pub const GS12: Arm = Arm { name: "gs12", n: 12, solver: Solver::GreedySwap };
 pub const GS32: Arm = Arm { name: "gs32", n: 32, solver: Solver::GreedySwap };
 pub const G32: Arm = Arm { name: "g32", n: 32, solver: Solver::Greedy };
 pub const EX8: Arm = Arm { name: "ex8", n: 8, solver: Solver::Exhaustive };
-pub const ARMS: [Arm; 6] = [BASE, GS8, GS12, GS32, G32, EX8];
+pub const ARMS: [Arm; 8] = [BASE, BASE8, BASE12, GS8, GS12, GS32, G32, EX8];
 
 /// The instances' seed base ("T13").
 pub const SEED: u64 = 0x5C13_7133;
@@ -213,9 +215,16 @@ const fn model(per_pred: u64, per_eval: u64, per_feas: u64, per_subset: u64, per
 /// residuals in `~/workspace/new-ai/runs/p0/w4/README.md`). Everything of
 /// a frame but its two host calls: instance generation, the solve, the
 /// stub, the line. T13 checks them on other seeds.
+///
+/// `CALIB_NONE` (instance generation and the line) is linear in the
+/// candidate count: at 32 it is the c5 fit's 46,545, unchanged; the slope
+/// is the least-squares fit, with that point fixed, to the W4 fix's smoke
+/// games of `base8` and `base12` (seeds 1 and 2, engine minus host 18,990
+/// and 18,774 at 8, 23,397 and 24,035 at 12;
+/// `~/workspace/new-ai/runs/p0/w4/fix/smoke/s1.tsv`).
 pub const CALIB_NONE: Calib = Calib {
-    fixed: 46_545,
-    per_cand: 0,
+    fixed: 46_545 - 32 * 1_148,
+    per_cand: 1_148,
     model: CostModel::ZERO,
     per_iter: 0,
 };
@@ -400,6 +409,66 @@ pub mod bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use statecraft_core::solver::{Instance, Predictor, Set};
+
+    /// The stub, counting the solve's rounds: [`Predictor::flush`]
+    /// boundaries with at least one call before them (W4 review M4).
+    #[derive(Default)]
+    struct Rounds {
+        stub: Stub,
+        rounds: u32,
+        pending: bool,
+    }
+
+    impl Predictor for Rounds {
+        fn value(&mut self, inst: &Instance, c: usize, set: Set) -> i64 {
+            self.pending = true;
+            self.stub.value(inst, c, set)
+        }
+
+        fn flush(&mut self) {
+            if self.pending {
+                self.rounds += 1;
+                self.pending = false;
+            }
+        }
+    }
+
+    /// `think`'s solve for `arm` on instance seed `seed`, with the round
+    /// counter; `limits` as `think` (capped) or [`Limits::NONE`].
+    fn solve_counted(arm: Arm, seed: u32, limits: Limits) -> (Solution, Rounds) {
+        let inst = synth::generate(synth::frame_seed(SEED, seed.into(), arm.n), arm.n);
+        let prep = Prepared::new(&inst);
+        let mut r = Rounds::default();
+        let s = match arm.solver {
+            Solver::None => Solution::default(),
+            Solver::Greedy => solver::greedy(&inst, &prep, &mut r, limits),
+            Solver::GreedySwap => solver::greedy_swap(&inst, &prep, &mut r, limits),
+            Solver::Exhaustive => solver::exhaustive(&inst, &prep, &mut r, limits).unwrap_or_default(),
+        };
+        (s, r)
+    }
+
+    #[test]
+    fn rounds_counted() {
+        for seed in 0..200u32 {
+            for arm in ARMS {
+                let (s, r) = solve_counted(arm, seed, limits(arm));
+                let t = think(arm, seed);
+                assert_eq!(s, t.solution, "the counter changes nothing");
+                match arm.solver {
+                    Solver::None => assert_eq!(r.rounds, 0),
+                    Solver::Exhaustive => assert_eq!(r.rounds, 1, "every leaf in one batch"),
+                    // A step per pick, and the last step that finds
+                    // nothing when it asks anything.
+                    Solver::Greedy => assert!(
+                        (s.stats.picks..=s.stats.picks + 1).contains(&r.rounds) || s.stats.cut
+                    ),
+                    Solver::GreedySwap => assert!(r.rounds > s.stats.passes),
+                }
+            }
+        }
+    }
 
     fn field<'a>(line: &'a str, key: &str) -> &'a str {
         let pat = format!(" {key}=");
@@ -492,10 +561,12 @@ mod tests {
             let mut free = Vec::new();
             let mut cut = 0;
             let mut preds = Vec::new();
+            let mut rounds = Vec::new();
             for seed in 0..1800 {
                 let t = think(arm, seed);
                 ops.push(t.self_ops());
                 preds.push(u64::from(t.solution.stats.preds));
+                rounds.push(u64::from(solve_counted(arm, seed, limits(arm)).1.rounds));
                 cut += usize::from(t.solution.stats.cut);
                 let inst = synth::generate(synth::frame_seed(SEED, seed.into(), arm.n), arm.n);
                 let prep = Prepared::new(&inst);
@@ -509,22 +580,77 @@ mod tests {
                 };
                 free.push(t.host + instr_estimate(arm, &s.stats, stub.iters));
             }
-            for v in [&mut ops, &mut free, &mut preds] {
+            for v in [&mut ops, &mut free, &mut preds, &mut rounds] {
                 v.sort_unstable();
             }
             let over = free.iter().filter(|v| **v > ops::FRAME_BUDGET).count();
             println!(
-                "ARM {} capped_self_p50={} capped_self_p99={} capped_self_max={} cut={cut} preds_p50={} preds_max={} uncapped_est_p50={} uncapped_est_p99={} uncapped_est_max={} uncapped_over_500k={over}",
+                "ARM {} capped_self_p50={} capped_self_p90={} capped_self_p99={} capped_self_max={} cut={cut} preds_p50={} preds_p90={} preds_max={} rounds_p50={} rounds_p90={} rounds_max={} uncapped_est_p50={} uncapped_est_p99={} uncapped_est_max={} uncapped_over_500k={over}",
                 arm.name,
                 ops::percentile(&ops, 1, 2),
+                ops::percentile(&ops, 9, 10),
                 ops::percentile(&ops, 99, 100),
                 ops.last().unwrap(),
                 ops::percentile(&preds, 1, 2),
+                ops::percentile(&preds, 9, 10),
                 preds.last().unwrap(),
+                ops::percentile(&rounds, 1, 2),
+                ops::percentile(&rounds, 9, 10),
+                rounds.last().unwrap(),
                 ops::percentile(&free, 1, 2),
                 ops::percentile(&free, 99, 100),
                 free.last().unwrap(),
             );
         }
+    }
+    /// X7's rounds (W4 review M4): for every game of an X7 `raw.tsv`
+    /// (`T13_RAW`), the host repeats the arm's capped solve on the logged
+    /// instance seed with the round counter, checks that it did the same
+    /// work as the engine's game (every logged counter, the value and
+    /// `self`), and writes `file arm seed rounds preds same` to
+    /// `T13_ROUNDS_OUT`. Run at the commit the X7 wasm files were built
+    /// from: `T13_RAW=... T13_ROUNDS_OUT=... cargo test -p probe-solver
+    /// --release -- --ignored x7_rounds`.
+    #[test]
+    #[ignore]
+    fn x7_rounds() {
+        use std::io::Write;
+        let raw = std::fs::read_to_string(std::env::var("T13_RAW").expect("T13_RAW")).unwrap();
+        let mut out = std::fs::File::create(std::env::var("T13_ROUNDS_OUT").expect("T13_ROUNDS_OUT")).unwrap();
+        writeln!(out, "file\tarm\tseed\trounds\tpreds\tsame").unwrap();
+        let mut lines = raw.lines();
+        let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        let col = |k: &str| head.iter().position(|h| *h == k).unwrap();
+        let (mut games, mut differ) = (0, 0);
+        for line in lines {
+            let f: Vec<&str> = line.split('\t').collect();
+            let get = |k: &str| f.get(col(k)).copied().unwrap_or("");
+            let Some(arm) = ARMS.iter().copied().find(|a| a.name == get("arm")) else { continue };
+            let Ok(seed) = u32::from_str_radix(get("seed").trim_start_matches("0x"), 16) else { continue };
+            let t = think(arm, seed);
+            let (s, r) = solve_counted(arm, seed, limits(arm));
+            let st = s.stats;
+            let mine = [
+                ("preds", st.preds.to_string()),
+                ("evals", st.evals.to_string()),
+                ("feas", st.feas.to_string()),
+                ("subsets", st.subsets.to_string()),
+                ("visits", st.visits.to_string()),
+                ("iters", r.stub.iters.to_string()),
+                ("picks", st.picks.to_string()),
+                ("swaps", st.swaps.to_string()),
+                ("passes", st.passes.to_string()),
+                ("cut", u8::from(st.cut).to_string()),
+                ("value", s.value.to_string()),
+                ("self", t.self_ops().to_string()),
+            ];
+            let same = mine.iter().all(|(k, v)| get(k) == v);
+            games += 1;
+            differ += usize::from(!same);
+            writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}", get("file"), arm.name, get("seed"), r.rounds, st.preds,
+                     if same { "yes" } else { "no" }).unwrap();
+        }
+        println!("X7_ROUNDS games={games} differ={differ}");
+        assert_eq!(differ, 0, "the host's solve must repeat the engine's");
     }
 }

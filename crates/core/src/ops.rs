@@ -27,7 +27,9 @@ pub const SOFT_TARGET: u64 = 220_000;
 /// The evaluation gate on the engine-measured peak (DESIGN 2.8, "实测 ≤35 万").
 pub const PEAK_GATE: u64 = 350_000;
 /// Largest use at which a wide scan may start (DESIGN 2.8 strategy 2,
-/// "宽扫描开始时已用量 ≤ 约 23.3 万").
+/// "宽扫描开始时已用量 ≤ 约 23.3 万"). Not a safety check alone: its
+/// derivation leaves out the returned references, which [`Meter::find_ok`]
+/// reserves too (W4 review M2).
 pub const WIDE_SCAN_START_MAX: u64 = 233_000;
 
 /// Every host call's base charge (`HOST_CALL_COST`).
@@ -49,6 +51,9 @@ pub const HIGH_COST_PROPERTIES: [&str; 4] =
 pub const MAX_SCAN: u64 = 16_384;
 /// Empty keys a `find` passes over per operation (`SKIPS_PER_OP`).
 pub const SKIPS_PER_OP: u64 = 8;
+/// Empty keys one `find` call passes over at most (`FindPage::skip`:
+/// `MAX_SCAN * SKIPS_PER_OP`), so at most `MAX_SCAN` operations of skips.
+pub const MAX_SKIPPED: u64 = MAX_SCAN * SKIPS_PER_OP;
 /// Bytes per operation of `memory.copy`/`memory.fill` (`BULK_BYTES_PER_OP`).
 pub const BULK_BYTES_PER_OP: u64 = 8;
 /// An order's header bytes, not charged (`Order::HEADER`).
@@ -263,12 +268,20 @@ impl Meter {
         self.used.saturating_add(cost) <= limit
     }
 
-    /// Whether a `find` with `scan_cost` per candidate is safe to start:
-    /// the whole page is paid for, and the call has not passed
-    /// [`WIDE_SCAN_START_MAX`] (DESIGN 2.8 strategy 2).
-    pub const fn find_ok(&self, scan_cost: u64) -> bool {
+    /// Whether a `find` with `scan_cost` per candidate, an output capacity
+    /// of `cap` references and at most `max_skipped` empty keys passed
+    /// (capped at [`MAX_SKIPPED`]) is safe to start: the call has not
+    /// passed [`WIDE_SCAN_START_MAX`] (DESIGN 2.8 strategy 2), and what is
+    /// left pays for the most the page can charge, [`find_reserve`]: the
+    /// base, the whole page limit scanned, the skips and up to `cap`
+    /// references at 10 each. The engine charges skips and references after
+    /// the scan, and a charge past what is left is a budget fault too
+    /// (`host.rs` `find` and `charge`), so a paid scan alone is not enough
+    /// (W4 review M2).
+    pub const fn find_ok(&self, scan_cost: u64, cap: u64, max_skipped: u64) -> bool {
+        let skipped = if max_skipped < MAX_SKIPPED { max_skipped } else { MAX_SKIPPED };
         self.used <= WIDE_SCAN_START_MAX
-            && !find_may_fault(self.left(), self.budget, scan_cost)
+            && find_reserve(self.budget, scan_cost, cap, skipped) <= self.left()
     }
 }
 
@@ -382,12 +395,42 @@ mod tests {
     fn find_ok_needs_a_paid_page_and_an_early_start() {
         let mut m = Meter::frame();
         m.instr(WIDE_SCAN_START_MAX);
-        assert!(m.find_ok(8));
+        assert!(m.find_ok(8, 64, 0));
         m.instr(1);
-        assert!(!m.find_ok(8), "past 233,000 a wide scan may not start");
+        assert!(!m.find_ok(8, 64, 0), "past 233,000 a wide scan may not start");
         let mut m = Meter::frame();
         m.instr(FRAME_BUDGET - (HOST_CALL + MAX_SCAN * 8) + 1);
-        assert!(!m.find_ok(8));
+        assert!(!m.find_ok(8, 0, 0));
+        // Exactly the reserve left is enough (the engine faults on less).
+        let mut m = Meter::new(300_000);
+        m.instr(300_000 - find_reserve(300_000, 8, 64, 800));
+        assert!(m.find_ok(8, 64, 800));
+        m.instr(1);
+        assert!(!m.find_ok(8, 64, 800));
+    }
+
+    #[test]
+    fn find_ok_reserves_references_and_skips() {
+        // W4 review M2: 233,000 used, 267,000 left; 3 clauses (20 per
+        // candidate), page 12,500, a full page's scan 250,000. The scan is
+        // paid for, but references (10 each) and skips (one per 8) are
+        // charged after it, and past what is left the bot stops.
+        let mut m = Meter::frame();
+        m.instr(WIDE_SCAN_START_MAX);
+        let sc = scan_cost(3, 0);
+        assert_eq!((sc, page_limit(FRAME_BUDGET, sc), m.left()), (20, 12_500, 267_000));
+        assert!(!find_may_fault(m.left(), FRAME_BUDGET, sc), "the scan alone is paid");
+        // 1,696 references: 50 + 250,000 + 16,960 = 267,010 > 267,000.
+        assert_eq!(find(12_500, sc, 0, 1_696), 267_010);
+        assert!(!m.find_ok(sc, 1_696, 0));
+        // 1,695 still fit: 267,000.
+        assert!(m.find_ok(sc, 1_695, 0));
+        // Every skip allowed (131,072, so 16,384) and 57 references: 267,004.
+        assert_eq!(find(12_500, sc, MAX_SKIPPED, 57), 267_004);
+        assert!(!m.find_ok(sc, 57, MAX_SKIPPED));
+        assert!(!m.find_ok(sc, 57, u64::MAX), "skips are capped, not ignored");
+        assert!(m.find_ok(sc, 56, MAX_SKIPPED));
+        assert!(m.find_ok(sc, 56, u64::MAX));
     }
 
     #[test]

@@ -41,7 +41,7 @@ vera20k-sdk.workspace = true
 | `ini-probe/` | `probe-ini` | `ini-probe.wasm` | `on_scenario_start` 用 `rules_get` 读 `[StateCraft]` 和按座位的 `[StateCraft.House<Index>]`，每项一行 | T11 |
 | `conn/` | `probe-conn` | `conn.wasm` | 连通性 bot：扫水格、桥、矿，读锚点 `Zone.*`，600 帧内打 `CONN` 行（判类逻辑在 `statecraft-core::conn`） | T8 |
 | `solver/` | `probe-solver` | （rlib，不是 bot） | 多选求解器探针的本体：每局用 bot 自己的随机流抽一个合成实例（`statecraft-core::solver::synth`），每帧求解同一个实例并打一行 `T13 arm= … host= instr= self=`（自计量），帧帧相同，所以 `ops_p50` 就是引擎对一次求解的精确计数；按估算到 40 万截断（`cut=1`） | T13 |
-| `solver-base/`、`solver-gs8/`、`solver-gs12/`、`solver-gs32/`、`solver-g32/`、`solver-ex8/` | `probe-solver-*` | `probe-solver-base.wasm` 等 | 各一臂：base = 只生成 32 候选实例不求解；gsN = 贪心 + 交换改进，N 个候选；g32 = 只贪心；ex8 = 8 候选穷举 | T13 |
+| `solver-base/`、`solver-base8/`、`solver-base12/`、`solver-gs8/`、`solver-gs12/`、`solver-gs32/`、`solver-g32/`、`solver-ex8/` | `probe-solver-*` | `probe-solver-base.wasm` 等 | 各一臂：base、base8、base12 = 只生成 32、8、12 候选实例不求解（各候选数的实例生成开销，W4 审稿 S5）；gsN = 贪心 + 交换改进，N 个候选；g32 = 只贪心；ex8 = 8 候选穷举 | T13 |
 
 ## W5 探针（P0-TASKS W5：T12、T14、R10）
 

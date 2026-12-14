@@ -166,6 +166,17 @@ pub trait Predictor {
     /// minus losses weighted by the force ratio). It may read only the
     /// members of `set` in `c`'s window.
     fn value(&mut self, inst: &Instance, c: usize, set: Set) -> i64;
+
+    /// A round boundary: the solver's next calls depend on the answers
+    /// since the previous boundary, while the calls between two boundaries
+    /// do not depend on each other's answers, so a batched predictor (the
+    /// inference interface, DESIGN 2.3) could ask them as one batch. The
+    /// solvers call it after each greedy step, after each phase of a swap
+    /// pass and once at the end of [`exhaustive`]; the refill moves of a
+    /// pass are counted one after another, as the code runs them. The
+    /// default does nothing; a counter of boundaries that had calls before
+    /// them gives a solve's rounds (T13, W4 review M4).
+    fn flush(&mut self) {}
 }
 
 /// The predictor stub of T13: an integer formula of the candidate's
@@ -591,6 +602,7 @@ fn greedy_from<P: Predictor>(
                 best_fresh = fresh;
             }
         }
+        pred.flush();
         let Some((_, _, add, total)) = best else {
             break;
         };
@@ -673,6 +685,7 @@ fn improve_from<P: Predictor>(
                 }
             }
         }
+        pred.flush();
         if best.is_none() && !stats.cut {
             // Pairs that pin for each other (same window, other sector):
             // neither may pay alone.
@@ -690,6 +703,7 @@ fn improve_from<P: Predictor>(
                     }
                 }
             }
+            pred.flush();
         }
         if best.is_none() && !stats.cut {
             for &one in singles.iter().take(ns) {
@@ -712,6 +726,7 @@ fn improve_from<P: Predictor>(
                     best = Some(trial);
                 }
             }
+            pred.flush();
         }
         match best {
             Some(next) => {
@@ -837,6 +852,7 @@ pub fn exhaustive<P: Predictor>(inst: &Instance, prep: &Prepared, pred: &mut P, 
         search.memo = Some(Memo::new(prep, free));
     }
     search.go(0, prep.committed, left, items_of(inst, prep.committed));
+    search.pred.flush();
     let stats = search.stats;
     let (value, set) = search.best.unwrap_or((0, prep.committed));
     Some(Solution { set, value, stats })

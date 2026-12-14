@@ -276,6 +276,42 @@ fn swap_keeps_dependents_with_their_prerequisites() {
     assert!(feasible(&inst, &p, s.set));
 }
 
+/// A predictor of fixed values per candidate (it reads nothing of the set,
+/// so it keeps the "own window only" contract).
+struct Fixed([i64; MAX_CANDIDATES]);
+
+impl Predictor for Fixed {
+    fn value(&mut self, _inst: &Instance, c: usize, _set: Set) -> i64 {
+        self.0.get(c).copied().unwrap_or(0)
+    }
+}
+
+#[test]
+fn swap_drops_dependents_with_their_prerequisite() {
+    // W4 review M1. a (0) needs 10 of 100; d1 (1) and d2 (2) require a and
+    // need nothing; j (3) needs 100; k (4) needs 91. Values 32, 32, 32,
+    // 100, 95. Greedy takes {a, d1, d2} = 96. The optimum {j} = 100 is "add
+    // j, drop a": only dropping a's dependents with it makes room. Without
+    // that, every add-j move keeps d1 or d2 without a (infeasible) and the
+    // refill move picks k first (95/910 beats 100/1000) and stops at 95.
+    let need = |n: u32, requires: Set| {
+        let mut c = plain(n, 0);
+        c.requires = requires;
+        c
+    };
+    let cands = [need(10, 0), need(0, 0b1), need(0, 0b1), need(100, 0), need(91, 0)];
+    let inst = instance(&cands, 100);
+    let p = Prepared::new(&inst);
+    let mut values = [0i64; MAX_CANDIDATES];
+    values[..5].copy_from_slice(&[32, 32, 32, 100, 95]);
+    let g = greedy(&inst, &p, &mut Fixed(values), Limits::NONE);
+    assert_eq!((g.set, g.value), (0b111, 96));
+    let ex = exhaustive(&inst, &p, &mut Fixed(values), Limits::NONE).unwrap();
+    assert_eq!((ex.set, ex.value), (0b1000, 100));
+    let gs = greedy_swap(&inst, &p, &mut Fixed(values), Limits::NONE);
+    assert_eq!((gs.set, gs.value), (0b1000, 100), "add j, drop a with d1 and d2");
+}
+
 #[test]
 fn exhaustive_finds_the_optimum_and_breaks_ties_first() {
     let inst = instance(&[plain(6, 1000), plain(5, 800), plain(5, 800)], 10);
@@ -476,10 +512,198 @@ fn cost_model_estimate() {
     assert_eq!(m.estimate(&s), 100 + 70 + 20 + 9 + 4 + 6 + 2_000 + 10_000);
 }
 
+/// The stub, counting rounds: [`Predictor::flush`] boundaries with calls
+/// before them.
+#[derive(Default)]
+struct Counted {
+    stub: Stub,
+    rounds: u32,
+    pending: bool,
+}
+
+impl Predictor for Counted {
+    fn value(&mut self, inst: &Instance, c: usize, set: Set) -> i64 {
+        self.pending = true;
+        self.stub.value(inst, c, set)
+    }
+
+    fn flush(&mut self) {
+        if self.pending {
+            self.rounds += 1;
+            self.pending = false;
+        }
+    }
+}
+
+#[test]
+fn rounds_mark_where_answers_are_needed() {
+    // Greedy: step 1 asks about all three and picks 0, step 2 asks about
+    // 1 and 2 and picks 1, step 3 finds nothing that fits and asks
+    // nothing: 2 rounds.
+    let inst = instance(&[plain(5, 500), plain(5, 400), plain(5, 300)], 10);
+    let p = Prepared::new(&inst);
+    let mut c = Counted::default();
+    let g = greedy(&inst, &p, &mut c, Limits::NONE);
+    assert_eq!((g.set, g.stats.picks), (0b011, 2));
+    assert_eq!(c.rounds, 2);
+    // Exhaustive: every leaf's calls in one round.
+    let mut c = Counted::default();
+    exhaustive(&inst, &p, &mut c, Limits::NONE).unwrap();
+    assert_eq!(c.rounds, 1);
+    // Greedy then swap: the greedy rounds, then each pass's add/drop
+    // round (and, finding nothing, the pair and refill rounds).
+    let mut c = Counted::default();
+    let s = greedy_swap(&inst, &p, &mut c, Limits::NONE);
+    assert_eq!((s.set, s.stats.passes, s.stats.swaps), (0b011, 1, 0));
+    assert_eq!(c.rounds, 2 + 1 + 2, "greedy 2, add/drop 1, refill 2 (no pair: one sector)");
+}
+
+/// W4 review S1: a control distribution without the synthetic generator's
+/// bias toward greedy plus swap. From [`generate`]'s instance:
+/// - prerequisites: each fresh candidate requires an earlier candidate of
+///   its window with chance 1/2 (the generator only lets amphibious and
+///   ground attacks require air strikes and road repairs, the latter
+///   absent below 11 candidates);
+/// - features redrawn so that fewer candidates are worth nothing alone
+///   (more force, less defence, failure cost and exposure);
+/// - the predictor [`Stress`] adds negative synergy.
+fn stress_instance(seed: u64, n: usize) -> Instance {
+    let mut inst = generate(seed, n);
+    let mut r = synth::Rng::new(seed ^ 0x5157_8E55);
+    for i in 0..n {
+        let Some(&me) = inst.cands.get(i) else { break };
+        let f = Features {
+            force: r.range(30, 100),
+            defense: r.range(0, 50),
+            reserve: r.range(0, 80),
+            pin: r.range(0, 40),
+            gain: r.range(400, 3000),
+            fail: r.range(0, 400),
+            exposure: r.range(50, 600),
+        };
+        let mut requires = me.requires;
+        if me.state != State::Committed && r.chance(1, 2) {
+            let earlier: Vec<usize> = (0..i).filter(|&k| inst.cands[k].window == me.window).collect();
+            if !earlier.is_empty() {
+                let k = earlier[r.range(0, earlier.len() as u32 - 1) as usize];
+                requires |= 1 << k;
+            }
+        }
+        inst.cands[i].f = f;
+        inst.cands[i].requires = requires;
+    }
+    inst
+}
+
+/// Land families, which crowd each other in a window (roads, production).
+fn land(family: u8) -> bool {
+    matches!(
+        family,
+        synth::GROUND | synth::HARASS | synth::AMPHIBIOUS | synth::INFILTRATION | synth::LONG_RANGE | synth::DEFENSE
+    )
+}
+
+/// The stub's formula with negative synergy (`crowd`): each other land
+/// action in the window takes 1/6 of the smaller gain from a land action.
+/// `hidden`: the pinning comes from members of the same sector and another
+/// family (a feint with the main attack), a partner rule the swap's pair
+/// move does not try (it pairs across sectors, the stub's rule). Reads only
+/// the window's members (the solvers' contract).
+struct Stress {
+    hidden: bool,
+    crowd: bool,
+}
+
+impl Predictor for Stress {
+    fn value(&mut self, inst: &Instance, c: usize, set: Set) -> i64 {
+        let Some(me) = inst.cands.get(c) else { return 0 };
+        let mut pinned = 0i64;
+        let mut crowd = 0i64;
+        for i in Bits(set & !(1 << c)) {
+            let o = &inst.cands[i];
+            if o.window != me.window {
+                continue;
+            }
+            let partner = if self.hidden {
+                o.sector == me.sector && o.family != me.family
+            } else {
+                o.sector != me.sector
+            };
+            if partner {
+                pinned += i64::from(o.f.pin);
+            }
+            if self.crowd && land(me.family) && land(o.family) {
+                crowd += i64::from(me.f.gain.min(o.f.gain)) / 6;
+            }
+        }
+        let f = me.f;
+        let force = i64::from(f.force);
+        let against = i64::from(f.defense) + (i64::from(f.reserve) - pinned).max(0);
+        let total = force + against;
+        let p = (force * 1000).checked_div(total).unwrap_or(0);
+        let win = p * i64::from(f.gain) / 1000;
+        let lose = (1000 - p) * i64::from(f.fail) / 1000;
+        let loss = (i64::from(f.exposure) * against).checked_div(total).unwrap_or(0);
+        let ratio = (loss * i64::from(inst.enemy_total))
+            .checked_div(i64::from(inst.own_total.max(1)))
+            .unwrap_or(0);
+        let mut value = win - lose - ratio - crowd;
+        if me.state == State::Running {
+            value += i64::from(f.gain) / RUNNING_BONUS_DIV;
+        }
+        value
+    }
+}
+
+/// Every subset by mask, valued by `pred`: the smallest mask among equals.
+fn brute_with<P: Predictor>(inst: &Instance, p: &Prepared, pred: &mut P) -> (i64, Set) {
+    let free: Vec<usize> = Bits(p.all & !p.committed).collect();
+    let mut best: Option<(i64, Set)> = None;
+    for m in 0u32..(1 << free.len()) {
+        let set = Bits(m).fold(p.committed, |acc, k| acc | (1 << free[k]));
+        if !feasible(inst, p, set) {
+            continue;
+        }
+        let v = objective(inst, set, pred, &mut Stats::default());
+        if best.is_none_or(|(bv, bs)| v > bv || (v == bv && set < bs)) {
+            best = Some((v, set));
+        }
+    }
+    best.unwrap_or((0, p.committed))
+}
+
+#[test]
+fn stress_instances_are_valid_and_exhaustive_stays_exact() {
+    for hidden in [false, true] {
+        for seed in 0..150u64 {
+            let inst = stress_instance(synth::frame_seed(29, seed as i64, 8), 8);
+            let p = Prepared::new(&inst);
+            assert!(feasible(&inst, &p, p.committed));
+            for i in 0..8 {
+                assert_eq!(inst.cands[i].requires & !((1u32 << i) - 1), 0, "only earlier");
+            }
+            let e = exhaustive(&inst, &p, &mut Stress { hidden, crowd: true }, Limits::NONE).unwrap();
+            assert_eq!((e.value, e.set), brute_with(&inst, &p, &mut Stress { hidden, crowd: true }), "seed {seed}");
+            let gs = greedy_swap(&inst, &p, &mut Stress { hidden, crowd: true }, Limits::NONE);
+            assert!(feasible(&inst, &p, gs.set));
+            assert_eq!(gs.value, objective(&inst, gs.set, &mut Stress { hidden, crowd: true }, &mut Stats::default()));
+        }
+    }
+}
+
 /// Offline regret and work of the solvers on synthetic instances (DESIGN
 /// 3.3 "离线校验": P95 regret <= 5% means no beam search). A report, not a
 /// gate: `cargo test -p statecraft-core --release -- --ignored
 /// --nocapture solver_report`.
+///
+/// Regret is reported with its tail (share over 20%, maximum; W4 review
+/// S1) on three distributions: `stub` (the T13 generator and [`Stub`]),
+/// `stress` ([`stress_instance`] with [`Stress`]: more prerequisites, fewer
+/// candidates worth nothing alone, negative synergy) and `stress-hidden`
+/// (the same with a pinning rule the swap's pair move does not try), and
+/// `stub-hidden` (the T13 generator, the stub's formula with that hidden
+/// partner rule and no crowding: pairs that pay only together, which the
+/// pair move cannot find).
 #[test]
 #[ignore]
 fn solver_report() {
@@ -487,21 +711,30 @@ fn solver_report() {
         crate::ops::percentile(sorted, num, 100)
     }
     const COUNT: u64 = 2000;
-    for n in [8usize, 12] {
+    fn regret<P: Predictor, F: FnMut() -> P>(dist: &str, n: usize, make: impl Fn(u64, usize) -> Instance, mut pred: F) {
         let mut regret_g = Vec::new();
         let mut regret_gs = Vec::new();
         let mut zero = 0u64;
         let mut ex_preds = Vec::new();
+        let (mut with_req, mut alone_le0) = (0u64, 0u64);
         for seed in 0..COUNT {
-            let inst = generate(synth::frame_seed(0x7133, seed as i64, n), n);
+            let inst = make(synth::frame_seed(0x7133, seed as i64, n), n);
             let p = Prepared::new(&inst);
-            let g = greedy(&inst, &p, &mut Stub::default(), Limits::NONE);
-            let gs = greedy_swap(&inst, &p, &mut Stub::default(), Limits::NONE);
-            let ex = exhaustive(&inst, &p, &mut Stub::default(), Limits::NONE).unwrap();
+            if inst.cands[..n].iter().any(|c| c.requires != 0) {
+                with_req += 1;
+            }
+            for i in 0..n {
+                if pred().value(&inst, i, 1 << i) <= 0 {
+                    alone_le0 += 1;
+                }
+            }
+            let g = greedy(&inst, &p, &mut pred(), Limits::NONE);
+            let gs = greedy_swap(&inst, &p, &mut pred(), Limits::NONE);
+            let ex = exhaustive(&inst, &p, &mut pred(), Limits::NONE).unwrap();
             ex_preds.push(u64::from(ex.stats.preds));
             // Regret in basis points of the optimum's gain over running only
             // the committed actions.
-            let base = full(&inst, p.committed);
+            let base = objective(&inst, p.committed, &mut pred(), &mut Stats::default());
             if ex.value <= base {
                 zero += 1;
                 regret_g.push(0);
@@ -518,20 +751,30 @@ fn solver_report() {
         let worse = |v: &[u64]| v.iter().filter(|r| **r > 0).count();
         let sev = |v: &[u64]| v.iter().filter(|r| **r > 2000).count();
         println!(
-            "REGRET n={n} instances={COUNT} zero_opt={zero} greedy_p50_bp={} greedy_p95_bp={} greedy_max_bp={} greedy_suboptimal={} greedy_over20pct={} gs_p50_bp={} gs_p95_bp={} gs_max_bp={} gs_suboptimal={} gs_over20pct={} ex_preds_p50={} ex_preds_max={}",
+            "REGRET dist={dist} n={n} instances={COUNT} with_prereq={with_req} alone_le0_share={:.3} zero_opt={zero} greedy_p50_bp={} greedy_p95_bp={} greedy_max_bp={} greedy_suboptimal={} greedy_over20pct={} ({:.2}%) gs_p50_bp={} gs_p95_bp={} gs_p99_bp={} gs_max_bp={} gs_suboptimal={} gs_over20pct={} ({:.2}%) ex_preds_p50={} ex_preds_max={}",
+            alone_le0 as f64 / (COUNT * n as u64) as f64,
             pct(&regret_g, 50),
             pct(&regret_g, 95),
             regret_g.last().unwrap(),
             worse(&regret_g),
             sev(&regret_g),
+            sev(&regret_g) as f64 * 100.0 / COUNT as f64,
             pct(&regret_gs, 50),
             pct(&regret_gs, 95),
+            pct(&regret_gs, 99),
             regret_gs.last().unwrap(),
             worse(&regret_gs),
             sev(&regret_gs),
+            sev(&regret_gs) as f64 * 100.0 / COUNT as f64,
             pct(&ex_preds, 50),
             ex_preds.last().unwrap(),
         );
+    }
+    for n in [8usize, 12] {
+        regret("stub", n, generate, Stub::default);
+        regret("stress", n, stress_instance, || Stress { hidden: false, crowd: true });
+        regret("stress-hidden", n, stress_instance, || Stress { hidden: true, crowd: true });
+        regret("stub-hidden", n, generate, || Stress { hidden: true, crowd: false });
     }
     for n in [8usize, 12, 32] {
         let mut g_preds = Vec::new();

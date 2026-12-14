@@ -109,6 +109,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "probe-solver-base12"
+version = "0.1.0"
+dependencies = [
+ "probe-solver",
+ "vera20k-sdk",
+]
+
+[[package]]
+name = "probe-solver-base8"
+version = "0.1.0"
+dependencies = [
+ "probe-solver",
+ "vera20k-sdk",
+]
+
+[[package]]
 name = "probe-solver-ex8"
 version = "0.1.0"
 dependencies = [
