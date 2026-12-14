@@ -1,0 +1,18 @@
+[package]
+name = "probe-solver"
+description = "P0 solver probe body (W4, T13): one synthetic multi-select solve per frame and its self-metered operations"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# An rlib, not a bot: the probe-solver-* cdylibs link it, one per arm.
+# Host tests cover everything but the two engine calls.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+statecraft-core.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+probe-common = { path = "../common" }
+vera20k-sdk.workspace = true
