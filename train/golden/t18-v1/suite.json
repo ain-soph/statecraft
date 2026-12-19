@@ -1,0 +1,286 @@
+{
+ "contract": 1,
+ "format": 1,
+ "negatives": {
+  "i32_head_multiscale": {
+   "bytes": 8784,
+   "expect": "i32 head with per-channel weight scales"
+  },
+  "i32_head_segmented": {
+   "bytes": 2632,
+   "expect": "i32 head on a segmented layer"
+  },
+  "ln_beta": {
+   "bytes": 8764,
+   "expect": "|beta| > 2^30"
+  },
+  "noncanonical_mn": {
+   "bytes": 7836,
+   "expect": "(M, n) not canonical"
+  },
+  "over_bound": {
+   "bytes": 696,
+   "expect": "proof: dot_max > INT32_MAX on a fast-path layer"
+  },
+  "shift_range": {
+   "bytes": 7836,
+   "expect": "shift outside [1, 62]"
+  },
+  "softmax_ds_i16": {
+   "bytes": 8764,
+   "expect": "ds > 8 on i16 input"
+  },
+  "softmax_ds_i8": {
+   "bytes": 8764,
+   "expect": "ds != 0 on i8 input"
+  },
+  "truncated": {
+   "bytes": 7829,
+   "expect": "file length != header (truncated)"
+  }
+ },
+ "packages": {
+  "edge": {
+   "bytes": 484,
+   "in_bits": 8,
+   "in_width": 2,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "linear",
+     "name": "edge_i16",
+     "tier": "i32"
+    },
+    {
+     "dst": 2,
+     "kind": "linear",
+     "name": "edge_i8",
+     "tier": "i32"
+    }
+   ],
+   "out_row_bytes": 26,
+   "outputs": [
+    [
+     16,
+     12
+    ],
+    [
+     8,
+     2
+    ]
+   ],
+   "rows": 10000,
+   "segmented": false
+  },
+  "mid": {
+   "bytes": 8764,
+   "in_bits": 8,
+   "in_width": 64,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "layernorm",
+     "name": "ln0",
+     "tier": "-"
+    },
+    {
+     "dst": 2,
+     "kind": "linear",
+     "name": "fc1",
+     "tier": "i32"
+    },
+    {
+     "dst": 3,
+     "kind": "relu",
+     "name": "relu1",
+     "tier": "-"
+    },
+    {
+     "dst": 4,
+     "kind": "linear",
+     "name": "w8a16_head",
+     "tier": "i32"
+    },
+    {
+     "dst": 5,
+     "kind": "softmax",
+     "name": "softmax_i16_ds4",
+     "tier": "-"
+    },
+    {
+     "dst": 6,
+     "kind": "softmax",
+     "name": "softmax_i8_ds0",
+     "tier": "-"
+    },
+    {
+     "dst": 7,
+     "kind": "lut_i8",
+     "name": "gelu",
+     "tier": "-"
+    },
+    {
+     "dst": 8,
+     "kind": "resadd",
+     "name": "res",
+     "tier": "-"
+    },
+    {
+     "dst": 9,
+     "kind": "masked_sum",
+     "name": "pool",
+     "tier": "-"
+    },
+    {
+     "dst": 10,
+     "kind": "linear",
+     "name": "logits_i32",
+     "tier": "i32"
+    },
+    {
+     "dst": 11,
+     "kind": "concat",
+     "name": "cat",
+     "tier": "-"
+    }
+   ],
+   "out_row_bytes": 296,
+   "outputs": [
+    [
+     16,
+     40
+    ],
+    [
+     16,
+     64
+    ],
+    [
+     32,
+     6
+    ],
+    [
+     16,
+     32
+    ]
+   ],
+   "rows": 10000,
+   "segmented": false
+  },
+  "small": {
+   "bytes": 7836,
+   "in_bits": 8,
+   "in_width": 24,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "linear",
+     "name": "fc0",
+     "tier": "i32"
+    },
+    {
+     "dst": 2,
+     "kind": "relu",
+     "name": "relu0",
+     "tier": "-"
+    },
+    {
+     "dst": 3,
+     "kind": "linear",
+     "name": "fc1",
+     "tier": "i32"
+    },
+    {
+     "dst": 4,
+     "kind": "relu",
+     "name": "relu1",
+     "tier": "-"
+    },
+    {
+     "dst": 5,
+     "kind": "linear",
+     "name": "head",
+     "tier": "i32"
+    }
+   ],
+   "out_row_bytes": 8,
+   "outputs": [
+    [
+     16,
+     4
+    ]
+   ],
+   "rows": 10000,
+   "segmented": false
+  },
+  "w8a16_k4099": {
+   "bytes": 16672,
+   "in_bits": 16,
+   "in_width": 4099,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "linear",
+     "name": "k4099",
+     "tier": "segmented"
+    }
+   ],
+   "out_row_bytes": 8,
+   "outputs": [
+    [
+     16,
+     4
+    ]
+   ],
+   "rows": 10000,
+   "segmented": true
+  },
+  "w8a8_k200000": {
+   "bytes": 800276,
+   "in_bits": 8,
+   "in_width": 200000,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "linear",
+     "name": "k200000",
+     "tier": "segmented"
+    }
+   ],
+   "out_row_bytes": 8,
+   "outputs": [
+    [
+     16,
+     4
+    ]
+   ],
+   "rows": 1024,
+   "segmented": true
+  },
+  "w8a8_k67": {
+   "bytes": 792,
+   "in_bits": 8,
+   "in_width": 67,
+   "ops": [
+    {
+     "dst": 1,
+     "kind": "linear",
+     "name": "k67",
+     "tier": "i32"
+    }
+   ],
+   "out_row_bytes": 16,
+   "outputs": [
+    [
+     16,
+     8
+    ]
+   ],
+   "rows": 10000,
+   "segmented": false
+  }
+ },
+ "rows": 10000,
+ "seed": 20261214,
+ "spec": "DECISION.md v2 \u00a75.1",
+ "suite": "t18"
+}

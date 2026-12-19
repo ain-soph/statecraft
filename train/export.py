@@ -1,13 +1,17 @@
-"""Exporter: QAT model -> integer graph (+ proof records) -> model package (DESIGN v1.1 §4.4 point 4, §2.3).
+"""Exporter: QAT model -> integer graph (+ proof records) -> model package (DESIGN v1.1 §4.4 point 4, §2.3;
+DECISION.md v2 §2.2, §2.4).
 
-P0 state: builds the in-memory intref.IntGraph from a QLinear/ReLU stack, computes per-channel requant multipliers
-and shifts from exact rationals of the float32 scales training used, int32 biases, and the bound proof; refuses
-(BoundError) when a proof fails. TODO(G0): the package file format, header fields, sha256 scope, lookup-table
-generation for the nonlinear ops, segmenting of over-long dot products.
+Builds the intref.IntGraph from a QLinear/ReLU stack: per-channel canonical (M, n) (`requant-wide-domain`) from exact
+rationals of the float32 scales training used, int32 biases, a segmented layer where the i32 fast path does not fit
+(`acc-segmented`), and the bound proofs; refuses (BoundError) when a proof fails. `write_package` writes the draft
+byte layout (package.py, PACKAGE-LAYOUT-draft.md). The T18 suite: `python3 export.py --suite t18 --seed S --rows N
+--out DIR` (t18.py).
 """
 from __future__ import annotations
 
+import argparse
 import copy
+import sys
 from fractions import Fraction
 
 import numpy as np
@@ -24,7 +28,7 @@ def _frac(t: torch.Tensor) -> Fraction:
     return Fraction(float(t.detach().to(torch.float32).item()))
 
 
-def export_sequential(model: nn.Sequential, refuse: bool = True) -> tuple[intref.IntGraph, list[bounds.LayerProof]]:
+def export_sequential(model: nn.Sequential, refuse: bool = True) -> tuple[intref.IntGraph, list[bounds.OpProof]]:
     """QLinear [ReLU] QLinear [ReLU] ... QLinear(out_bits=...) -> IntGraph. Activation quantizers must be frozen
     (their scales are what the package fixes)."""
     mods = list(model)
@@ -60,10 +64,17 @@ def export_sequential(model: nn.Sequential, refuse: bool = True) -> tuple[intref
         for c in range(q.out_features):
             M[c], n[c] = bounds.quantize_multiplier(fin * _frac(s_w[c]) / fout)
         relu = i + 1 < len(mods) and isinstance(mods[i + 1], nn.ReLU)
-        ops.append(intref.LinearOp(w=w_q.numpy().astype(np.int64), bias=b_q.numpy().astype(np.int64), M=M, n=n,
-                                   in_bits=q.in_bits, out_bits=nxt.bits, relu=relu, name=f"linear{j}"))
-    graph = intref.IntGraph(ops=ops, in_bits=mods[0].in_bits, in_scale=float(mods[0].in_quant.int_scale()),
-                            out_scale=float(last.out_quant.int_scale()))
+        w_np = w_q.numpy().astype(np.int64)
+        b_np = b_q.numpy().astype(np.int64)
+        tier = bounds.prove_linear("probe", w_np, b_np, M, n, q.in_bits, nxt.bits)       # exporter picks the tier
+        seg = 0 if tier.tier == "i32" else intref.SEG_MAX[q.in_bits]
+        ops.append(intref.LinearOp(0, 0, w=w_np, bias=b_np, M=M, n=n, in_bits=q.in_bits, out_bits=nxt.bits,
+                                   seg_len=seg, w_scales=s_w.detach().numpy().astype(np.float32).ravel(),
+                                   name=f"linear{j}"))
+        if relu:
+            ops.append(intref.ReluOp(0, 0, name=f"relu{j}"))
+    graph = intref.chain(ops, mods[0].in_bits, mods[0].in_features, float(mods[0].in_quant.int_scale()))
+    graph.values[-1].scale = float(last.out_quant.int_scale())
     proofs = bounds.prove_graph(graph, refuse=refuse)
     return graph, proofs
 
@@ -90,6 +101,58 @@ def fakequant_int_output(model: nn.Sequential, x_q: np.ndarray, dtype=torch.floa
     return torch.round(y / s_out).to(torch.int64).numpy()
 
 
-def write_package(graph: intref.IntGraph, proofs: list[bounds.LayerProof], path: str) -> str:
-    """TODO(G0): model package file format (header, shapes, scales, proof records, tables), size cap, sha256 scope."""
-    raise NotImplementedError("TODO(G0): model package format not frozen")
+def layer_agreement(model: nn.Sequential, graph: intref.IntGraph, x_q: np.ndarray) -> list[dict]:
+    """Teacher-forced check of every exported Linear: on the integer path's own input to the layer, compare its
+    requant output with the exact real rescale of the same accumulator, floor(acc * s_in * s_w / s_out + 1/2)
+    clamped to +-QMAX (exact rationals of the float32 scales). Only the canonical (M, n) approximation (relative
+    <= 2^-16) can differ, by at most 1 LSB. End-to-end comparisons against the float graph also see those 1-LSB
+    flips amplified by later layers; QAT has to model M / 2^n to remove them (Q1b QAT layers)."""
+    from qat.fakequant import QMAX, quant_weight
+    mods = list(model)
+    qls = [i for i, m in enumerate(mods) if isinstance(m, QLinear)]
+    lin = [op for op in graph.ops if isinstance(op, intref.LinearOp)]
+    vals = graph.run_values(x_q)
+    out = []
+    for j, (i, op) in enumerate(zip(qls, lin)):
+        q = mods[i]
+        nxt = mods[qls[j + 1]].in_quant if j + 1 < len(qls) else q.out_quant
+        _, s_w = quant_weight(q.weight)
+        fin, fout = _frac(q.in_quant.int_scale()), _frac(nxt.int_scale())
+        x = vals[op.src]
+        acc = (intref.linear_segmented(x, op.w, op.bias, op.in_bits, op.seg_len) if op.seg_len
+               else intref.linear(x, op.w, op.bias, op.in_bits))
+        Q = QMAX[op.out_bits]
+        exp = np.empty_like(acc)
+        for c in range(acc.shape[1]):
+            r = fin * _frac(s_w[c]) / fout
+            num, den = r.numerator, r.denominator
+            col = [(2 * int(a) * num + den) // (2 * den) for a in acc[:, c]]      # floor(a*r + 1/2), exact
+            exp[:, c] = np.clip(np.array(col, dtype=object), -Q, Q).astype(np.int64)
+        d = np.abs(vals[op.dst] - exp)
+        out.append({"layer": op.name, "max_lsb": int(d.max()), "equal_frac": float((d == 0).mean())})
+    return out
+
+
+def write_package(graph: intref.IntGraph, path: str | None = None) -> str:
+    """Write the package (draft layout, package.py); recomputes the proofs and refuses (BoundError) on any failure.
+    Returns the sha256 of the file (the identity launch / room settings / replays bind to, §2.2)."""
+    import hashlib
+
+    import package
+    return hashlib.sha256(package.write_package(graph, path)).hexdigest()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="exporter (T18 suite)")
+    ap.add_argument("--suite", required=True, choices=["t18"])
+    ap.add_argument("--seed", type=int, default=20261214)
+    ap.add_argument("--rows", type=int, default=10000)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    import t18
+    t18.export_suite(a.out, a.seed, a.rows, log=lambda m: print(m, file=sys.stderr))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

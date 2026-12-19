@@ -78,9 +78,11 @@ def export_check(cfg: TrainConfig, model, ds: dt.Dataset) -> dict:
     yi = intref.run_rows(graph, xq)
     yf = export.fakequant_int_output(m, xq)
     diff = np.abs(yi - yf)
+    layers = export.layer_agreement(m, graph, xq)
     r = {"export": "ok", "rows": int(len(xq)), "equal_frac": float((diff == 0).mean()), "max_lsb": int(diff.max()),
-         "dot_bound_max": max(p.dot_bound for p in proofs), "shift_range": [min(p.shift_min for p in proofs),
-                                                                            max(p.shift_max for p in proofs)]}
+         "layer_equal_frac": min(x["equal_frac"] for x in layers), "layer_max_lsb": max(x["max_lsb"] for x in layers),
+         "tiers": [p.tier for p in proofs if p.kind == "linear"],
+         "dot_bound_max": max((v for p in proofs for k, v, _ in p.items if k in ("dot_max", "wide_max")), default=0)}
     if cfg.task == "classify":
         y = ds.y[: len(xq)].numpy()
         r["acc_int"] = float((yi.argmax(axis=1) == y).mean())

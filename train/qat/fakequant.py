@@ -20,7 +20,8 @@ import math
 import torch
 import torch.nn as nn
 
-# symmetric narrow range, matching intref.NARROW (TODO(G0))
+# symmetric narrow range = intref.sat_lim (`sat-narrow-symmetric`, G0 3:0); the integer path still accepts full-range
+# inputs (`amax-dtype-full`): this is the output / training range only
 QMAX = {8: 127, 16: 32767}
 
 
