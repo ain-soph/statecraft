@@ -221,10 +221,102 @@ struct Pre {
 
 static mut PRE: Pre = Pre { map: Danger::EMPTY, seat: 0, epoch: 0, next: 0, complete: false, touched: 0 };
 
-/// Stamps enemy units `from..to` (and, with `last`, the defenses) on `d`;
-/// returns the blocks touched. The same order as a build in one go, so
-/// the saturating sums come out the same.
+type Site = (i64, i64, i64, i64);
+const SITES: usize = crate::perception::MAX_EN_BLD;
+
+/// Only PRE uses this cache. Publish a new list after all deltas succeed.
+/// A saturated sum cannot be undone, so rebuild it on the next pass.
+struct Fixed {
+    valid: bool,
+    n: usize,
+    old: [Site; SITES],
+    count: [i64; SITES],
+}
+
+static mut FIXED: Fixed = Fixed { valid: false, n: 0, old: [(0, 0, 0, 0); SITES], count: [0; SITES] };
+
+fn update_fixed(d: &mut Danger, world: &WorldView) -> Option<i64> {
+    // SAFETY: only called inside the single-threaded prebuild step.
+    let cache = unsafe { &mut *(&raw mut FIXED) };
+    if !cache.valid || d.bound[1] > i64::from(i32::MAX) {
+        cache.n = 0;
+        d.fixed.fill(0);
+        d.bound[1] = 0;
+    }
+    cache.valid = false;
+    let mut heads = [0u16; 512];
+    let mut next = [0u16; SITES];
+    let hash = |site: Site| ((site.0 * 37 + site.1) & 511) as usize;
+    for i in 0..cache.n {
+        let slot = hash(cache.old[i]);
+        next[i] = heads[slot];
+        heads[slot] = (i + 1) as u16;
+    }
+    let mut sites = [(0, 0, 0, 0); SITES];
+    let mut counts = [0i64; SITES];
+    let mut used = [false; SITES];
+    let mut n = 0;
+    for b in world.enemy_buildings() {
+        if !b.defense {
+            continue;
+        }
+        if !crate::breaker::admit(40_000) {
+            return None;
+        }
+        let ground = type_info(b.ty).hits & HIT_GROUND != 0;
+        let Some(reach) = logic::ground_reach(true, ground, kinds::kind(b.ty).reach(6)) else { continue };
+        let fire = i64::from(world.enemies[b.owner as usize].fire_pct);
+        let value = i64::from(b.cost) * i64::from(b.hp) / 100 * fire / 100;
+        let site = (cx(b.cell), cy(b.cell), reach, value);
+        sites[n] = site;
+        let mut link = heads[hash(site)];
+        while link != 0 {
+            let i = usize::from(link - 1);
+            if !used[i] && cache.old[i] == site {
+                used[i] = true;
+                counts[n] = cache.count[i];
+                break;
+            }
+            link = next[i];
+        }
+        n += 1;
+    }
+    // Subtract before adding to avoid transient saturation.
+    for i in 0..cache.n {
+        if !used[i] {
+            if !crate::breaker::admit(40_000) {
+                return None;
+            }
+            let (x, y, r, v) = cache.old[i];
+            d.stamp_weight(x, y, r, -logic::weight(v), true);
+        }
+    }
+    let mut touched = 0;
+    for i in 0..n {
+        if counts[i] == 0 {
+            if !crate::breaker::admit(40_000) {
+                return None;
+            }
+            let (x, y, r, v) = sites[i];
+            counts[i] = d.stamp(x, y, r, v, true);
+        }
+        touched += counts[i];
+    }
+    d.defs_n = n.min(logic::MAX_DEFS);
+    d.defs[..d.defs_n].copy_from_slice(&sites[..d.defs_n]);
+    cache.old[..n].copy_from_slice(&sites[..n]);
+    cache.count[..n].copy_from_slice(&counts[..n]);
+    cache.n = n;
+    cache.valid = true;
+    Some(touched)
+}
+
+/// Coalesce identical footprints only. Even within a block, different
+/// offsets can change the first and last block reached on each row.
 fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last: bool) -> Option<i64> {
+    let mut slots = [0u16; 512];
+    let mut batch = [(0i64, 0i64, 0i32, 0i64); crate::perception::MAX_EN];
+    let mut len = 0;
     let p = sp();
     let mut touched = 0;
     for u in &world.enemy_units()[from..to] {
@@ -237,12 +329,33 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
         let k = kinds::kind(u.ty);
         let margin = if u.air { p.sq_air_margin } else { p.sq_move_margin };
         let reach = k.reach(5) + i64::from(margin);
-        touched += d.stamp(cx(u.cell), cy(u.cell), reach, i64::from(u.value), false);
+        let slot = ((cx(u.cell) / logic::DB * 37 + cy(u.cell) / logic::DB) & 511) as usize;
+        let weight = logic::weight(i64::from(u.value));
+        if slots[slot] != 0 {
+            let prev = &mut batch[usize::from(slots[slot] - 1)];
+            if prev.0 == u.cell && prev.1 == reach {
+                if let Some(sum) = prev.2.checked_add(weight) {
+                    prev.2 = sum;
+                    prev.3 += 1;
+                    continue;
+                }
+            }
+        }
+        batch[len] = (u.cell, reach, weight, 1);
+        len += 1;
+        slots[slot] = len as u16;
+    }
+    for &(cell, reach, weight, count) in &batch[..len] {
+        if !crate::breaker::admit(40_000) {
+            return None;
+        }
+        touched += count * d.stamp_weight(cx(cell), cy(cell), reach, weight, false);
     }
     prof!("d.units");
     if !last {
         return Some(touched);
     }
+
     for b in world.enemy_buildings() {
         if !crate::breaker::admit(40_000) {
             return None;
@@ -273,7 +386,8 @@ pub fn prebuild(world: &WorldView, s: usize, part: u8) {
     let pre = unsafe { &mut *(&raw mut PRE) };
     let n = world.en_len;
     if part == 0 {
-        pre.map.clear();
+        pre.map.mobile.fill(0);
+        pre.map.bound[0] = 0;
         pre.seat = s + 1;
         pre.epoch = world.frame + 1;
         pre.complete = false;
@@ -284,7 +398,9 @@ pub fn prebuild(world: &WorldView, s: usize, part: u8) {
         pre.touched = touched;
         pre.next = n / 2;
     } else if pre.seat == s + 1 && pre.epoch == world.frame + 1 && !pre.complete {
-        let Some(touched) = stamp_enemies(&mut pre.map, world, pre.next.min(n), n, true) else {
+        let Some(touched) = stamp_enemies(&mut pre.map, world, pre.next.min(n), n, false)
+            .and_then(|mobile| update_fixed(&mut pre.map, world).map(|fixed| mobile + fixed))
+        else {
             pre.seat = 0;
             return;
         };

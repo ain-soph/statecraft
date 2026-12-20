@@ -221,6 +221,10 @@ impl FullMap {
             // in slot order, as the pass over all slots did.
             'kills: for w in 0..TRACK / 64 {
                 let mut bits = world.track.prev[w];
+                // A slot refreshed on a different frame cannot be a kill.
+                if world.frame != prev_frame {
+                    bits &= !world.track.cur[w];
+                }
                 while bits != 0 {
                     let at = w * 64 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
@@ -454,6 +458,7 @@ impl FullMap {
 
         super::disguise::begin(world.me, p().think_frames);
         world.en_len = 0;
+        world.armed_air = false;
         world.en_bld_len = 0;
         true
     }
@@ -528,7 +533,7 @@ impl FullMap {
                         };
                         let handle = page[i];
                         let (mut vx, mut vy) = (0, 0);
-                        if let Some(prev) = world.track.update(handle, cell, value as i32, frame) {
+                        if let Some(prev) = world.track.update(handle, cell, value as i32, frame).filter(|p| p.cell != cell) {
                             let dt = i64::from(frame - prev.frame).max(1);
                             vx = ((cx(cell) - cx(prev.cell)) * 100 / dt) as i32;
                             vy = ((cy(cell) - cy(prev.cell)) * 100 / dt) as i32;
@@ -542,6 +547,7 @@ impl FullMap {
                             pax_buf()[scan.pax_n] = (r[8], ty, world.en_len);
                             scan.pax_n += 1;
                         }
+                        let air = category == Category::Aircraft as i64 || info.has(crate::util::F_FLIES);
                         world.en[world.en_len] = EnemyUnit {
                             handle,
                             ty,
@@ -550,7 +556,7 @@ impl FullMap {
                             category: category as i8,
                             armed: combat,
                             cloaked: r[7] != 0,
-                            air: category == Category::Aircraft as i64 || info.has(crate::util::F_FLIES),
+                            air,
                             harvester: info.has(F_HARVESTER),
                             owner: e as u8,
                             value: value as i32,
@@ -561,6 +567,9 @@ impl FullMap {
                         };
                         world.en_len += 1;
                         if combat {
+                            if air && hp > 0 {
+                                world.armed_air = true;
+                            }
                             world.enemies[e].army_value += value;
                         }
                     }
@@ -588,6 +597,7 @@ impl FullMap {
                     }
                 });
             }
+            world.owner_end[e] = world.en_len;
             prof!("s.enemy");
             scan.enemy += 1;
             scan.center = Default::default();
@@ -811,50 +821,55 @@ fn cluster(world: &mut WorldView) {
     // W1c: each owner's clusters in the order they were opened (the first
     // of the unit's owner within reach, as the pass over all clusters
     // found), and each cluster's seed cell as (x, y).
-    let mut of_owner = [[0u8; MAX_CLUSTERS]; MAX_ENEMIES];
+    let mut of_owner = [0usize; MAX_ENEMIES];
     let mut owner_n = [0usize; MAX_ENEMIES];
     let mut seed = [(0i64, 0i64); MAX_CLUSTERS];
-    for u in &world.en[..world.en_len] {
-        if !u.armed {
-            continue;
-        }
-        let o = u.owner as usize;
-        let (ux, uy) = (cx(u.cell), cy(u.cell));
-        let mut k = world.clusters_len;
-        for &i in &of_owner[o][..owner_n[o]] {
-            let (dx, dy) = (seed[i as usize].0 - ux, seed[i as usize].1 - uy);
-            if dx * dx + dy * dy <= r2 {
-                k = i as usize;
-                break;
-            }
-        }
-        if k == world.clusters_len {
-            if k == MAX_CLUSTERS {
+    let mut from = 0;
+    for (o, &end) in world.owner_end[..world.enemies_len].iter().enumerate() {
+        let start = world.clusters_len;
+        let units = &world.en[from..end];
+        from = end;
+        for u in units {
+            if !u.armed {
                 continue;
             }
-            of_owner[o][owner_n[o]] = k as u8;
-            owner_n[o] += 1;
-            seed[k] = (ux, uy);
-            world.clusters[k] = Cluster {
-                cell: u.cell,
-                value: 0,
-                count: 0,
-                vx: 0,
-                vy: 0,
-                eta_home: i32::MAX,
-                owner: u.owner,
-            };
-            world.clusters_len += 1;
+            let (ux, uy) = (cx(u.cell), cy(u.cell));
+            let mut k = world.clusters_len;
+            for i in start..world.clusters_len {
+                let (dx, dy) = (seed[i].0 - ux, seed[i].1 - uy);
+                if dx * dx + dy * dy <= r2 {
+                    k = i;
+                    break;
+                }
+            }
+            if k == world.clusters_len {
+                if k == MAX_CLUSTERS {
+                    continue;
+                }
+                seed[k] = (ux, uy);
+                world.clusters[k] = Cluster {
+                    cell: u.cell,
+                    value: 0,
+                    count: 0,
+                    vx: 0,
+                    vy: 0,
+                    eta_home: i32::MAX,
+                    owner: u.owner,
+                };
+                world.clusters_len += 1;
+            }
+            let c = &mut world.clusters[k];
+            c.value += i64::from(u.value);
+            c.count += 1;
+            let s = &mut sums[k];
+            s.0 += ux;
+            s.1 += uy;
+            s.2 += i64::from(u.vx);
+            s.3 += i64::from(u.vy);
+            s.4 += 1;
         }
-        let c = &mut world.clusters[k];
-        c.value += i64::from(u.value);
-        c.count += 1;
-        let s = &mut sums[k];
-        s.0 += cx(u.cell);
-        s.1 += cy(u.cell);
-        s.2 += i64::from(u.vx);
-        s.3 += i64::from(u.vy);
-        s.4 += 1;
+        of_owner[o] = start;
+        owner_n[o] = world.clusters_len - start;
     }
     charge(COST_STEP * (world.en_len * world.clusters_len.max(1)) as i64);
     let home = world.home;
@@ -882,5 +897,9 @@ fn cluster(world: &mut WorldView) {
             c.eta_home = ((d - home_r) * 100 / closing).min(i64::from(i32::MAX - 1)) as i32;
         }
     }
+    // Keep the ordered lists with the centroids, including across a
+    // skipped derive. D3 only needs the nearest-centroid pass when ready.
+    world.of_owner = of_owner;
+    world.owner_n = owner_n;
     let _ = toward;
 }

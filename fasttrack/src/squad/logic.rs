@@ -40,6 +40,64 @@ fn block_of(x: i64, y: i64) -> Option<usize> {
     (bx < DW as i64 && by < DW as i64).then(|| (by * DW as i64 + bx) as usize)
 }
 
+// Exact spans for common radii on interior blocks. Translation by a
+// whole block preserves every nearest-point distance. Store the row
+// offset from the centre block and length, then reuse it across stamps.
+const RADII: usize = 16;
+const ROWS: usize = 9;
+#[derive(Clone, Copy)]
+struct Shape {
+    spans: [(i16, u8); ROWS],
+    rows: u8,
+    touched: u8,
+}
+
+const fn shapes() -> [Shape; RADII * 16] {
+    let mut table = [Shape { spans: [(0, 0); ROWS], rows: 0, touched: 0 }; RADII * 16];
+    let mut k = 0;
+    while k < table.len() {
+        let r = (k / 16 + 1) as i64;
+        let x = (k % 4) as i64;
+        let y = (k / 4 % 4) as i64;
+        let mut by = -4;
+        while by <= 4 {
+            let dy = gap(y, by);
+            let mut bx = -4;
+            let mut len = 0;
+            let mut start = 0;
+            while bx <= 4 {
+                let dx = gap(x, bx);
+                if dx * dx + dy * dy <= r * r {
+                    if len == 0 {
+                        start = bx;
+                    }
+                    len += 1;
+                }
+                bx += 1;
+            }
+            if len > 0 {
+                let shape = &mut table[k];
+                shape.spans[shape.rows as usize] = ((by * DW as i64 + start) as i16, len);
+                shape.rows += 1;
+                shape.touched += len;
+            }
+            by += 1;
+        }
+        k += 1;
+    }
+    table
+}
+
+const fn gap(c: i64, b: i64) -> i64 {
+    if b < 0 { c - (b * DB + DB - 1) } else if b > 0 { b * DB - c } else { 0 }
+}
+
+static SHAPES: [Shape; RADII * 16] = shapes();
+
+pub fn weight(value: i64) -> i32 {
+    (value / 16).clamp(1, i64::from(i32::MAX / 64)) as i32
+}
+
 impl Danger {
     pub const EMPTY: Self = Self {
         fixed: [0; DW * DW],
@@ -91,7 +149,11 @@ impl Danger {
     /// the add is a plain one. (6-house smoke: the stamp's own cost fell
     /// only ~10%; most of a stamp is its rows' set-up.)
     pub fn stamp(&mut self, x: i64, y: i64, reach: i64, value: i64, fixed: bool) -> i64 {
-        let v = (value / 16).clamp(1, i64::from(i32::MAX / 64)) as i32;
+        self.stamp_weight(x, y, reach, weight(value), fixed)
+    }
+
+    /// Negative weights only undo a fixed stamp on an unsaturated map.
+    pub fn stamp_weight(&mut self, x: i64, y: i64, reach: i64, v: i32, fixed: bool) -> i64 {
         let r = reach.max(1);
         let (bx0, bx1) = (((x - r) / DB).max(0), ((x + r) / DB).min(DW as i64 - 1));
         let (by0, by1) = (((y - r) / DB).max(0), ((y + r) / DB).min(DW as i64 - 1));
@@ -99,6 +161,17 @@ impl Danger {
         let bound = &mut self.bound[usize::from(fixed)];
         *bound += i64::from(v);
         let plain = *bound <= i64::from(i32::MAX);
+        if plain && r <= RADII as i64 && (16..304).contains(&x) && (16..304).contains(&y) {
+            let shape = &SHAPES[((r - 1) * 16 + (y % DB) * DB + x % DB) as usize];
+            let base = (y / DB * DW as i64 + x / DB) as i32;
+            for &(offset, len) in &shape.spans[..usize::from(shape.rows)] {
+                let start = (base + i32::from(offset)) as usize;
+                for cell in &mut map[start..start + usize::from(len)] {
+                    *cell += v;
+                }
+            }
+            return i64::from(shape.touched);
+        }
         let out = |bx: i64, rem: i64| {
             let dx = x.clamp(bx * DB, bx * DB + DB - 1) - x;
             dx * dx > rem
@@ -812,6 +885,24 @@ mod tests {
         d.stamp(60, 40, 4, 1600, true);
         assert_eq!(d.repair_leg(a, b), None);
         assert!(d.repair_leg(b, a).is_some());
+    }
+
+    #[test]
+    fn combined_fire_rounds_each_unit_and_fixed_removal_is_exact() {
+        let (a, b) = (danger(), danger());
+        for x in [1, 40, 43, 318] {
+            let mut sum = 0;
+            for value in [0, 15, 17, 31, 33, i64::MAX] {
+                a.stamp(x, 40, 7, value, false);
+                sum += weight(value);
+            }
+            b.stamp_weight(x, 40, 7, sum, false);
+            b.stamp(x, 40, 8, 1599, true);
+            b.stamp_weight(x, 40, 8, -weight(1599), true);
+            assert_eq!(a.mobile, b.mobile);
+            assert_eq!(a.fixed, b.fixed);
+            assert_eq!(a.bound, b.bound);
+        }
     }
 
     #[test]

@@ -333,7 +333,24 @@ struct Bombed {
     frame: i32,
 }
 
+/// Contributions are interchangeable when the type, current weapon and
+/// eligibility match. Re-evaluate membership and geometry every snapshot.
+#[derive(Clone, Copy)]
+struct Contribution {
+    ty: i64,
+    kind: Option<usize>,
+    gun: u8,
+    hits: u8,
+    eligible: bool,
+    rate: i64,
+    off: i64,
+}
+
+const ZERO_AA: Contribution = Contribution { ty: 0, kind: None, gun: 0, hits: 0, eligible: false, rate: 0, off: 0 };
+
 pub struct State {
+    contributions: [Contribution; crate::perception::MAX_OWN],
+    counted: usize,
     pub house: i64,
     m: [Member; MAX_M],
     n: usize,
@@ -426,6 +443,8 @@ const BOMBED_EMPTY: Bombed = Bombed { cell: 0, frame: 0 };
 
 impl State {
     const EMPTY: Self = Self {
+        contributions: [ZERO_AA; crate::perception::MAX_OWN],
+        counted: 0,
         house: 0,
         m: [MEMBER_EMPTY; MAX_M],
         n: 0,
@@ -713,7 +732,12 @@ fn predict_target(world: &WorldView, g: &Group) -> i64 {
 /// Readiness, need and the direction of the air (each think).
 fn assess(st: &mut State, world: &WorldView, frame: i32) {
     st.house = world.me;
-    group_air(st, world);
+    if world.armed_air {
+        group_air(st, world);
+    } else {
+        st.ng = 0;
+        charge(COST_STEP * 3 * world.en_len as i64);
+    }
     let zep = ty(TY_ZEP);
     let mut kirovs = 0;
     let mut air_hp = 0;
@@ -758,25 +782,9 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
     }
     // Mobile AA at home: our members (wherever they stand: they come
     // back) and every other unit that hits air within the base.
-    st.have = 0;
-    st.aa_off = 0;
     let r = world.home_radius + 8;
-    // ft/ops-bound: each own unit's kind once (`kind_of` searches the type
-    // table), and our ships (as.own and as.ship: ~590 operations an own
-    // unit, twice).
-    let mut kinds = [u8::MAX; crate::perception::MAX_OWN];
     let mut ships = [0i64; crate::perception::MAX_OWN];
     let mut ships_n = 0;
-    for (i, u) in world.own_units().iter().enumerate() {
-        if let Some(k) = kind_of(u.ty) {
-            kinds[i] = k as u8;
-            if ship_kind(k) {
-                ships[ships_n] = u.cell;
-                ships_n += 1;
-            }
-        }
-    }
-    let kind = |i: usize| (kinds[i] != u8::MAX).then_some(usize::from(kinds[i]));
     // Our members but the escort, by handle (sorted): one search an own
     // unit instead of a pass over the members.
     let mut held = [0i64; MAX_M];
@@ -793,22 +801,47 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
         }
     }
     let held = &held[..held_n];
-    for (i, u) in world.own_units().iter().enumerate() {
-        if u.hp <= 0 || u.support || u.air && kind(i) != Some(TY_JJ) || kind(i).is_some_and(ship_kind) {
-            continue;
-        }
-        if held.binary_search(&u.handle).is_ok() || dist2(u.cell, world.home) <= r * r {
-            st.have += unit_aa_rate(u);
-            if u.hits & HIT_AIR == 0 && type_info(u.ty).hits & HIT_AIR != 0 {
-                st.aa_off += 1;
+    for i in 0..st.counted.max(world.own_len) {
+        let old = st.contributions[i];
+        let new = if i < world.own_len {
+            let u = &world.own[i];
+            let kind = if u.ty == old.ty { old.kind } else { kind_of(u.ty) };
+            let ship = kind.is_some_and(ship_kind);
+            if ship {
+                ships[ships_n] = u.cell;
+                ships_n += 1;
             }
+            let eligible = u.hp > 0 && (ship || (!u.support && (!u.air || kind == Some(TY_JJ))
+                && (dist2(u.cell, world.home) <= r * r || held.binary_search(&u.handle).is_ok())));
+            if old.ty == u.ty && old.gun == u.gun && old.hits == u.hits && old.eligible == eligible {
+                continue;
+            }
+            Contribution {
+                ty: u.ty, kind, gun: u.gun, hits: u.hits, eligible,
+                rate: if eligible { unit_aa_rate(u) } else { 0 },
+                off: i64::from(eligible && !ship && u.hits & HIT_AIR == 0 && type_info(u.ty).hits & HIT_AIR != 0),
+            }
+        } else {
+            ZERO_AA
+        };
+        if old.kind.is_some_and(ship_kind) {
+            st.ship_rate -= old.rate;
+        } else {
+            st.have -= old.rate;
         }
+        if new.kind.is_some_and(ship_kind) {
+            st.ship_rate += new.rate;
+        } else {
+            st.have += new.rate;
+        }
+        st.aa_off += new.off - old.off;
+        st.contributions[i] = new;
     }
+    st.counted = world.own_len;
     charge(COST_STEP * 2 * (world.own_len + world.own_bld_len) as i64);
     // Y-06: ships' AA counts only for air groups whose target is within
     // `SHIP_CELLS` of the ship or of our naval yard.
     st.yard = world.own_bld[..world.own_bld_len].iter().find(|b| production::class(b.ty).role == crate::econ::B_NAVAL_YARD).map_or(0, |b| b.cell);
-    st.ship_rate = 0;
     let mut near_need = 0i64;
     for g in &st.groups[..st.ng] {
         if g.target == 0 {
@@ -818,11 +851,6 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
         let by_ship = ships[..ships_n].iter().any(|&c| dist2(c, g.target) <= SHIP_CELLS * SHIP_CELLS);
         if by_yard || by_ship {
             near_need += g.hp * 1000 / KILL_FRAMES;
-        }
-    }
-    for (i, u) in world.own_units().iter().enumerate() {
-        if kind(i).is_some_and(ship_kind) && u.hp > 0 {
-            st.ship_rate += unit_aa_rate(u);
         }
     }
     st.ship_counted = st.ship_rate.min(near_need);
@@ -1109,14 +1137,18 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
 fn ground_danger(world: &WorldView, cell: i64) -> i64 {
     let r2 = DANGER_CELLS * DANGER_CELLS;
     let mut v = 0;
-    for e in world.enemy_units() {
-        if e.armed && !e.air && dist2(e.cell, cell) <= r2 {
-            v += i64::from(e.value);
-        }
-    }
-    for b in world.enemy_buildings() {
-        if b.defense && dist2(b.cell, cell) <= r2 {
-            v += i64::from(b.cost) * i64::from(b.hp) / 100;
+    use crate::perception::MAX_EN;
+    for i in world.nearby(cell, DANGER_CELLS) {
+        if i < MAX_EN {
+            let e = &world.en[i];
+            if e.armed && !e.air && dist2(e.cell, cell) <= r2 {
+                v += i64::from(e.value);
+            }
+        } else {
+            let b = &world.en_bld[i - MAX_EN];
+            if dist2(b.cell, cell) <= r2 {
+                v += i64::from(b.cost) * i64::from(b.hp) / 100;
+            }
         }
     }
     charge(COST_STEP * (world.en_len + world.en_bld_len) as i64);

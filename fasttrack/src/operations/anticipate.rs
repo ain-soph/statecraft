@@ -45,7 +45,7 @@
 
 use super::{OP_FRONT, OP_HOME, Ops};
 use crate::exec::{COST_GET, COST_STEP, charge};
-use crate::perception::WorldView;
+use crate::perception::{MAX_CLUSTERS, WorldView};
 use crate::strategy::Strategy;
 use crate::tactics::M_IDLE;
 use crate::util::{F_FACTORY, F_YARD, Line, cell_at, cx, cy, dist, dist2, toward};
@@ -520,6 +520,8 @@ const FRONT0: Front = Front {
 };
 
 struct State {
+    ground_key: Option<(i64, i32)>,
+    ground: [i64; MAX_CLUSTERS],
     field: Field,
     trk: [Trk; MAX_TRK],
     n: usize,
@@ -544,6 +546,8 @@ struct State {
 
 impl State {
     const EMPTY: Self = Self {
+        ground_key: None,
+        ground: [0; MAX_CLUSTERS],
         field: Field::EMPTY,
         trk: [TRK0; MAX_TRK],
         n: 0,
@@ -696,17 +700,21 @@ struct Ours {
     cell: [i64; crate::perception::MAX_OWN_BLD],
     defense: [bool; crate::perception::MAX_OWN_BLD],
     key: [bool; crate::perception::MAX_OWN_BLD],
-    memo: [(i64, bool, i64); OURS_MEMO],
+    // Lazily populate BFS nodes for this observation. Buildings can change
+    // while the live distance field is still in use.
+    cover: [i64; NODES], // -1 uncovered, 0 adjacent, positive defense cell
+    key_def: [(i64, i64); NODES],
+    valid: [[u64; NODES.div_ceil(64)]; 2],
 }
-
-const OURS_MEMO: usize = 128;
 
 static mut OURS: Ours = Ours {
     n: 0,
     cell: [0; crate::perception::MAX_OWN_BLD],
     defense: [false; crate::perception::MAX_OWN_BLD],
     key: [false; crate::perception::MAX_OWN_BLD],
-    memo: [(0, false, 0); OURS_MEMO],
+    cover: [0; NODES],
+    key_def: [(0, 0); NODES],
+    valid: [[0; NODES.div_ceil(64)]; 2],
 };
 
 fn ours() -> &'static mut Ours {
@@ -724,24 +732,17 @@ fn take_ours(world: &WorldView) {
         o.defense[i] = ground_defense(b);
         o.key[i] = b.hp > 0 && b.flags & (F_YARD | F_FACTORY) != 0;
     }
-    o.memo = [(0, false, 0); OURS_MEMO];
+    o.valid = [[0; NODES.div_ceil(64)]; 2];
 }
 
 /// Whether `cell` is in our cover: within `COVER_CELLS` of a ground
 /// defense or next to a building of ours; and the defense nearest it.
-fn cover_at(cell: i64) -> (bool, i64) {
+fn cover_at(node: usize, cell: i64) -> (bool, i64) {
     let o = ours();
-    let slot = (cell as u64 as usize).wrapping_mul(2654435761) >> 7;
-    let mut at = slot % OURS_MEMO;
-    for _ in 0..4 {
-        let m = o.memo[at];
-        if m.0 == cell {
-            return (m.1, m.2);
-        }
-        if m.0 == 0 {
-            break;
-        }
-        at = (at + 1) % OURS_MEMO;
+    let bit = 1u64 << (node % 64);
+    if o.valid[0][node / 64] & bit != 0 {
+        let value = o.cover[node];
+        return (value >= 0, value.max(0));
     }
     let mut best = (i64::MAX, 0i64);
     let mut next_to = false;
@@ -756,44 +757,46 @@ fn cover_at(cell: i64) -> (bool, i64) {
     }
     let covered = best.0 <= COVER_CELLS * COVER_CELLS;
     let r = (covered || next_to, if covered { best.1 } else { 0 });
-    if o.memo[at].0 == 0 {
-        o.memo[at] = (cell, r.0, r.1);
-    }
+    o.cover[node] = if r.0 { r.1 } else { -1 };
+    o.valid[0][node / 64] |= bit;
     r
 }
 
 /// The yard or factory nearest `cell` (else any building), and the
 /// fallback stand by the ground defense next to it.
-fn key_stand(world: &WorldView, cell: i64, toward_cell: i64) -> (i64, i64) {
+fn key_stand(world: &WorldView, node: usize, cell: i64, toward_cell: i64) -> (i64, i64) {
     let o = ours();
-    let mut key = (i64::MAX, 0i64);
-    for i in 0..o.n {
-        if o.key[i] {
-            let d = dist2(o.cell[i], cell);
-            if d < key.0 {
-                key = (d, o.cell[i]);
-            }
-        }
-    }
-    if key.1 == 0 {
-        key.1 = world.home;
-    }
-    let mut def = (i64::MAX, 0i64);
-    for i in 0..o.n {
-        if o.defense[i] {
-            let d = dist2(o.cell[i], key.1);
-            if d < def.0 {
-                def = (d, o.cell[i]);
-            }
-        }
-    }
     charge(COST_STEP * 2 * world.own_bld_len as i64);
-    let stand = if def.1 != 0 && def.0 <= COVER_CELLS * COVER_CELLS {
-        toward(def.1, key.1, 2)
-    } else {
-        toward(key.1, toward_cell, 3)
-    };
-    (key.1, stand)
+    let bit = 1u64 << (node % 64);
+    if o.valid[1][node / 64] & bit == 0 {
+        let mut key = (i64::MAX, 0i64);
+        for i in 0..o.n {
+            if o.key[i] {
+                let d = dist2(o.cell[i], cell);
+                if d < key.0 {
+                    key = (d, o.cell[i]);
+                }
+            }
+        }
+        if key.1 == 0 {
+            key.1 = world.home;
+        }
+        let mut def = (i64::MAX, 0i64);
+        for i in 0..o.n {
+            if o.defense[i] {
+                let d = dist2(o.cell[i], key.1);
+                if d < def.0 {
+                    def = (d, o.cell[i]);
+                }
+            }
+        }
+        o.key_def[node] = (key.1, if def.0 <= COVER_CELLS * COVER_CELLS { def.1 } else { 0 });
+        o.valid[1][node / 64] |= bit;
+    }
+    // The last leg depends on the entrance, even for a shared endpoint.
+    let (key, defense) = o.key_def[node];
+    let stand = if defense != 0 { toward(defense, key, 2) } else { toward(key, toward_cell, 3) };
+    (key, stand)
 }
 
 /// Fills the track's entrance, defense, stand, key building and fallback
@@ -810,27 +813,88 @@ fn route(f: &mut Field, world: &WorldView, t: &mut Trk, start: usize) -> i64 {
             continue;
         }
         checked += 1;
-        if cover_at(f.cell_of(n as usize)).0 {
+        if cover_at(n as usize, f.cell_of(n as usize)).0 {
             at = i;
             break;
         }
     }
     charge(COST_STEP * (checked * world.own_bld_len) as i64);
     let e = f.cell_of(path[at] as usize);
-    let (_, defense) = cover_at(e);
+    let (_, defense) = cover_at(path[at] as usize, e);
     // Three cells behind the defense, toward the path's next nodes.
     let deeper = f.cell_of(path[(at + 3).min(k - 1)] as usize);
     let end = f.cell_of(path[k - 1] as usize);
     t.entrance = e;
     t.defense = defense;
     t.stand = if defense != 0 { toward(defense, deeper, 3) } else { deeper };
-    let (key, fallback) = key_stand(world, end, e);
+    let (key, fallback) = key_stand(world, path[k - 1] as usize, end, e);
     t.key = key;
     t.fallback = fallback;
     i64::from(f.d(path[at] as usize).saturating_sub(1)) * STEP
 }
 
 // ------------------------------------------------------------ observing
+
+pub fn reset_ground() {
+    for seat in 0..MAX_SEATS {
+        st(seat).ground_key = None;
+    }
+}
+
+/// Cache the sums, the only consumer of the assignments. A unit at the
+/// cluster cap can still be in range of a final centroid. The index in the
+/// score keeps the earliest cluster on ties, even for coincident centroids.
+fn ground_values(world: &WorldView) -> Option<[i64; MAX_CLUSTERS]> {
+    let mut ground = [0; MAX_CLUSTERS];
+    let r = i64::from(crate::params::p().cluster_radius) + 3;
+    // Perception appends each house's units together. Its clusters are
+    // contiguous too, so scan the compact centroid slice without an
+    // indirect lookup for every distance. Use the owner's original range
+    // even when a fresh read missed derive.
+    //
+    // Expand squared distance once per centroid. Scale by 32 so the low
+    // bits encode its original index. Even u16::MAX coordinates fit i64.
+    const { assert!(MAX_CLUSTERS < 32) };
+    let mut centers = [(0, 0, 0); MAX_CLUSTERS];
+    for (k, c) in world.clusters().iter().enumerate() {
+        let (x, y) = (cx(c.cell), cy(c.cell));
+        centers[k] = (64 * x, 64 * y, 32 * (x * x + y * y) + k as i64);
+    }
+    let mut from = 0;
+    for (o, &end) in world.owner_end[..world.enemies_len].iter().enumerate() {
+        let units = &world.en[from..end];
+        from = end;
+        let n = world.owner_n[o];
+        if n == 0 {
+            continue;
+        }
+        let start = world.of_owner[o];
+        let group = &centers[start..start + n];
+        for u in units {
+            if !crate::commit::room(160_000) { return None; }
+            if !u.armed || u.air {
+                continue;
+            }
+            let (x, y) = (cx(u.cell), cy(u.cell));
+            let score = |&(a, b, norm): &(i64, i64, i64)| norm - a * x - b * y;
+            let mut best = i64::MAX;
+            let mut chunks = group.chunks_exact(4);
+            for four in &mut chunks {
+                let left = score(&four[0]).min(score(&four[1]));
+                let right = score(&four[2]).min(score(&four[3]));
+                best = best.min(left.min(right));
+            }
+            for c in chunks.remainder() {
+                best = best.min(score(c));
+            }
+            // Arithmetic shift recovers the signed term before adding |u|².
+            if (best >> 5) + x * x + y * y <= r * r {
+                ground[(best & 31) as usize] += i64::from(u.value);
+            }
+        }
+    }
+    Some(ground)
+}
 
 /// The strategy phase, before the strategy's think: tracks matched to this
 /// think's clusters, incoming or not, arrivals and repels.
@@ -839,46 +903,13 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
     if !state.field.ready || world.home == 0 {
         return;
     }
-    // Ground value per cluster (air groups are the anti-air's).
-    let mut ground = [0i64; crate::perception::MAX_CLUSTERS];
-    let r = i64::from(crate::params::p().cluster_radius) + 3;
-    // ft/ops-bound: the perception pass's clusters by owner (index order),
-    // so a unit is compared with its owner's clusters only, not all of
-    // them (the same nearest cluster: 180,000-215,000 operations with 190
-    // enemy units on 8-player maps).
-    let mut of_owner = [[0u8; crate::perception::MAX_CLUSTERS]; crate::perception::MAX_ENEMIES];
-    let mut owner_n = [0usize; crate::perception::MAX_ENEMIES];
-    let mut centers = [(0i64, 0i64); crate::perception::MAX_CLUSTERS];
-    for (k, c) in world.clusters().iter().enumerate() {
-        let o = usize::from(c.owner);
-        if o < crate::perception::MAX_ENEMIES {
-            centers[k] = (crate::util::cx(c.cell), crate::util::cy(c.cell));
-            of_owner[o][owner_n[o]] = k as u8;
-            owner_n[o] += 1;
-        }
+    let key = (world.me, world.frame);
+    if state.ground_key != Some(key) {
+        let Some(values) = ground_values(world) else { return };
+        state.ground = values;
+        state.ground_key = Some(key);
     }
-    for u in world.enemy_units() {
-        if !crate::commit::room(160_000) { return; }
-        if !u.armed || u.air {
-            continue;
-        }
-        let o = usize::from(u.owner);
-        if o >= crate::perception::MAX_ENEMIES {
-            continue;
-        }
-        let mut best = (r * r + 1, usize::MAX);
-        let (x, y) = (crate::util::cx(u.cell), crate::util::cy(u.cell));
-        for &k in &of_owner[o][..owner_n[o]] {
-            let (a, b) = centers[usize::from(k)];
-            let d = (x - a) * (x - a) + (y - b) * (y - b);
-            if d < best.0 {
-                best = (d, usize::from(k));
-            }
-        }
-        if best.1 != usize::MAX {
-            ground[best.1] += i64::from(u.value);
-        }
-    }
+    let ground = state.ground;
     charge(COST_STEP * (world.en_len * world.clusters_len.max(1)) as i64);
     for t in &mut state.trk[..state.n] {
         t.now = false;

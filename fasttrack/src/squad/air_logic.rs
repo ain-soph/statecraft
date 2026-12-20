@@ -117,7 +117,11 @@ pub fn lost_on(fire: i32) -> i64 {
 }
 
 /// The anti-air fire that reaches each tile, and the threats themselves.
+#[derive(Clone, Copy)]
 pub struct AirMap {
+    spatial: crate::spatial::Buckets<MAX_THREATS>,
+    max_reach: i64,
+    handles: [u8; 256],
     pub fire: [i32; NT],
     pub open: [bool; NT],
     pub threats: [Threat; MAX_THREATS],
@@ -125,12 +129,12 @@ pub struct AirMap {
 }
 
 impl AirMap {
-    pub const EMPTY: Self = Self { fire: [0; NT], open: [false; NT], threats: [THREAT_EMPTY; MAX_THREATS], n: 0 };
+    pub const EMPTY: Self = Self { spatial: crate::spatial::Buckets::EMPTY, max_reach: 0, handles: [0; 256], fire: [0; NT], open: [false; NT], threats: [THREAT_EMPTY; MAX_THREATS], n: 0 };
 
     /// Clears the map and opens the tiles whose middle `bounds` holds.
     pub fn reset(&mut self, bounds: &Bounds) {
         self.fire.fill(0);
-        self.n = 0;
+        self.clear_threats();
         // Intersect x, x+y and x-y intervals once per row.
         self.open.fill(false);
         for row in 0..TW {
@@ -144,9 +148,36 @@ impl AirMap {
         }
     }
 
+    pub fn clear_threats(&mut self) {
+        self.n = 0;
+        self.handles.fill(0);
+        self.spatial.clear();
+        self.max_reach = 0;
+    }
+
+    pub fn threat_index(&self, handle: i64) -> Option<usize> {
+        let mut slot = handle as usize & 255;
+        while self.handles[slot] != 0 {
+            let i = usize::from(self.handles[slot] - 1);
+            if self.threats[i].handle == handle {
+                return Some(i);
+            }
+            slot = (slot + 1) & 255;
+        }
+        None
+    }
+
     /// Adds a threat; returns the tiles it covers.
     pub fn add(&mut self, t: Threat) -> i64 {
         if self.n < MAX_THREATS {
+            const { assert!(MAX_THREATS < 256) };
+            let mut slot = t.handle as usize & 255;
+            while self.handles[slot] != 0 {
+                slot = (slot + 1) & 255;
+            }
+            self.handles[slot] = (self.n + 1) as u8;
+            self.spatial.insert(self.n, i64::from(t.x), i64::from(t.y));
+            self.max_reach = self.max_reach.max(i64::from(t.reach).abs());
             self.threats[self.n] = t;
             self.n += 1;
         }
@@ -208,7 +239,8 @@ pub fn isolated(map: &AirMap, me: usize, cells: i64, most: i32) -> bool {
     let t = map.threats[me];
     let at = (i64::from(t.x), i64::from(t.y));
     let mut near = 0;
-    for (i, o) in map.threats[..map.n].iter().enumerate() {
+    for i in map.spatial.near(at.0, at.1, cells.abs().max(map.max_reach)) {
+        let o = &map.threats[i];
         if i == me {
             continue;
         }
@@ -1182,6 +1214,11 @@ mod tests {
         m2.add(Threat { x: 44, y: 50, reach: 4, rate: 1400, handle: 3, unit: true });
         assert!(!isolated(&m2, 0, 10, 1));
         assert!(isolated(&m2, 0, 10, 2));
+        m2.add(Threat { x: 150, y: 50, reach: 100, rate: 1, handle: 257, unit: false });
+        assert_eq!(m2.threat_index(257), Some(3));
+        assert!(!isolated(&m2, 0, 10, 2));
+        m2.clear_threats();
+        assert_eq!(m2.threat_index(257), None);
     }
 
     #[test]

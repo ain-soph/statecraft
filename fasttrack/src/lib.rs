@@ -70,6 +70,7 @@ mod model;
 mod operations;
 mod params;
 mod perception;
+mod spatial;
 mod production;
 mod squad;
 mod strategy;
@@ -197,6 +198,8 @@ fn seats() -> &'static mut Seats {
 }
 
 fn start() {
+    perception::reset_index();
+    operations::anticipate::reset_ground();
     let bot_house = seat_house();
     seats().bot = bot_house != 0;
     // a bot whose `SeatHouse` reads 0 or fails plays

@@ -14,7 +14,7 @@
 pub mod disguise;
 pub mod full_map;
 
-use crate::util::{dist2, lanchester_pct};
+use crate::util::{cx, cy, dist2, lanchester_pct};
 
 pub const MAX_OWN: usize = 320;
 pub const MAX_OWN_BLD: usize = 160;
@@ -142,10 +142,16 @@ pub struct WorldView {
     pub enemies_len: usize,
     pub en: [EnemyUnit; MAX_EN],
     pub en_len: usize,
+    pub armed_air: bool,
     pub en_bld: [Building; MAX_EN_BLD],
     pub en_bld_len: usize,
     pub clusters: [Cluster; MAX_CLUSTERS],
     pub clusters_len: usize,
+    /// Exclusive unit ends in the current read, in enemy house order.
+    pub owner_end: [usize; MAX_ENEMIES],
+    /// First cluster and count per house in the last completed derive.
+    pub of_owner: [usize; MAX_ENEMIES],
+    pub owner_n: [usize; MAX_ENEMIES],
     /// Our fire multiplier, percent.
     pub my_fire_pct: i32,
     /// Base centre (yard, else buildings' centroid), radius of the home
@@ -166,6 +172,14 @@ pub struct WorldView {
     pub killed_len: usize,
     /// The sensor's own record of past sightings.
     pub track: full_map::Track,
+}
+
+type EnemyIndex = crate::spatial::Buckets<{ MAX_EN + MAX_EN_BLD }>;
+static mut INDEX: (Option<(i64, i32)>, EnemyIndex) = (None, EnemyIndex::EMPTY);
+
+pub fn reset_index() {
+    // SAFETY: scenario start runs before the first snapshot query.
+    unsafe { INDEX.0 = None };
 }
 
 impl WorldView {
@@ -235,6 +249,7 @@ impl WorldView {
             gun: 0,
         }; MAX_EN],
         en_len: 0,
+        armed_air: false,
         en_bld: [Building {
             handle: 0,
             ty: 0,
@@ -256,6 +271,9 @@ impl WorldView {
             owner: 0,
         }; MAX_CLUSTERS],
         clusters_len: 0,
+        of_owner: [0; MAX_ENEMIES],
+        owner_end: [0; MAX_ENEMIES],
+        owner_n: [0; MAX_ENEMIES],
         my_fire_pct: 0,
         home: 0,
         home_radius: 0,
@@ -310,24 +328,46 @@ impl WorldView {
         crate::util::dist(cell, self.home) * 1000 / span
     }
 
+    /// Snapshot indices below MAX_EN are units, the rest are buildings.
+    /// The result owns its bits, so nested queries may reuse the scratch.
+    pub fn nearby(&self, cell: i64, radius: i64) -> crate::spatial::Candidates {
+        // SAFETY: single-threaded module. A seat publishes one immutable
+        // roster per sense frame. No reference escapes the query.
+        let (key, index) = unsafe { &mut *(&raw mut INDEX) };
+        if *key != Some((self.me, self.frame)) {
+            index.clear();
+            for (i, u) in self.enemy_units().iter().enumerate() {
+                index.insert(i, cx(u.cell), cy(u.cell));
+            }
+            for (i, b) in self.enemy_buildings().iter().enumerate() {
+                if b.defense {
+                    index.insert(MAX_EN + i, cx(b.cell), cy(b.cell));
+                }
+            }
+            *key = Some((self.me, self.frame));
+        }
+        index.near(cx(cell), cy(cell), radius)
+    }
+
     /// Enemy (units, defenses) value within `radius` cells of `cell`;
     /// defenses at `defense_weight_pct`. Air units count only with
     /// `with_air`.
     pub fn enemy_value_near(&self, cell: i64, radius: i64, defense_weight_pct: i64) -> (i64, i64) {
         let r2 = radius * radius;
         let mut units = 0;
-        for u in self.enemy_units() {
-            if u.armed && dist2(u.cell, cell) <= r2 {
-                units += i64::from(u.value);
-            }
-        }
         let mut defenses = 0;
-        for b in self.enemy_buildings() {
-            if b.defense && dist2(b.cell, cell) <= r2 {
-                let fire = self.enemies[b.owner as usize].fire_pct;
-                defenses += i64::from(b.cost) * i64::from(b.hp) / 100 * i64::from(fire) / 100
-                    * defense_weight_pct
-                    / 100;
+        for i in self.nearby(cell, radius) {
+            if i < MAX_EN {
+                let u = &self.en[i];
+                if u.armed && dist2(u.cell, cell) <= r2 {
+                    units += i64::from(u.value);
+                }
+            } else {
+                let b = &self.en_bld[i - MAX_EN];
+                if dist2(b.cell, cell) <= r2 {
+                    let fire = self.enemies[b.owner as usize].fire_pct;
+                    defenses += i64::from(b.cost) * i64::from(b.hp) / 100 * i64::from(fire) / 100 * defense_weight_pct / 100;
+                }
             }
         }
         (units, defenses)

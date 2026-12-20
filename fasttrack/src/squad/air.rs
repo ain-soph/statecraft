@@ -345,7 +345,7 @@ fn stale(map: &AirMap, world: &WorldView) -> bool {
         if !crate::commit::room(185_000) { return true; }
         let Some(t) = unit_threat(world, e) else { continue };
         aa += 1;
-        let Some(m) = map.threats[..map.n].iter().find(|m| m.unit && m.handle == t.handle) else {
+        let Some(m) = map.threat_index(t.handle).map(|i| &map.threats[i]).filter(|m| m.unit) else {
             if map.n < al::MAX_THREATS {
                 out = true;
                 break;
@@ -921,7 +921,7 @@ fn each_target(st: &State, world: &WorldView, mut f: impl FnMut(Tgt)) {
         let mut iso = false;
         let w = if e.hits & HIT_AIR != 0 && anti_air(e.ty).is_some() {
             // Mobile anti-air: a target only when it stands alone.
-            let Some(k) = st.map.threats[..st.map.n].iter().position(|t| t.handle == e.handle) else { continue };
+            let Some(k) = st.map.threat_index(e.handle) else { continue };
             if !al::isolated(&st.map, k, ISO_CELLS, ISO_MOST) {
                 continue;
             }
@@ -1203,7 +1203,7 @@ fn refresh_live(st: &mut State, world: &WorldView, frame: i32) {
     }
     st.live.open = st.map.open;
     st.live.fire.fill(0);
-    st.live.n = 0;
+    st.live.clear_threats();
     let touched = fill_threats(&mut st.live, world);
     st.live_at = frame;
     charge(COST_STEP * (al::NT as i64 * 2 + 2 * touched + 3 * (world.en_len + world.en_bld_len) as i64));
@@ -2077,10 +2077,8 @@ fn field_step(s: usize, st: &mut State, world: &WorldView, frame: i32) {
         charge(COST_STEP * 80 * n as i64);
         if w.field.done {
             // SAFETY-free copies of the finished buffers.
-            st.map.fire = w.map.fire;
-            st.map.open = w.map.open;
-            st.map.threats = w.map.threats;
-            st.map.n = w.map.n;
+            // Publish the threat list and both indexes together.
+            st.map = w.map;
             st.field.dist = w.field.dist;
             st.field.came = w.field.came;
             st.field.lost = w.field.lost;

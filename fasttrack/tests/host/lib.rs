@@ -37,3 +37,6 @@ mod breaker;
 #[cfg(test)]
 #[path = "../../src/commit.rs"]
 mod commit;
+
+#[path = "../../src/spatial.rs"]
+pub mod spatial;

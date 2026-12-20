@@ -678,18 +678,43 @@ fn heap_pop(s: &mut Search) -> Option<(i32, u16)> {
     Some(top)
 }
 
+// Repairs have no event. Remember which sample passed per seat, but
+// validate it in each new search. A changed zone can invalidate a block
+// far from the bridge. Each byte stores the pass bit (8, as in flags)
+// and a witness (0 centre, 4..7 corner). Never trust a stale negative.
+static mut SAMPLES: [[u8; NB]; SEATS] = [[0; NB]; SEATS];
+
+#[inline(always)]
 fn passable(s: &mut Search, b: usize) -> bool {
     if s.flags[b] & 4 == 0 {
-        s.flags[b] |= 4;
-        let (x0, y0) = ((b % DW) as i64 * DB, (b / DW) as i64 * DB);
-        let ok = s.zone < 0
-            || [(2, 2), (0, 0), (3, 0), (0, 3), (3, 3)].iter().any(|&(dx, dy)| {
-                charge(COST_GET);
-                vera20k_sdk::get(Cell(cell_at(x0 + dx, y0 + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == s.zone
-            });
-        if ok {
-            s.flags[b] |= 8;
+        let (x, y) = ((b % DW) as i64 * DB, (b / DW) as i64 * DB);
+        // SAFETY: one search at a time, no references escape.
+        let sample = unsafe { &mut (*(&raw mut SAMPLES))[s.seat.min(SEATS - 1)][b] };
+        let matches = |dx, dy| {
+            charge(COST_GET);
+            vera20k_sdk::get(Cell(cell_at(x + dx, y + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == s.zone
+        };
+        let mut pass = s.zone < 0;
+        if !pass {
+            let first = *sample & 7;
+            if first != 0 {
+                pass = matches(i64::from(first & 1) * 3, i64::from((first >> 1) & 1) * 3);
+            }
+            if !pass {
+                pass = matches(2, 2);
+                *sample = if pass { 8 } else { 0 };
+                if !pass {
+                    for k in 4u8..8 {
+                        if k != first && matches(i64::from(k & 1) * 3, i64::from((k >> 1) & 1) * 3) {
+                            *sample = 8 | k;
+                            pass = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
+        s.flags[b] |= if pass { 12 } else { 4 };
     }
     s.flags[b] & 8 != 0
 }
