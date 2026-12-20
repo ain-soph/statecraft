@@ -49,3 +49,4 @@
 | `fasttrack/src/banter/test/Cargo.lock` | statecraft-draft `ce50636`:`src/banter/test/Cargo.lock` | 原样 |
 | `fasttrack/src/banter/test/Cargo.toml` | statecraft-draft `ce50636`:`src/banter/test/Cargo.toml` | 原样 |
 | `fasttrack/src/banter/test/lib.rs` | statecraft-draft `ce50636`:`src/banter/test/lib.rs` | 原样 |
+| `fasttrack/src/banter/triggers.rs` | statecraft-draft `ce50636`:`src/banter/triggers.rs` | 原样 |
