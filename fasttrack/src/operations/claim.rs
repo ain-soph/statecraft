@@ -38,12 +38,24 @@
 //! always its operation) are left alone by both passes: an order took a
 //! docked ship off its shipyard mid-repair (cap1, K-03-ship).
 //!
+//! cap4 item 2 (a battle bunker's conscripts and a bio
+//! reactor's initiates are decided with the building, never taken away,
+//! topped up when short; a tank bunker's tank never leaves): units of
+//! `OP_POST` are `POST`, bound to their post. Neither pass orders them,
+//! `free` never lends them, and the allocator, the emergency force and
+//! the repair trips skip them (`OP_POST` is launched; `Ops::repairs`).
+//! The reservation ("预定"): a post asks production for its full crew
+//! when it is decided, and `bunker::plan` is the first operation to claim
+//! in the operations phase (after `squad::claim`, which takes only
+//! snipers, artillery and jets), so a new crew type in the pool goes to
+//! its post before another operation can take it.
+//!
 //! An operation this list does not name is special: a new operation's
 //! units are left alone until its lane says otherwise (no more per-lane
 //! exceptions in `squad::target`).
 
 use super::{
-    OP_ATTACK, OP_EMERGENCY, OP_FRONT, OP_HARASS, OP_HOME, OP_NAVAL, OP_POOL, OP_PUSH, OP_RESERVE, Ops,
+    OP_ATTACK, OP_EMERGENCY, OP_FRONT, OP_HARASS, OP_HOME, OP_NAVAL, OP_POOL, OP_POST, OP_PUSH, OP_RESERVE, Ops,
 };
 use crate::exec::{COST_STEP, charge};
 use crate::perception::MAX_OWN;
@@ -83,8 +95,18 @@ pub const SPECIAL: u8 = 4;
 pub const REPAIR: u8 = 5;
 /// In Mission Enter (`may_unit`; not a roster class).
 const ENTERING: u8 = 6;
-const CLASSES: usize = 7;
-const CLASS_NAMES: [&str; CLASSES] = ["free", "idle", "fight", "busy", "special", "repair", "entering"];
+/// cap4: bound to a bunker or reactor post (`OP_POST`; appended, the
+/// classes above keep their log order).
+pub const POST: u8 = 7;
+const CLASSES: usize = 8;
+const CLASS_NAMES: [&str; CLASSES] = ["free", "idle", "fight", "busy", "special", "repair", "entering", "post"];
+
+/// cap4 item 2: a unit of operation `op` is bound to a post (a bunker's
+/// tank or crew, a reactor's initiates, a dog post): nobody else orders,
+/// lends or releases it.
+pub fn bound(op: u8) -> bool {
+    op == OP_POST
+}
 
 /// Non-operation passes.
 pub const REFLEX: usize = 0;
@@ -96,6 +118,8 @@ pub const PASS_NAMES: [&str; PASSES] = ["reflex", "retask"];
 pub fn class(ops: &Ops, op: u8) -> u8 {
     if op == OP_POOL {
         FREE
+    } else if bound(op) {
+        POST
     } else if free(ops, op) {
         IDLE
     } else if attacking(op) && ops.ops[op as usize].squad.mode == crate::logic::M_ENGAGE {
@@ -130,7 +154,7 @@ pub fn note(ops: &Ops) {
     s.n = 0;
     for e in &ops.roster[..ops.len] {
         if s.n < s.units.len() {
-            let c = if e.repair_until > ops.now { REPAIR } else { class(ops, e.op) };
+            let c = if e.repair_until > ops.now && !bound(e.op) { REPAIR } else { class(ops, e.op) };
             s.units[s.n] = (e.handle, c);
             s.n += 1;
         }

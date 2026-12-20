@@ -956,6 +956,13 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     }
 }
 
+/// cap4 item 2: whether building `h` is a post with its crew (bound or
+/// inside): it is not sold.
+pub fn manned(s: usize, h: i64) -> bool {
+    let st = state(s);
+    st.posts[..st.n].iter().any(|p| p.bunker == h && p.kind != DOG && (p.inside > 0 || p.crew_n > 0))
+}
+
 /// The status line (every status cycle).
 pub fn status(s: usize, frame: i32) {
     let st = state(s);
@@ -965,7 +972,12 @@ pub fn status(s: usize, frame: i32) {
     let (mut tank, mut tank_in, mut bat, mut crew, mut bat_in) = (0, 0, 0, 0, 0);
     let (mut rea, mut rcrew, mut rea_in) = (0, 0, 0);
     let (mut dog_posts, mut dogs, mut dogs_at) = (0, 0, 0);
+    // cap4 item 2: crew still to come (reserved, asked for, not bound yet).
+    let mut short = 0i64;
     for p in &st.posts[..st.n] {
+        if matches!(p.kind, BATTLE | REACTOR) {
+            short += (crew_of(p.kind).1 as i64 - p.crew_n as i64).max(0);
+        }
         match p.kind {
             TANK => {
                 tank += 1;
@@ -1017,4 +1029,7 @@ pub fn status(s: usize, frame: i32) {
         .kv("asked", i64::from(st.asked))
         .kv("zones", st.zones_n as i64)
         .log();
+    // cap4 item 2 (the status line is at its 240 bytes): the reserved crew
+    // still to come, and the posts' units the claim rule kept from others.
+    Line::new().text("SC post crew f=").num(i64::from(frame)).kv("seat", s as i64).kv("short", short).log();
 }

@@ -137,3 +137,6 @@
 | `fasttrack/src/engage_log.rs` | statecraft-draft `7249e6d`:`src/engage_log.rs` | 分区碉堡数量与填车候选，适配公开版日志接口 |
 | `fasttrack/src/engage_log_off.rs` | statecraft-draft `7249e6d`:`src/engage_log_off.rs` | 分区碉堡数量与填车候选，适配公开版日志接口 |
 | `fasttrack/src/operations/bunker.rs` | statecraft-draft `7249e6d`:`src/operations/bunker.rs` | 分区碉堡数量与填车候选 |
+| `fasttrack/src/operations/bunker.rs` | statecraft-draft `59a2545`:`src/operations/bunker.rs` | 驻军归属与禁卖 |
+| `fasttrack/src/operations/claim.rs` | statecraft-draft `59a2545`:`src/operations/claim.rs` | 驻军归属与禁卖 |
+| `fasttrack/src/production.rs` | statecraft-draft `59a2545`:`src/production.rs` | 驻军归属与禁卖 |

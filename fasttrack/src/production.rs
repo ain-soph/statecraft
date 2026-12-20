@@ -2645,7 +2645,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         } else {
             harvest_idle(prod, world, exec, frame, s);
         }
-        sell_dying(prod, world, me);
+        sell_dying(prod, world, me, s);
     }
     if !split {
         // W1c: the MCVs now, the site scan's pages all on this frame (at
@@ -3704,7 +3704,7 @@ fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32,
     }
 }
 
-fn sell_dying(prod: &mut Prod, world: &WorldView, me: House) {
+fn sell_dying(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
     use crate::base::layout as lay;
     let hp_pct = p().sell_hp_pct;
     let blds = &world.own_bld[..world.own_bld_len];
@@ -3743,7 +3743,9 @@ fn sell_dying(prod: &mut Prod, world: &WorldView, me: House) {
         let yard = type_info(b.ty).has(F_YARD);
         let role = class(b.ty).role;
         let last_factory = matches!(role, B_BARRACKS | B_WARFACTORY | B_AIRFIELD | B_NAVAL_YARD) && blds.iter().filter(|x| class(x.ty).role == role).count() <= 1;
-        let held = yards == 0 || (def_power && lay::power_of(b.ty) > 0) || last_factory || lay::is_tank_bunker(b.ty);
+        // cap4 item 2 (vera20k battle-bunker-crew: selling a manned post
+        // let its crew out): never a battle bunker or reactor with a crew.
+        let held = yards == 0 || (def_power && lay::power_of(b.ty) > 0) || last_factory || lay::is_tank_bunker(b.ty) || crate::operations::bunker::manned(s, b.handle);
         if held {
             if econ::sell_dying(b.hp, i64::from(b.cost), u + d, own, yard, hp_pct) {
                 prod.j_sell_held += 1;
