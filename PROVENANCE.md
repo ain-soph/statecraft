@@ -129,3 +129,11 @@
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/src/vars.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/vars.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/Cargo.toml` | statecraft-draft `ce50636`:`Cargo.toml` | 原样 |
 | `fasttrack/build-bots.sh` | statecraft-draft `ce50636`:`build-bots.sh` | 调整输出、检查路径并显式指定 wasm 目标 |
+
+## statecraft-draft ft/cap4（7249e6d 至 8f1048a，六项增量）
+
+| 新路径 | 来源 | 改动 |
+|---|---|---|
+| `fasttrack/src/engage_log.rs` | statecraft-draft `7249e6d`:`src/engage_log.rs` | 分区碉堡数量与填车候选，适配公开版日志接口 |
+| `fasttrack/src/engage_log_off.rs` | statecraft-draft `7249e6d`:`src/engage_log_off.rs` | 分区碉堡数量与填车候选，适配公开版日志接口 |
+| `fasttrack/src/operations/bunker.rs` | statecraft-draft `7249e6d`:`src/operations/bunker.rs` | 分区碉堡数量与填车候选 |

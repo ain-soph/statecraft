@@ -1657,3 +1657,68 @@ pub fn aa_choice(s: usize, frame: i32, op: u8, tgt: i64, dur: i64, cands: &[AaCa
         xp(s, frame, due, th, fam(usize::from(op)), &rule_pick(cands.len(), pick - 1));
     }
 }
+
+/// ft/cap4: one candidate of a rule's choice for the D1 log, any family
+/// and act (`choice`). `net` the rule's score or the feature that
+/// ranks it, the `cx` fields the model's inputs beside it.
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub fam: botlog::Fam,
+    pub act: botlog::Act,
+    pub sel: bool,
+    pub rej: botlog::Reject,
+    pub net: i64,
+    pub n: i64,
+    pub val: i64,
+    pub bud: i64,
+    pub pri: i64,
+    /// Frames to act (`-` when < 0).
+    pub eta: i64,
+    pub def: i64,
+    pub en: i64,
+}
+
+impl Choice {
+    pub const fn new(fam: botlog::Fam, act: botlog::Act) -> Self {
+        Self { fam, act, sel: false, rej: botlog::Reject::Other, net: 0, n: 0, val: 0, bud: 0, pri: 0, eta: -1, def: 0, en: 0 }
+    }
+}
+
+/// ft/cap4 (the rule picks, the model learns): one decision
+/// as a think with its candidates in order, the picked one `sel`.
+pub fn choice(s: usize, frame: i32, tgt: i64, dur: i64, cands: &[Choice]) {
+    let g = seat_log(s);
+    let th = next_id(&mut g.next_th);
+    let keep = g.slots.iter().filter(|x| x.active).count();
+    let due = frame + D1_LATER_FIGHT;
+    let pick = cands.iter().position(|c| c.sel).map_or(0, |k| k + 1);
+    d1_later(s, frame, due, D1Rec::Think(botlog::Think { th, cand: cands.len() as u16, pre: cands.len() as u16, pick: pick as u16, keep: keep as u16, cost: botlog::LINE_OPS_ESTIMATE * (1 + 2 * cands.len() as u32) }));
+    for (i, c) in cands.iter().enumerate() {
+        let k = (i + 1) as u16;
+        d1_later(s, frame, due, D1Rec::Cand(botlog::Candidate {
+            th,
+            k,
+            fam: c.fam,
+            tgt: log_cell(tgt),
+            net: features::i32c(c.net),
+            adj: None,
+            ps: botlog::Permille(500),
+            lo: 0,
+            dur: n16(dur),
+            sel: c.sel,
+            rej: if c.sel { None } else { Some(c.rej) },
+        }));
+        d1_later(s, frame, due, D1Rec::Force(botlog::CandForce {
+            th,
+            k,
+            act: c.act,
+            n: n16(c.n),
+            val: u32c(c.val),
+            bud: u32c(c.bud),
+            pri: features::i32c(c.pri),
+            eta: if c.eta >= 0 { Some(n16(c.eta)) } else { None },
+            def: u32c(c.def),
+            en: u32c(c.en),
+        }));
+    }
+}

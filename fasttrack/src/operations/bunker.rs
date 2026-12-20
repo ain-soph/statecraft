@@ -94,6 +94,7 @@ const SITE_CELLS: i64 = 8;
 /// No rebuild while an armed enemy stands this close to the site.
 const REBUILD_CLEAR: i64 = 10;
 const LOG_MOST: i32 = 60;
+const CAND_LOG_MOST: i32 = 200;
 
 // ------------------------------------------------------------- Types
 
@@ -102,6 +103,8 @@ struct Types {
     bunker: [i64; 2],
     /// Fill ranks: Gatling, then Rhino, then Prism tank.
     fill: [i64; 3],
+    /// cap4: the Lasher (never a filler, logged as the excluded candidate).
+    lasher: i64,
     conscript: i64,
     /// Battle bunker `MaxNumberOccupants=`.
     cap: usize,
@@ -119,7 +122,7 @@ struct Types {
     spy: i64,
 }
 
-static mut TY: Types = Types { ready: false, bunker: [0; 2], fill: [0; 3], conscript: 0, cap: 0, foot: (2, 2), reactor: 0, initiate: 0, rcap: 0, key: [0; 10], allied: [0; 2], dogs: [0; 2], barracks: [0; 2], spy: 0 };
+static mut TY: Types = Types { ready: false, bunker: [0; 2], fill: [0; 3], lasher: 0, conscript: 0, cap: 0, foot: (2, 2), reactor: 0, initiate: 0, rcap: 0, key: [0; 10], allied: [0; 2], dogs: [0; 2], barracks: [0; 2], spy: 0 };
 
 fn tys() -> &'static Types {
     // SAFETY: single-threaded module; written once.
@@ -129,6 +132,7 @@ fn tys() -> &'static Types {
         let id = |n: &str| TypeRef::techno_type(n).map_or(0, |t| t.0);
         t.bunker = [id("NATBNK"), id("NABNKR")];
         t.fill = [id("YTNK"), id("HTNK"), id("SREF")];
+        t.lasher = id("LTNK");
         t.conscript = id("E2");
         let mut buf = [0u8; 16];
         let occupants = |name: &str, buf: &mut [u8; 16]| {
@@ -245,6 +249,10 @@ pub struct State {
     surveyed: bool,
     next_ask: i32,
     logged: i32,
+    /// cap4: the seat (D1 log), next candidate frame, candidate lines.
+    seat: usize,
+    next_cand: i32,
+    cand_logged: i32,
     // Stats.
     pub builds: [i32; KINDS],
     pub lost: [i32; KINDS],
@@ -275,6 +283,9 @@ impl State {
         surveyed: false,
         next_ask: 0,
         logged: 0,
+        seat: 0,
+        next_cand: 0,
+        cand_logged: 0,
         builds: [0; KINDS],
         lost: [0; KINDS],
         fills: 0,
@@ -391,6 +402,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     // Its units are not lent, stolen or released (`OpState::engaged`).
     ops.ops[OP_POST as usize].launched = true;
     let st = state(s);
+    st.seat = s;
     st.survey(world.home);
     sync_posts(st, world, frame);
     dog_posts(st, world, frame);
@@ -612,6 +624,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                     st.fills += 1;
                 }
                 let ty = world.own[ops.roster[best.2].idx as usize].ty;
+                fill_cands(st.seat, ops, world, &p, any, ty, frame);
                 let mut buf = [0u8; 32];
                 let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?");
                 let mut line = Line::new().text("SC post fill f=").num(i64::from(frame)).text(" tank at ").cell(p.site).text(" ty=");
@@ -642,9 +655,79 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
     }
 }
 
+/// cap4 item 1 (Gatling tanks; a Rhino or Prism tank only
+/// when we hold one of another side; never a Lasher): a tank bunker's
+/// fill as candidates, one per type (Gatling, Rhino, Prism, Lasher): n
+/// takeable in the bunker's area, val its cost, bud all of that type we
+/// have, def the distance (cells) of the nearest; the pick `sel`, the
+/// Lasher rejected as excluded.
+fn fill_cands(s: usize, ops: &Ops, world: &WorldView, p: &Post, any: bool, picked: i64, frame: i32) {
+    if cfg!(feature = "play") {
+        return;
+    }
+    use crate::botlog::{Act, Fam, Reject};
+    let t = tys();
+    let types = [t.fill[0], t.fill[1], t.fill[2], t.lasher];
+    let mut c = [crate::engage_log::Choice::new(Fam::Bunker, Act::Tank); 4];
+    for (i, &ty) in types.iter().enumerate() {
+        let (mut n, mut all, mut near) = (0i64, 0i64, i64::MAX);
+        for e in &ops.roster[..ops.len] {
+            let u = &world.own[e.idx as usize];
+            if u.handle != e.handle || u.ty != ty || ty == 0 {
+                continue;
+            }
+            all += 1;
+            if takeable(ops, e.op, any) && !u.carried && (p.zone < 0 || u.zone < 0 || u.zone == p.zone) {
+                n += 1;
+                near = near.min(dist(u.cell, p.site));
+            }
+        }
+        let x = &mut c[i];
+        x.n = n;
+        x.net = n;
+        x.val = i64::from(crate::util::type_info(ty).cost);
+        x.bud = all;
+        x.def = if near == i64::MAX { -1 } else { near };
+        x.sel = ty != 0 && ty == picked;
+        x.rej = if i == 3 { Reject::Excl } else if n == 0 { Reject::Res } else { Reject::Low };
+    }
+    charge(COST_STEP * 4 * ops.len as i64);
+    crate::engage_log::choice(s, frame, p.site, 0, &c);
+}
+
+/// cap4 item 1: the ground areas we hold (the limit is per
+/// position, "每片阵地根据面积允许有几个"; only completely separate land is
+/// another area): the home area, then the area of every other yard of
+/// ours, each with its centre (the yard).
+const MAX_AREAS: usize = 4;
+
+fn areas(world: &WorldView) -> ([(i32, i64); MAX_AREAS], usize) {
+    let mut out = [(-1i32, 0i64); MAX_AREAS];
+    out[0] = (world.home_zone, world.home);
+    let mut n = 1;
+    for b in &world.own_bld[..world.own_bld_len] {
+        if n == MAX_AREAS {
+            break;
+        }
+        if b.flags & crate::util::F_YARD == 0 || dist2(b.cell, world.home) <= 9 {
+            continue;
+        }
+        let z = zone_near(b.cell);
+        if z >= 0 && !out[..n].iter().any(|a| a.0 == z) {
+            out[n] = (z, b.cell);
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// Candidate log period (cap4: the counts and fill types go to the D1 log
+/// as candidates; the rule's pick is `sel`).
+const CAND_EVERY: i32 = 900;
+
 /// The next bunker, one at a time: a battle bunker whose crew waits for a
-/// new one, else a new bunker where the home area's quota allows (a tank
-/// bunker only with a spare filler at home; a battle bunker only with
+/// new one, else a new bunker where an area's quota allows (a tank bunker
+/// only with a spare filler in that area; a battle bunker only with
 /// money for it and its full crew).
 fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32) {
     let t = tys();
@@ -671,56 +754,111 @@ fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32)
             return;
         }
     }
-    let zone = world.home_zone;
-    let quota = st.quota(zone);
-    let count = |st: &State, kind: u8| st.posts[..st.n].iter().filter(|p| p.kind == kind && (p.zone == zone || p.zone < 0)).count() as i64;
-    let (tanks, battles) = (count(st, TANK), count(st, BATTLE));
     let enemy = world.enemies[..world.enemies_len].iter().filter(|e| e.base != 0).min_by_key(|e| dist2(e.base, world.home)).map_or(0, |e| e.base);
-    let anchor_for = |kind: u8, k: i64| -> i64 {
-        if enemy == 0 {
-            return world.home;
+    let (list, n_areas) = areas(world);
+    let log_cands = frame >= st.next_cand;
+    if log_cands {
+        st.next_cand = frame + CAND_EVERY;
+    }
+    for &(zone, centre) in &list[..n_areas] {
+        let quota = st.quota(zone);
+        let home_area = zone == world.home_zone;
+        let count = |st: &State, kind: u8| st.posts[..st.n].iter().filter(|p| p.kind == kind && (p.zone == zone || home_area && p.zone < 0)).count() as i64;
+        let (tanks, battles) = (count(st, TANK), count(st, BATTLE));
+        let anchor_for = |kind: u8, k: i64| -> i64 {
+            if enemy == 0 {
+                return centre;
+            }
+            let front = toward(centre, enemy, (world.home_radius * 2 / 3).clamp(5, 10) - i64::from(kind) * 2);
+            // Alternate sides across the front, 4 cells apart.
+            let (dx, dy) = (cx(enemy) - cx(centre), cy(enemy) - cy(centre));
+            let d = dist(enemy, centre).max(1);
+            let side = 4 * ((k + 1) / 2) * if k % 2 == 0 { 1 } else { -1 };
+            cell_at(cx(front) - dy * side / d, cy(front) + dx * side / d)
+        };
+        // Spare fillers in this area (pool, home guard, reserve).
+        let spare = ops.roster[..ops.len]
+            .iter()
+            .filter(|e| {
+                let u = &world.own[e.idx as usize];
+                matches!(e.op, OP_POOL | OP_HOME | OP_RESERVE) && u.handle == e.handle && fill_rank(u.ty).is_some() && u.zone == zone && !st.crew_has(u.handle)
+            })
+            .count() as i64;
+        charge(COST_STEP * ops.len as i64);
+        if log_cands && prod.post_ok[TANK as usize] {
+            count_cands(st, world, TANK, zone, quota, tanks, spare, anchor_for(TANK, tanks), frame);
         }
-        let front = toward(world.home, enemy, (world.home_radius * 2 / 3).clamp(5, 10) - i64::from(kind) * 2);
-        // Alternate sides across the front, 4 cells apart.
-        let (dx, dy) = (cx(enemy) - cx(world.home), cy(enemy) - cy(world.home));
-        let d = dist(enemy, world.home).max(1);
-        let side = 4 * ((k + 1) / 2) * if k % 2 == 0 { 1 } else { -1 };
-        cell_at(cx(front) - dy * side / d, cy(front) + dx * side / d)
-    };
-    if prod.post_ok[TANK as usize] && tanks < quota {
-        let spare = ops.roster[..ops.len].iter().any(|e| {
-            let u = &world.own[e.idx as usize];
-            matches!(e.op, OP_POOL | OP_HOME | OP_RESERVE) && u.handle == e.handle && fill_rank(u.ty).is_some() && u.zone == zone && !st.crew_has(u.handle)
-        });
-        if spare {
+        if prod.post_ok[TANK as usize] && tanks < quota && spare > 0 {
             let k = tanks;
             st.pending = TANK;
             st.pending_at = anchor_for(TANK, k);
             st.pending_since = frame;
             st.builds[TANK as usize] += 1;
-            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k);
+            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("spare", spare);
             st.log(line);
             return;
         }
-    }
-    if prod.post_ok[BATTLE as usize] && frame >= crate::params::p().defense_frame && battles < quota && st.n < MAX_POSTS {
-        let crew_cost = i64::from(crate::util::type_info(t.conscript).cost) * t.cap as i64;
-        let cost = i64::from(crate::util::type_info(t.bunker[BATTLE as usize]).cost) + crew_cost;
-        if prod.money >= cost {
-            let k = battles;
-            let at = anchor_for(BATTLE, k);
-            // The site waits for its bunker; its crew is claimed and asked
-            // for from now (`fill`).
-            st.posts[st.n] = Post { kind: BATTLE, site: at, zone, ..POST_EMPTY };
-            st.n += 1;
-            st.pending = BATTLE;
-            st.pending_at = at;
-            st.pending_since = frame;
-            st.builds[BATTLE as usize] += 1;
-            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" battle at ").cell(at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("cost", cost);
-            st.log(line);
+        if prod.post_ok[BATTLE as usize] && frame >= crate::params::p().defense_frame && st.n < MAX_POSTS {
+            let crew_cost = i64::from(crate::util::type_info(t.conscript).cost) * t.cap as i64;
+            let cost = i64::from(crate::util::type_info(t.bunker[BATTLE as usize]).cost) + crew_cost;
+            if log_cands {
+                let have_crew = ops.roster[..ops.len].iter().filter(|e| crate::operations::claim::free(ops, e.op) && world.own[e.idx as usize].handle == e.handle && world.own[e.idx as usize].ty == t.conscript).count() as i64;
+                count_cands(st, world, BATTLE, zone, quota, battles, have_crew, anchor_for(BATTLE, battles), frame);
+            }
+            if battles < quota && prod.money >= cost {
+                let k = battles;
+                let at = anchor_for(BATTLE, k);
+                // The site waits for its bunker; its crew is claimed and asked
+                // for from now (`fill`).
+                st.posts[st.n] = Post { kind: BATTLE, site: at, zone, ..POST_EMPTY };
+                st.n += 1;
+                st.pending = BATTLE;
+                st.pending_at = at;
+                st.pending_since = frame;
+                st.builds[BATTLE as usize] += 1;
+                let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" battle at ").cell(at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("cost", cost);
+                st.log(line);
+                return;
+            }
         }
     }
+}
+
+/// cap4 items 1, 2 (the numbers are the model's): an area's
+/// bunker count as candidates 0..=`MOST_PER_ZONE` (go: one more than we
+/// have; the rule's quota `sel`): n the count, val the area (cells), bud
+/// the spare fillers (tank) or free conscripts (battle), pri the rule's
+/// quota, def the bunkers there now, en the armed enemy ground value
+/// within 30 cells of the anchor. Also a `SC post cand` text line.
+#[allow(clippy::too_many_arguments)]
+fn count_cands(st: &mut State, world: &WorldView, kind: u8, zone: i32, quota: i64, have: i64, spare: i64, anchor: i64, frame: i32) {
+    if cfg!(feature = "play") {
+        return;
+    }
+    use crate::botlog::{Act, Fam, Reject};
+    let en: i64 = world.en[..world.en_len].iter().filter(|e| e.armed && !e.air && dist2(e.cell, anchor) <= 30 * 30).map(|e| i64::from(e.value)).sum();
+    charge(COST_STEP * world.en_len as i64 / 4);
+    let area = st.area(zone);
+    let mut c = [crate::engage_log::Choice::new(Fam::Bunker, Act::Hold); MOST_PER_ZONE as usize + 1];
+    for (q, x) in c.iter_mut().enumerate() {
+        let q = q as i64;
+        x.act = if q > have { Act::Go } else { Act::Hold };
+        x.n = q;
+        x.net = q - have;
+        x.val = area;
+        x.bud = spare;
+        x.pri = quota;
+        x.def = have;
+        x.en = en;
+        x.sel = q == quota;
+        x.rej = if q < have { Reject::Low } else { Reject::Cap };
+    }
+    crate::engage_log::choice(st.seat, frame, anchor, i64::from(kind), &c);
+    if st.cand_logged >= CAND_LOG_MOST {
+        return;
+    }
+    st.cand_logged += 1;
+    (Line::new().text("SC post cand f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[kind as usize]).kv("zone", i64::from(zone)).kv("area", area).kv("quota", quota).kv("have", have).kv("spare", spare).kv("en", en).text(" at ").cell(anchor)).log();
 }
 
 /// Tactics: units into their bunker, a crew without one at its site; the

@@ -98,3 +98,29 @@ pub fn go_hold(_s: usize, _frame: i32, _fam: crate::botlog::Fam, _tgt: i64, _go:
 pub fn decision(_s: usize, _frame: i32, _fam: crate::botlog::Fam, _c: &[DCand], _chosen: usize, _pick: Option<&crate::xp_logic::Pick>) -> u16 {
     0
 }
+
+/// Same fields as the log build's (read only there).
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub fam: crate::botlog::Fam,
+    pub act: crate::botlog::Act,
+    pub sel: bool,
+    pub rej: crate::botlog::Reject,
+    pub net: i64,
+    pub n: i64,
+    pub val: i64,
+    pub bud: i64,
+    pub pri: i64,
+    pub eta: i64,
+    pub def: i64,
+    pub en: i64,
+}
+
+impl Choice {
+    pub const fn new(fam: crate::botlog::Fam, act: crate::botlog::Act) -> Self {
+        Self { fam, act, sel: false, rej: crate::botlog::Reject::Other, net: 0, n: 0, val: 0, bud: 0, pri: 0, eta: -1, def: 0, en: 0 }
+    }
+}
+
+pub fn choice(_s: usize, _frame: i32, _tgt: i64, _dur: i64, _cands: &[Choice]) {}
