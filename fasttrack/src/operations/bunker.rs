@@ -52,7 +52,7 @@ use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::Rules;
 
-use super::{OP_AA, OP_ATTACK, OP_EMERGENCY, OP_POOL, OP_POST, Ops};
+use super::{OP_AA, OP_ATTACK, OP_EMERGENCY, OP_POST, Ops};
 use crate::exec::{COST_GET, COST_STEP, Exec, charge};
 use crate::perception::WorldView;
 use crate::production::{self, Prod};
@@ -775,7 +775,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         st.n += 1;
     }
     // Invalidate only vanished sites. The site's key survives placement.
-    prod.ledger.retain(|a| a.op != OP_POST || st.posts[..st.n].iter().any(|p| p.key == a.site));
+    prod.ledger.retain(|a| a.op != OP_POST || a.site == 0 || st.posts[..st.n].iter().any(|p| p.key == a.site));
     for p in &mut st.posts[..st.n] {
         if p.key == 0 {
             st.serial += 1;
@@ -889,12 +889,14 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let ty = if p.kind == TANK { t.fill[0] } else { crew_ty };
         let target = if p.queued { crew_n } else { want };
         let missing = target.saturating_sub(have) as i32;
-        let n = if p.kind == REACTOR && vats > 0 {
+        let n = if p.kind == TANK && missing > 0 {
+            i32::from(prod.queued(crate::econ::K_VEHICLE) != ty && local_factory(world, p.zone).is_some())
+        } else if p.kind == REACTOR && vats > 0 {
             (missing + vats as i32) / (1 + vats as i32)
         } else { post_logic::dedicated(p.kind, missing, st.cloning) };
         let refresh = ty != 0 && (frame >= p.next_ask || n != p.last_missing);
         if refresh {
-            prod.ledger.refresh(OP_POST, p.key, p.kind, ty, n, ASK_PRIORITY, frame);
+            prod.ledger.refresh(OP_POST, p.key, p.kind, ty, n, if p.kind == TANK { 150 } else { ASK_PRIORITY }, frame);
             st.asked += n;
             st.posts[i].next_ask = frame + ASK_EVERY;
             st.posts[i].last_missing = n;
@@ -1422,6 +1424,12 @@ pub(crate) fn factory_in_zone(world: &WorldView, zone: i32) -> Option<i64> {
     world.own_bld[..world.own_bld_len].iter()
         .find(|b| production::class(b.ty).role == crate::econ::B_WARFACTORY && zone_near(b.cell) == zone)
         .map(|b| b.handle)
+}
+
+pub(crate) fn post_factory(s: usize, world: &WorldView, site: i64) -> Option<i64> {
+    let st = state(s);
+    let post = st.posts[..st.n].iter().find(|p| p.key == site && p.kind == TANK)?;
+    local_factory(world, post.zone)
 }
 
 fn request_tank(st: &mut State, prod: &mut Prod, factory: i64, frame: i32, ty: i64) {

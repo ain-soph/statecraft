@@ -838,7 +838,7 @@ pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
 
 pub struct Prod {
     placements: [Placement; 2],
-    purchases: [(i64, i64, u32); 6],
+    purchases: [(i64, i64, i64, u32); 6],
     purchase_next: crate::commit::Cursor,
     tech_count: i32,
     sale_next: Option<(i32, crate::commit::Cursor)>,
@@ -1113,7 +1113,7 @@ impl Prod {
         ready_seen: [false; KINDS],
         place_fails: [0; 2],
         placements: [Placement::EMPTY; 2],
-        purchases: [(0, 0, 0); 6],
+        purchases: [(0, 0, 0, 0); 6],
         purchase_next: crate::commit::Cursor { next: 6 },
         tech_count: 0,
         sale_next: None,
@@ -2823,7 +2823,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         frame,
     );
     prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
-    prod.purchases.fill((0, 0, 0));
+    prod.purchases.fill((0, 0, 0, 0));
     prod.purchase_next = crate::commit::Cursor::EMPTY;
     let cancel = reserves::manage(prod, world, me, s, frame, &qs, bud, threatened, what, pick_held, rq.open, shore, mix.air_reach, raid_reach);
     for (q, queue) in qs.iter().enumerate() {
@@ -2840,11 +2840,16 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
             }
         }
         if QKIND[q] == K_VEHICLE {
-            prod.purchase_factory = if rq.asked[2].is_some_and(|a| a.ty == ty && a.op == crate::operations::OP_POST) {
-                prod.post_factory
+            prod.purchase_factory = if let Some(a) = rq.asked[2].filter(|a| a.id == c.ask_id && a.ty == ty && a.op == crate::operations::OP_POST) {
+                if a.site == 0 {
+                    prod.post_factory
+                } else {
+                    let Some(factory) = crate::operations::bunker::post_factory(s, world, a.site) else { continue };
+                    factory
+                }
             } else { 0 };
         }
-        prod.purchases[q] = (ty, cost, c.ask_id);
+        prod.purchases[q] = (ty, cost, c.dec, c.ask_id);
     }
     drain(prod, world, me, s, frame);
 
@@ -3936,7 +3941,7 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize, frame: i32
     while prod.purchase_next.next < 6 {
         if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
         let q = prod.purchase_next.next - 1;
-        let (ty, cost, ask_id) = prod.purchases[q];
+        let (ty, cost, priority, ask_id) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
         if kind >= K_INFANTRY && !prod.ledger.reserve(ask_id, ty, frame) { continue; }
