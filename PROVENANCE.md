@@ -42,3 +42,4 @@
 | `fasttrack/src/banter/detect.rs` | statecraft-draft `ce50636`:`src/banter/detect.rs` | 原样 |
 | `fasttrack/src/banter/events.rs` | statecraft-draft `ce50636`:`src/banter/events.rs` | 原样 |
 | `fasttrack/src/banter/kinds.rs` | statecraft-draft `ce50636`:`src/banter/kinds.rs` | 原样 |
+| `fasttrack/src/banter/lines.rs` | statecraft-draft `ce50636`:`src/banter/lines.rs` | 测试引用仓库根目录 BANTER.md |
