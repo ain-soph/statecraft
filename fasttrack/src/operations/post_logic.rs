@@ -3,11 +3,20 @@
 //!
 //! With the cloning vats (retail `NACLON`, also accepts `YACLON`) every initiate
 //! trained comes with a free clone, so a crew
-//! costs half:
-//! - no vats: no reactor gets a crew reserved, trained or sent;
-//! - vats up: every standing reactor is filled to its full crew;
-//! - vats lost: nothing new is reserved or sent; the crew already bound
-//!   (inside or on its way) stays, still never taken;
+//! costs half. The vats decide only whether initiates are trained for the
+//! reactors.
+//! - no vats: no initiate is reserved or trained for a reactor
+//!   ([`crew_asks`], [`queued_reserve`]); idle initiates already on the
+//!   field (free for the claim rule) are still sent into standing reactors
+//!   with open places ([`crew_want`]);
+//! - vats up: besides those, every standing reactor's open places are
+//!   asked for (half trained: each comes with a clone);
+//! - vats lost: no new ask, the unconsumed ones dropped ([`ask_stays`]);
+//!   the crew already bound stays, and idle initiates still fill open
+//!   places;
+//! - a crew waiting for a reactor (theirs fell) is always taken over by
+//!   the next reactor and merged ([`reactor_merge`]): it is units we have,
+//!   nobody trained;
 //! - the Soviet battle bunker (`NABNKR`) keeps its rule: its full crew
 //!   always.
 //! Whether to build the vats for this is the model's choice: the reactor
@@ -44,21 +53,31 @@ pub fn ask_stays(ask_ty: i64, ask_op: u8, crew_ty: i64, post_op: u8, cloning: bo
     cloning || crew_ty == 0 || ask_ty != crew_ty || ask_op != post_op
 }
 
-/// Whether a new post of `kind` takes over a crew waiting for one (its
-/// own fell), and whether production rebuilds one for such a crew: a
-/// reactor crew only while the vats work (without them nobody is sent into
-/// a reactor; the crew waits where it stood, still bound).
-pub fn takes_waiting_crew(kind: u8, cloning: bool) -> bool {
-    kind != REACTOR || cloning
+/// Squad modes (`logic::M_ADVANCE`, `M_ENGAGE`, `M_RETREAT`; bunker.rs
+/// checks they match): out, in a fight, or falling back from one.
+pub const MODE_ADVANCE: u8 = 2;
+pub const MODE_ENGAGE: u8 = 3;
+pub const MODE_RETREAT: u8 = 4;
+
+/// Whether a reactor post may claim a unit: only an idle initiate.
+/// Its operation lends it (`free`,
+/// `claim::free`: pool, home guard, reserve, an attack not out) and that
+/// operation's squad (`mode`) is not on its way, fighting or falling
+/// back. `claim::free` lends the home guard even in a fight (the battle
+/// bunker's rule, unchanged); a reactor does not pull initiates out of a
+/// home defence that is fighting.
+pub fn reactor_takes(free: bool, mode: u8) -> bool {
+    free && !matches!(mode, MODE_ADVANCE | MODE_ENGAGE | MODE_RETREAT)
 }
 
 /// Most reactor posts `reactor_merge` looks at.
 pub const MERGE_MOST: usize = 32;
 
-/// When the vats work: crews waiting for a reactor (theirs fell) move
-/// into standing reactors with open places, before any new initiate is
-/// asked for (a reactor built while the vats were closed got a post of its
-/// own; filling it fresh would recruit twice and rebuild once more).
+/// Crews waiting for a reactor (theirs fell) move into standing reactors
+/// with open places, before any idle initiate is claimed or any new one
+/// asked for (a reactor that took another waiting crew, or none, has open
+/// places; filling them fresh would recruit twice and rebuild once more).
+/// With or without the vats: only units we have move.
 /// What still waits is then packed into as few waiting posts as it needs,
 /// `cap` each (2 + 3 left waiting are one crew of 5, so one
 /// reactor is rebuilt, not two; the emptied post is dropped by
@@ -66,10 +85,7 @@ pub const MERGE_MOST: usize = 32;
 /// `posts`: each reactor post as (standing, crew bound). Writes moves
 /// (from waiting post, to standing or waiting post, members) to `out` and
 /// returns how many; index order, so the same state gives the same moves.
-pub fn reactor_merge(posts: &[(bool, usize)], cap: usize, cloning: bool, out: &mut [(usize, usize, usize)]) -> usize {
-    if !cloning {
-        return 0;
-    }
+pub fn reactor_merge(posts: &[(bool, usize)], cap: usize, out: &mut [(usize, usize, usize)]) -> usize {
     let n = posts.len().min(MERGE_MOST);
     let mut open = [0usize; MERGE_MOST];
     for (k, &(standing, crew)) in posts[..n].iter().enumerate() {
@@ -114,7 +130,7 @@ pub fn reactor_merge(posts: &[(bool, usize)], cap: usize, cloning: bool, out: &m
 }
 
 /// A reactor post with no reactor and nobody left waiting: dropped (its
-/// slot back; it would recruit for no reactor once the vats work).
+/// slot back; it would recruit for no reactor).
 pub fn reactor_post_dead(standing: bool, crew: usize) -> bool {
     !standing && crew == 0
 }
@@ -131,13 +147,20 @@ pub fn feat_flag(on: bool) -> i64 {
     if on { FLAG } else { 0 }
 }
 
-/// Crew a battle bunker or reactor post wants now: `cap` (its
-/// `MaxNumberOccupants=`), except a reactor post that keeps the `have` it
-/// holds and takes nobody new: without the cloning vats, or with no
-/// reactor `standing` (its crew waits for a rebuild; topped up
-/// only once a reactor stands for it).
-pub fn crew_want(kind: u8, cap: usize, have: usize, cloning: bool, standing: bool) -> usize {
-    if kind == REACTOR && (!cloning || !standing) { have.min(cap) } else { cap }
+/// Crew a battle bunker or reactor post claims from the free units now:
+/// `cap` (its `MaxNumberOccupants=`), except a reactor post with no
+/// reactor `standing`, which keeps the `have` it holds (its crew waits for
+/// a rebuild; topped up only once a reactor stands for it). With or
+/// without the vats: whether the rest is trained is [`crew_asks`].
+pub fn crew_want(kind: u8, cap: usize, have: usize, standing: bool) -> usize {
+    if kind == REACTOR && !standing { have.min(cap) } else { cap }
+}
+
+/// Units asked from production for the `missing` crew left after the
+/// claims: none for a reactor without the cloning vats (only idle
+/// initiates go in), otherwise [`trainings`].
+pub fn crew_asks(kind: u8, missing: i32, cloning: bool) -> i32 {
+    if kind == REACTOR && !cloning { 0 } else { trainings(kind, missing, cloning) }
 }
 
 /// Initiates reserved for a reactor in the building queue (its full crew,
@@ -198,36 +221,44 @@ mod tests {
     const CAP: usize = 5;
 
     /// A small model of bunker.rs `fill` for the transitions: each post
-    /// takes spare units up to `crew_want`, the rest is asked for
-    /// (`trainings`); a reactor in the building queue reserves its crew.
+    /// claims spare (idle, free) units up to `crew_want`, the rest is asked
+    /// for (`crew_asks`); a reactor in the building queue reserves its crew.
     /// Returns the training asks per kind (battle, reactor).
     fn think(posts: &mut [(u8, usize)], spare: &mut [usize; 3], cloning: bool, queued_reactor: bool) -> (i32, i32) {
         let mut missing = [0i32; 3];
         let waiting = false;
         missing[REACTOR as usize] += queued_reserve(CAP, cloning, waiting) as i32 * i32::from(queued_reactor);
         for (kind, have) in posts.iter_mut() {
-            let want = crew_want(*kind, CAP, *have, cloning, true);
+            let want = crew_want(*kind, CAP, *have, true);
             while *have < want && spare[*kind as usize] > 0 {
                 spare[*kind as usize] -= 1;
                 *have += 1;
             }
             missing[*kind as usize] += (want - *have) as i32;
         }
-        (trainings(BATTLE, missing[1], cloning), trainings(REACTOR, missing[2], cloning))
+        (crew_asks(BATTLE, missing[1], cloning), crew_asks(REACTOR, missing[2], cloning))
     }
 
     #[test]
-    fn no_vats_no_reactor_crew() {
-        // Two reactors (one built before, one queued now), free initiates
-        // standing by: nobody is reserved, trained or sent.
+    fn no_vats_idle_initiates_go_in_none_trained() {
+        // Two reactors (one built before, one queued now), 4 idle
+        // initiates standing by: all 4 go in, nothing is reserved or
+        // trained for the 6 places still open.
         let mut posts = [(REACTOR, 0), (REACTOR, 0)];
         let mut spare = [0, 0, 4];
         let asks = think(&mut posts, &mut spare, false, true);
         assert_eq!(asks, (0, 0));
-        assert_eq!(posts, [(REACTOR, 0), (REACTOR, 0)]);
-        assert_eq!(spare[2], 4);
-        assert_eq!(crew_want(REACTOR, CAP, 0, false, true), 0);
+        assert_eq!(posts, [(REACTOR, 4), (REACTOR, 0)]);
+        assert_eq!(spare[2], 0);
+        assert_eq!(crew_want(REACTOR, CAP, 0, true), CAP, "open places are claimed");
+        assert_eq!(crew_asks(REACTOR, 6, false), 0, "and never asked for");
         assert_eq!(queued_reserve(CAP, false, false), 0);
+        // More idle initiates later (trained for the army, now free): they
+        // top up the rest, still nothing asked.
+        spare[2] = 9;
+        assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
+        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 5)]);
+        assert_eq!(spare[2], 3, "the 3 beyond the places stay free");
     }
 
     #[test]
@@ -238,25 +269,27 @@ mod tests {
         // a queued fourth reserves 5 more: 20 places, 10 trained.
         assert_eq!(think(&mut posts.clone(), &mut spare.clone(), true, false), (0, 8));
         assert_eq!(think(&mut posts.clone(), &mut spare.clone(), true, true), (0, 10));
+        // 4 idle ones go in first: 11 open, 6 trained.
+        assert_eq!(think(&mut posts.clone(), &mut [0, 0, 4], true, false), (0, 6));
         // The trained initiates and their clones arrive: every reactor full.
         spare[2] = 15;
         let asks = think(&mut posts, &mut spare, true, false);
         assert_eq!(asks, (0, 0));
         assert!(posts.iter().all(|p| p.1 == CAP));
+        assert_eq!(crew_asks(REACTOR, 5, true), 3);
     }
 
     #[test]
-    fn vats_lost_keeps_crew_sends_no_more() {
-        // One reactor full, one with 2 of 5 when the vats fall.
+    fn vats_lost_stops_training_idle_still_go_in() {
+        // One reactor full, one with 2 of 5 when the vats fall, one empty.
         let mut posts: Vec<(u8, usize)> = std::vec![(REACTOR, 5), (REACTOR, 2), (REACTOR, 0)];
         let mut spare = [0, 0, 3];
         let asks = think(&mut posts, &mut spare, false, true);
         assert_eq!(asks, (0, 0), "no new reservation or training");
-        assert_eq!(posts, std::vec![(REACTOR, 5), (REACTOR, 2), (REACTOR, 0)], "the crews stay, nobody new is sent");
-        assert_eq!(spare[2], 3);
-        // Vats rebuilt: back to topping up.
+        assert_eq!(posts, std::vec![(REACTOR, 5), (REACTOR, 5), (REACTOR, 0)], "the crews stay, the 3 idle fill the open places");
+        assert_eq!(spare[2], 0);
+        // Vats rebuilt: the empty reactor is asked for again.
         let asks = think(&mut posts, &mut spare, true, false);
-        assert_eq!(posts, std::vec![(REACTOR, 5), (REACTOR, 5), (REACTOR, 0)]);
         assert_eq!(asks, (0, 3), "5 places open, 3 trained with the vats");
     }
 
@@ -268,9 +301,10 @@ mod tests {
             let asks = think(&mut posts, &mut spare, cloning, false);
             assert_eq!(asks, (6, 0), "conscripts asked one for one, cloning={cloning}");
             assert_eq!(posts, [(BATTLE, 1), (BATTLE, 3)]);
-            assert_eq!(crew_want(BATTLE, CAP, 2, cloning, true), CAP);
-            assert_eq!(crew_want(BATTLE, CAP, 2, cloning, false), CAP);
+            assert_eq!(crew_want(BATTLE, CAP, 2, true), CAP);
+            assert_eq!(crew_want(BATTLE, CAP, 2, false), CAP);
             assert_eq!(trainings(BATTLE, 7, cloning), 7);
+            assert_eq!(crew_asks(BATTLE, 7, cloning), 7);
         }
     }
 
@@ -278,16 +312,55 @@ mod tests {
     fn full_sequence() {
         // none -> vats up -> vats lost -> (battle bunker alongside throughout)
         let mut posts = [(REACTOR, 0), (REACTOR, 0), (BATTLE, 0)];
-        let mut spare = [0, 5, 0];
+        let mut spare = [0, 5, 2];
+        // No vats: the 2 idle initiates go in, none trained.
         assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
-        assert_eq!(posts, [(REACTOR, 0), (REACTOR, 0), (BATTLE, 5)]);
+        assert_eq!(posts, [(REACTOR, 2), (REACTOR, 0), (BATTLE, 5)]);
         spare[2] = 6;
-        assert_eq!(think(&mut posts, &mut spare, true, false), (0, 2));
-        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 1), (BATTLE, 5)]);
-        spare[2] = 2;
+        assert_eq!(think(&mut posts, &mut spare, true, false), (0, 1));
+        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 3), (BATTLE, 5)]);
+        spare[2] = 1;
         assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
-        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 1), (BATTLE, 5)]);
-        assert_eq!(spare[2], 2);
+        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 4), (BATTLE, 5)]);
+        assert_eq!(spare[2], 0);
+    }
+
+    const MODE_IDLE: u8 = 0;
+    const MODE_GATHER: u8 = 1;
+
+    #[test]
+    fn reactor_takes_only_idle_initiates() {
+        // Home guard idle (or the pool, reserve): taken.
+        assert!(reactor_takes(true, MODE_IDLE));
+        // An attack gathering, not out (`free`): taken.
+        assert!(reactor_takes(true, MODE_GATHER));
+        // Home guard fighting, on its way to a threat or falling back:
+        // `claim::free` still lends it, the reactor does not take it.
+        for mode in [MODE_ENGAGE, MODE_ADVANCE, MODE_RETREAT] {
+            assert!(!reactor_takes(true, mode), "mode {mode}");
+        }
+        // Not free (another operation out, a special one): never.
+        for mode in [MODE_IDLE, MODE_ENGAGE] {
+            assert!(!reactor_takes(false, mode));
+        }
+    }
+
+    #[test]
+    fn fighting_home_initiates_stay_idle_ones_go_in() {
+        // Two reactors (10 places), no vats; 3 initiates in a fighting
+        // home guard, 2 in the pool, 2 in an idle reserve: the 4 idle ones
+        // go in, the 3 fighting stay with the home guard, nothing is
+        // asked for.
+        let units = [(true, MODE_ENGAGE), (true, MODE_ENGAGE), (true, MODE_ENGAGE), (true, MODE_IDLE), (true, MODE_IDLE), (true, MODE_IDLE), (true, MODE_IDLE)];
+        let mut spare = [0, 0, units.iter().filter(|u| reactor_takes(u.0, u.1)).count()];
+        assert_eq!(spare[2], 4);
+        let mut posts = [(REACTOR, 0), (REACTOR, 0)];
+        assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
+        assert_eq!(posts, [(REACTOR, 4), (REACTOR, 0)]);
+        // The fight over (home guard idle again): the 3 go in too.
+        let mut spare = [0, 0, units[..3].iter().filter(|u| reactor_takes(u.0, MODE_IDLE)).count()];
+        assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
+        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 2)]);
     }
 
     #[test]
@@ -335,26 +408,20 @@ mod tests {
         let mut spare = [0, 0, 1];
         let kept: Vec<_> = asks.iter().filter(|a| ask_stays(a.0, a.1, INIT, POST, false)).copied().collect();
         assert_eq!(kept, std::vec![(INIT, ARMY, 2), (E2, POST, 5)]);
-        // Nothing new is asked either, and the crews stay.
+        // Nothing new is asked either; the crews stay and the one idle
+        // initiate still goes in.
         assert_eq!(think(&mut posts, &mut spare, false, true), (0, 0));
-        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 2)]);
+        assert_eq!(posts, [(REACTOR, 5), (REACTOR, 3)]);
+        assert_eq!(spare[2], 0);
         // With the vats every ask stays.
         assert!(asks.iter().all(|a| ask_stays(a.0, a.1, INIT, POST, true)));
     }
 
-    #[test]
-    fn waiting_reactor_crew_waits_without_vats() {
-        assert!(!takes_waiting_crew(REACTOR, false));
-        assert!(takes_waiting_crew(REACTOR, true));
-        assert!(takes_waiting_crew(BATTLE, false));
-        assert!(takes_waiting_crew(BATTLE, true));
-    }
-
     /// The bunker.rs reconcile on a model: reactor posts (standing, crew);
     /// moves applied, dead posts dropped (swap-remove, from the end).
-    fn reconcile(posts: &mut Vec<(bool, usize)>, cloning: bool) {
+    fn reconcile(posts: &mut Vec<(bool, usize)>) {
         let mut out = [(0, 0, 0); 16];
-        let m = reactor_merge(posts, CAP, cloning, &mut out);
+        let m = reactor_merge(posts, CAP, &mut out);
         for &(from, to, k) in &out[..m] {
             posts[from].1 -= k;
             posts[to].1 += k;
@@ -366,64 +433,60 @@ mod tests {
         }
     }
 
-    /// Recruits a post list asks for (`think` on the standing and waiting
-    /// reactor posts, no spare units).
-    fn recruits(posts: &[(bool, usize)], cloning: bool) -> usize {
-        posts.iter().map(|&(standing, have)| crew_want(REACTOR, CAP, have, cloning, standing) - have).sum()
+    /// Places a post list claims idle initiates for (`crew_want`).
+    fn open_places(posts: &[(bool, usize)]) -> usize {
+        posts.iter().map(|&(standing, have)| crew_want(REACTOR, CAP, have, standing) - have).sum()
+    }
+
+    /// Initiates a post list asks production for, no idle ones around
+    /// (`crew_asks` on the open places).
+    fn recruits(posts: &[(bool, usize)], cloning: bool) -> i32 {
+        posts.iter().map(|&(standing, have)| crew_asks(REACTOR, (crew_want(REACTOR, CAP, have, standing) - have) as i32, cloning)).sum()
     }
 
     /// Reactors bunker.rs rebuilds for the waiting crews: `reactor_wanted`
     /// asks one while a crew waits; a reactor built takes one waiting post
     /// (`sync_posts`). Counts the rebuilds until nobody waits.
-    fn rebuilds(posts: &mut Vec<(bool, usize)>, cloning: bool) -> usize {
+    fn rebuilds(posts: &mut Vec<(bool, usize)>) -> usize {
         let mut built = 0;
-        while takes_waiting_crew(REACTOR, cloning) && posts.iter().any(|p| !p.0 && p.1 > 0) {
+        while posts.iter().any(|p| !p.0 && p.1 > 0) {
             let k = posts.iter().position(|p| !p.0).unwrap();
             posts[k].0 = true;
             built += 1;
-            reconcile(posts, cloning);
+            reconcile(posts);
             assert!(built <= 20);
         }
         built
     }
 
     #[test]
-    fn vats_back_merge_waiting_crew_into_new_reactor() {
-        // 1. Vats up, reactor A full.
-        let mut posts = std::vec![(true, 5)];
-        reconcile(&mut posts, true);
-        assert_eq!(posts, std::vec![(true, 5)]);
-        // 2. Vats fall, then A falls: its crew waits (no rebuild: closed).
-        posts[0].0 = false;
-        reconcile(&mut posts, false);
-        assert_eq!(posts, std::vec![(false, 5)]);
-        assert!(!takes_waiting_crew(REACTOR, false));
-        assert_eq!(recruits(&posts, false), 0);
-        // 3. A reactor B is built while closed: a post of its own, empty.
-        posts.push((true, 0));
-        reconcile(&mut posts, false);
-        assert_eq!(posts, std::vec![(false, 5), (true, 0)]);
-        assert_eq!(recruits(&posts, false), 0);
-        // 4. Vats back: the waiting crew moves into B, the old post goes;
-        // nothing is recruited and nobody is left waiting (no rebuild).
-        reconcile(&mut posts, true);
-        assert_eq!(posts, std::vec![(true, 5)]);
-        assert_eq!(recruits(&posts, true), 0);
-        assert!(!posts.iter().any(|p| !p.0 && p.1 > 0));
+    fn waiting_crew_moves_into_new_reactor_with_or_without_vats() {
+        for cloning in [false, true] {
+            // Reactor A full; A falls: its crew waits, nothing asked.
+            let mut posts = std::vec![(true, 5)];
+            posts[0].0 = false;
+            reconcile(&mut posts);
+            assert_eq!(posts, std::vec![(false, 5)]);
+            assert_eq!(recruits(&posts, cloning), 0);
+            // A reactor B stands with a post of its own (say two waiting
+            // crews, B took the other): the waiting crew moves in, the old
+            // post goes; nobody claimed, asked for or left waiting.
+            posts.push((true, 0));
+            reconcile(&mut posts);
+            assert_eq!(posts, std::vec![(true, 5)], "cloning={cloning}");
+            assert_eq!(open_places(&posts), 0);
+            assert_eq!(recruits(&posts, cloning), 0);
+        }
     }
 
     #[test]
     fn merge_splits_and_keeps_the_rest_waiting() {
         // Two waiting crews (5 and 3), one standing reactor with 2 in.
         let mut posts = std::vec![(false, 5), (true, 2), (false, 3)];
-        reconcile(&mut posts, true);
+        reconcile(&mut posts);
         // 3 places filled from the first crew; the 2 + 3 still waiting
         // are one crew of 5, the emptied post dropped.
         assert_eq!(posts, std::vec![(false, 5), (true, 5)]);
-        // Closed: nothing moves.
-        let mut closed = std::vec![(false, 5), (true, 0)];
-        reconcile(&mut closed, false);
-        assert_eq!(closed, std::vec![(false, 5), (true, 0)]);
     }
 
     #[test]
@@ -433,46 +496,42 @@ mod tests {
         // initiate is asked for (`fill`), one reactor is rebuilt
         // (`reactor_wanted`), and it ends full.
         let mut posts = std::vec![(false, 5), (true, 2), (false, 3)];
-        reconcile(&mut posts, true);
+        reconcile(&mut posts);
         assert_eq!(posts.iter().filter(|p| !p.0).count(), 1);
         assert_eq!(posts.iter().map(|p| p.1).sum::<usize>(), 10);
-        assert_eq!(recruits(&posts, true), 0);
-        let rel = posts.iter().map(|&(s, have)| trainings(REACTOR, (crew_want(REACTOR, CAP, have, true, s) - have) as i32, true)).sum::<i32>();
-        assert_eq!(rel, 0, "no training asked");
-        assert_eq!(rebuilds(&mut posts, true), 1);
+        assert_eq!(open_places(&posts), 0);
+        assert_eq!(recruits(&posts, true), 0, "no training asked");
+        assert_eq!(rebuilds(&mut posts), 1);
         assert_eq!(posts, std::vec![(true, 5), (true, 5)]);
         assert_eq!(recruits(&posts, true), 0);
         // Other orders give the same: the waiting posts first or last.
         for start in [std::vec![(false, 3), (false, 5), (true, 2)], std::vec![(true, 2), (false, 3), (false, 5)]] {
             let mut posts = start;
-            reconcile(&mut posts, true);
+            reconcile(&mut posts);
             assert_eq!(recruits(&posts, true), 0);
-            assert_eq!(rebuilds(&mut posts, true), 1, "{posts:?}");
+            assert_eq!(rebuilds(&mut posts), 1, "{posts:?}");
             assert_eq!(posts.iter().filter(|p| p.0).count(), 2);
             assert!(posts.iter().all(|p| p.1 == CAP));
         }
         // Remainders that are not a full crew: 7 waiting are 5 + 2 (two
         // rebuilds), and the 2 are topped up only once their reactor
-        // stands.
+        // stands: from production with the vats (3 places, 2 trained),
+        // from idle initiates only without.
         let mut posts = std::vec![(false, 4), (false, 3)];
-        reconcile(&mut posts, true);
+        reconcile(&mut posts);
         assert_eq!(posts, std::vec![(false, 5), (false, 2)]);
-        assert_eq!(recruits(&posts, true), 0);
-        assert_eq!(rebuilds(&mut posts, true), 2);
-        assert_eq!(recruits(&posts, true), 3);
-        // Closed: nothing moves, packs or is asked for.
-        let mut posts = std::vec![(false, 2), (false, 3)];
-        reconcile(&mut posts, false);
-        assert_eq!(posts, std::vec![(false, 2), (false, 3)]);
-        assert_eq!(rebuilds(&mut posts, false), 0);
+        assert_eq!(open_places(&posts), 0);
+        assert_eq!(rebuilds(&mut posts), 2);
+        assert_eq!(open_places(&posts), 3);
+        assert_eq!(recruits(&posts, true), 2);
         assert_eq!(recruits(&posts, false), 0);
     }
 
     #[test]
     fn waiting_reactor_post_takes_nobody_until_built() {
-        assert_eq!(crew_want(REACTOR, CAP, 2, true, false), 2);
-        assert_eq!(crew_want(REACTOR, CAP, 2, true, true), CAP);
-        assert_eq!(crew_want(REACTOR, CAP, 2, false, true), 2);
+        assert_eq!(crew_want(REACTOR, CAP, 2, false), 2);
+        assert_eq!(crew_want(REACTOR, CAP, 7, false), CAP);
+        assert_eq!(crew_want(REACTOR, CAP, 2, true), CAP);
     }
 
     #[test]
@@ -482,12 +541,12 @@ mod tests {
         let mut posts: Vec<(bool, usize)> = Vec::new();
         for _ in 0..50 {
             posts.push((true, 0));
-            reconcile(&mut posts, true);
+            reconcile(&mut posts);
             let last = posts.len() - 1;
             posts[last].1 = 5;
             posts[last].0 = false; // the reactor falls
             posts[last].1 = 0; // its crew dies
-            reconcile(&mut posts, true);
+            reconcile(&mut posts);
         }
         assert!(posts.is_empty(), "{posts:?}");
         // And an empty waiting post asks for nobody (it is gone).

@@ -30,11 +30,15 @@
 //! The crew belongs to that reactor like a battle bunker's; when the
 //! reactor falls the crew waits where it stood, and the next reactor built
 //! (anywhere: production places power plants) takes it over.
-//! Gated on the cloning vats (rules in `post_logic.rs`): without our vats
-//! (`YACLON`; the retail type is `NACLON`) no reactor crew is
-//! reserved, trained or sent; once it stands every standing reactor is
-//! filled (half the initiates trained: each comes with a clone); when it
-//! falls nothing new is sent and the crew already bound stays. The battle
+//! Training for it is gated on the cloning vats (rules in `post_logic.rs`).
+//! Without our vats
+//! (`YACLON`; the retail type is `NACLON`) no initiate is reserved or
+//! trained for a reactor, but idle initiates we already have (free for the
+//! claim rule) are sent into standing reactors with open places; with the
+//! vats the open places are also asked for (half the initiates trained:
+//! each comes with a clone); when they fall the unconsumed asks are
+//! dropped, the crew already bound stays and idle initiates still go in.
+//! A waiting crew is taken over by the next reactor either way. The battle
 //! bunker is not affected.
 //!
 //! Anti-spy dog posts (FASTTRACK §4a (8), DESIGN §6 row 26 draft, user
@@ -456,6 +460,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     st.survey(world.home);
     // the reactor crews follow our cloning vats, working ones
     // only (not building up, not being sold; a failed read: closed).
+    const _: () = assert!(post_logic::MODE_ADVANCE == crate::logic::M_ADVANCE && post_logic::MODE_ENGAGE == crate::logic::M_ENGAGE && post_logic::MODE_RETREAT == crate::logic::M_RETREAT);
     const _: () = assert!(post_logic::MISSION_CONSTRUCTION == Mission::Construction as i64 && post_logic::MISSION_SELLING == Mission::Selling as i64);
     let mut missions = [None; 4];
     let mut nv = 0;
@@ -499,8 +504,8 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     reactor_cands(st, frame);
     decide(st, ops, world, prod, frame);
     // A reactor crew waiting (its reactor fell): production builds one
-    // (only while the vats work).
-    let rebuild = post_logic::takes_waiting_crew(REACTOR, st.cloning) && st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
+    // (with or without the vats: the crew is units we have).
+    let rebuild = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
     prod.reactor_wanted = if rebuild { t.reactor } else { 0 };
     prod.post_build = match st.pending {
         255 => (0, 0, 0, 0),
@@ -541,7 +546,7 @@ fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
         let at = st.posts[..st.n]
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.kind == kind && p.bunker == 0 && post_logic::takes_waiting_crew(kind, st.cloning) && (kind == REACTOR || dist2(p.site, b.cell) <= SITE_CELLS * SITE_CELLS))
+            .filter(|(_, p)| p.kind == kind && p.bunker == 0 && (kind == REACTOR || dist2(p.site, b.cell) <= SITE_CELLS * SITE_CELLS))
             .min_by_key(|(_, p)| dist2(p.site, b.cell))
             .map(|(k, _)| k);
         let k = match at {
@@ -649,10 +654,9 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
     charge(COST_STEP * (ops.len * 4) as i64);
 }
 
-/// with the vats working, crews waiting for a
-/// reactor move into standing reactors with open places (one built while
-/// the vats were closed has a post of its own), before `fill` asks for
-/// anyone; reactor posts with no reactor and nobody waiting are dropped.
+/// crews waiting for a reactor move into standing
+/// reactors with open places (with or without the vats), before `fill`
+/// claims or asks for anyone; reactor posts with no reactor and nobody waiting are dropped.
 fn reconcile_reactors(st: &mut State, frame: i32) {
     let mut view = [(false, 0usize); MAX_POSTS];
     let mut at = [0usize; MAX_POSTS];
@@ -669,7 +673,7 @@ fn reconcile_reactors(st: &mut State, frame: i32) {
         return;
     }
     let mut moves = [(0usize, 0usize, 0usize); 2 * MAX_POSTS];
-    let m = post_logic::reactor_merge(&view[..n], tys().rcap, st.cloning, &mut moves);
+    let m = post_logic::reactor_merge(&view[..n], tys().rcap, &mut moves);
     for &(from, to, k) in &moves[..m] {
         let (from, to) = (at[from], at[to]);
         for _ in 0..k {
@@ -723,8 +727,9 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             TANK if p.bunker != 0 => (1usize, true),
             TANK => (0, false),
             DOG => (crew_n, false),
-            // a reactor takes nobody new without the vats.
-            _ => (post_logic::crew_want(p.kind, crew_n, p.crew_n, st.cloning, p.bunker != 0), false),
+            // idle initiates go into a standing reactor with or without
+            // the vats; only the asks below follow the vats.
+            _ => (post_logic::crew_want(p.kind, crew_n, p.crew_n, p.bunker != 0), false),
         };
         let mut have = p.crew_n;
         while have < want {
@@ -732,6 +737,11 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             let mut best = (usize::MAX, i64::MAX, usize::MAX);
             for (k, e) in ops.roster[..ops.len].iter().enumerate() {
                 if !takeable(ops, e.op, any) || e.repair_until > frame {
+                    continue;
+                }
+                // A reactor takes idle initiates only: not from a home
+                // guard (or any lender) that is fighting.
+                if p.kind == REACTOR && !post_logic::reactor_takes(true, ops.ops[e.op as usize].squad.mode) {
                     continue;
                 }
                 let u = &world.own[e.idx as usize];
@@ -805,14 +815,17 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             st.asked += missing[DOG as usize];
         }
         if missing[REACTOR as usize] > 0 && t.initiate != 0 {
-            // With the vats each initiate trained comes with a clone.
-            let n = post_logic::trainings(REACTOR, missing[REACTOR as usize], st.cloning);
-            production::ask(prod, t.initiate, n, ASK_PRIORITY, OP_POST, frame);
-            st.asked += n;
-            #[cfg(not(feature = "play"))]
-            {
-                let cloning = i64::from(st.cloning);
-                st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("missing", i64::from(missing[REACTOR as usize])).kv("train", i64::from(n)).kv("cloning", cloning));
+            // None without the vats; with them each initiate trained comes
+            // with a clone.
+            let n = post_logic::crew_asks(REACTOR, missing[REACTOR as usize], st.cloning);
+            if n > 0 {
+                production::ask(prod, t.initiate, n, ASK_PRIORITY, OP_POST, frame);
+                st.asked += n;
+                #[cfg(not(feature = "play"))]
+                {
+                    let cloning = i64::from(st.cloning);
+                    st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("missing", i64::from(missing[REACTOR as usize])).kv("train", i64::from(n)).kv("cloning", cloning));
+                }
             }
         }
     }
@@ -1181,11 +1194,12 @@ pub fn status(s: usize, frame: i32) {
     let (mut tank, mut tank_in, mut bat, mut crew, mut bat_in) = (0, 0, 0, 0, 0);
     let (mut rea, mut rcrew, mut rea_in) = (0, 0, 0);
     let (mut dog_posts, mut dogs, mut dogs_at) = (0, 0, 0);
-    // cap4 item 2: crew still to come (reserved, asked for, not bound yet).
+    // Crew still to come (reserved, asked for, not bound yet;
+    // a reactor's only while the vats work: without them nothing is asked).
     let mut short = 0i64;
     for p in &st.posts[..st.n] {
-        if matches!(p.kind, BATTLE | REACTOR) {
-            let want = post_logic::crew_want(p.kind, crew_of(p.kind).1, p.crew_n, st.cloning, p.bunker != 0);
+        if p.kind == BATTLE || p.kind == REACTOR && st.cloning {
+            let want = post_logic::crew_want(p.kind, crew_of(p.kind).1, p.crew_n, p.bunker != 0);
             short += (want as i64 - p.crew_n as i64).max(0);
         }
         match p.kind {
