@@ -1,0 +1,26 @@
+[package]
+name = "vera20k-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Rust SDK for building VERA20K simulation and client WebAssembly modules"
+license = "MIT"
+repository = "https://github.com/YuriPlanet/wasm-sdk"
+readme = "README.md"
+keywords = ["vera20k", "wasm", "gamedev", "modding", "rts"]
+categories = ["wasm", "game-development", "no-std"]
+
+[package.metadata.docs.rs]
+default-target = "wasm32-unknown-unknown"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["panic-handler"]
+# A no_std module needs a panic handler; turn this off when the module
+# brings its own or uses std.
+panic-handler = []
+# statecraft-draft local (FASTTRACK D6): import the simulation API from
+# vera:sim@1.1 and declare its inference imports (sys::infer_*).
+sim-1-1 = []

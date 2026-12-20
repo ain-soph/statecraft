@@ -115,3 +115,4 @@
 | `fasttrack/tests/host/Cargo.lock` | statecraft-draft `ce50636`:`tests/host/Cargo.lock` | 原样 |
 | `fasttrack/tests/host/Cargo.toml` | statecraft-draft `ce50636`:`tests/host/Cargo.toml` | 原样 |
 | `fasttrack/tests/host/lib.rs` | statecraft-draft `ce50636`:`tests/host/lib.rs` | 原样 |
+| `fasttrack/vendor/sdk/rust/vera20k-sdk/Cargo.toml` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/Cargo.toml` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
