@@ -673,6 +673,7 @@ impl<const N: usize> Handles<N> {
 pub struct Spares {
     pages: [crate::shared_grid::MapIndex; 2],
     roster: [u16; 320],
+    xy: [(i64, i64); 320],
     len: usize,
 }
 
@@ -683,41 +684,53 @@ impl Spares {
     pub const EMPTY: Self = Self {
         pages: [crate::shared_grid::MapIndex::EMPTY; 2],
         roster: [0; 320],
+        xy: [(0, 0); 320],
         len: 0,
     };
 
     pub fn add(&mut self, k: usize, x: i64, y: i64) {
         self.pages[self.len / 192].add(self.len % 192, x, y, 0);
         self.roster[self.len] = k as u16;
+        self.xy[self.len] = (x, y);
         self.len += 1;
     }
 
     /// Score each pair once. Only a full set of ordinary first-rank
     /// picks inside the circle can rule out every more distant spare.
     pub fn picks(&self, x: i64, y: i64, need: usize,
-        mut score: impl FnMut(usize) -> Option<(bool, usize, i64)>,
+        mut score: impl FnMut(usize, i64) -> Option<(bool, usize)>,
     ) -> [Pick; 6] {
+        // Start with half a bucket. The fallback below still covers
+        // every rank and the full AA lending radius.
+        const R: i64 = 4;
         let mut best = [NONE; 6];
         let mut seen = [0u64; 5];
         let mut consider = |i: usize, best: &mut [Pick; 6]| {
             let k = self.roster[i] as usize;
-            if let Some((aa, rank, d)) = score(k) {
-                let mut pick = (aa, rank, d, k);
-                for slot in &mut best[..need] {
-                    if pick < *slot {
-                        core::mem::swap(slot, &mut pick);
-                    }
+            let (ux, uy) = self.xy[i];
+            let d = (ux - x) * (ux - x) + (uy - y) * (uy - y);
+            let last = best[need - 1];
+            if !last.0 && last.1 == 0 && d > last.2 { return; }
+            if let Some((aa, rank)) = score(k, d) {
+                let pick = (aa, rank, d, k);
+                // Dense buckets mostly lose to the current last pick.
+                let mut at = need - 1;
+                if pick >= best[at] { return; }
+                while at > 0 && pick < best[at - 1] {
+                    best[at] = best[at - 1];
+                    at -= 1;
                 }
+                best[at] = pick;
             }
         };
         for page in 0..self.len.div_ceil(192) {
-            for j in self.pages[page].near(x, y, 12) {
+            for j in self.pages[page].near(x, y, R) {
                 let i = page * 192 + j;
                 seen[i / 64] |= 1 << (i % 64);
                 consider(i, &mut best);
             }
         }
-        if best[need - 1] > (false, 0, 144, usize::MAX) {
+        if best[need - 1] > (false, 0, R * R, usize::MAX) {
             for i in 0..self.len {
                 if seen[i / 64] & (1 << (i % 64)) == 0 {
                     consider(i, &mut best);
@@ -747,10 +760,10 @@ fn grid_picks_match_full_sort_without_revisits() {
                     let rank = usize::from(mode == 1 && k != 195);
                     (mode != 2 || k >= 317).then_some((k % 5 == 0, rank, d))
                 };
-                let got = index.picks(x, 8, need, |k| {
+                let got = index.picks(x, 8, need, |k, d| {
                     assert!(!called[k]);
                     called[k] = true;
-                    score(k)
+                    score(k).map(|(a, r, expected)| { assert_eq!(d, expected); (a, r) })
                 });
                 let mut expected = [NONE; 320];
                 for (k, v) in expected.iter_mut().enumerate() {
@@ -767,6 +780,6 @@ fn grid_picks_match_full_sort_without_revisits() {
 fn adjacent_bucket_beats_local_and_ties_keep_roster_order() {
     let mut index = Spares::EMPTY;
     for (k, x) in [8, 6, 3].into_iter().enumerate() { index.add(k, x, 7); }
-    let picks = index.picks(7, 7, 2, |k| Some((false, 0, [1, 1, 16][k])));
+    let picks = index.picks(7, 7, 2, |_, _| Some((false, 0)));
     assert_eq!((picks[0].3, picks[1].3), (0, 1));
 }

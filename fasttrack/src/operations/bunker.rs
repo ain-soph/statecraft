@@ -714,6 +714,14 @@ fn crew_lookup(st: &State, world: &WorldView) -> post_logic::Handles<512> {
 /// Drop dead members and rebind survivors, including crew that returned
 /// to the roster after a building fell.
 fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, frame: i32) {
+    if st.n == 0 {
+        // A vanished post can still have members in the roster.
+        for e in &mut ops.roster[..ops.len] {
+            if e.op == OP_POST { e.rebind_post(false, world.frame, frame); }
+        }
+        charge(COST_STEP * (ops.len * 4) as i64);
+        return;
+    }
     let own = world.own_units();
     let lookup = crew_lookup(st, world);
     for p in st.posts[..st.n].iter_mut() {
@@ -923,7 +931,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 break;
             }
             // Nearest takeable unit of the best rank in the bunker's area.
-            let choices = picks.get_or_insert_with(|| spares.picks(cx(p.site), cy(p.site), need, |k| {
+            let choices = picks.get_or_insert_with(|| spares.picks(cx(p.site), cy(p.site), need, |k, d| {
                 let e = &ops.roster[k];
                 // A nearby mobile AA tank is a last resort for an existing
                 // vacancy. The AA planner drops members reassigned here.
@@ -950,11 +958,10 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 } else {
                     return None;
                 };
-                let d = dist2(u.cell, p.site);
                 if aa && (d > 12 * 12 || u.zone != p.zone || u.ty != t.fill[0]) {
                     return None;
                 }
-                Some((aa, rank, d))
+                Some((aa, rank))
             }));
             let best = choices[have - p.crew_n];
             charge(COST_STEP * ops.len as i64);
