@@ -106,6 +106,12 @@ impl Track {
             if free.is_none() && (s.handle == 0 || s.frame < self.last_frame) {
                 free = Some(at);
             }
+            // Slots are replaced in place, never cleared. A matching
+            // handle cannot lie beyond a never-used slot. Keep the
+            // earliest stale slot as the insertion point.
+            if s.handle == 0 {
+                break;
+            }
         }
         if let Some(at) = free {
             self.slots[at] = Seen {
