@@ -166,9 +166,12 @@ struct Fam {
     /// `ENGAGE_MARGIN`; the air force's all of it: T1 decides).
     act: i64,
     spd: i32,
+    /// cap4 item 6: ships and submarines beyond that, on the mother's
+    /// water, that nothing else commands (`claim` RETASK): sent to hunt it.
+    hunt: i64,
 }
 
-const FAM_EMPTY: Fam = Fam { n: 0, val: 0, dmin: 0, inr: 0, vinr: 0, act: 0, spd: 0 };
+const FAM_EMPTY: Fam = Fam { n: 0, val: 0, dmin: 0, inr: 0, vinr: 0, act: 0, spd: 0, hunt: 0 };
 
 pub struct State {
     m: [Mother; MAX_M],
@@ -181,9 +184,11 @@ pub struct State {
     pub picks: [i32; FAMS + 1],
     pub orders: i32,
     pub tower_orders: i32,
+    /// cap4 item 6: hunt orders (ships sent from beyond reach).
+    pub hunts: i32,
 }
 
-const STATE_EMPTY: State = State { m: [MOTHER_EMPTY; MAX_M], n: 0, given: 0, orphans: 0, lines: 0, picks: [0; FAMS + 1], orders: 0, tower_orders: 0 };
+const STATE_EMPTY: State = State { m: [MOTHER_EMPTY; MAX_M], n: 0, given: 0, orphans: 0, lines: 0, picks: [0; FAMS + 1], orders: 0, tower_orders: 0, hunts: 0 };
 static mut STATES: [State; MAX_SEATS] = [STATE_EMPTY; MAX_SEATS];
 
 fn state(s: usize) -> &'static mut State {
@@ -295,6 +300,8 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
     let home = world.home;
     for k in 0..st.n {
         let m = st.m[k];
+        // The mother's water body, read on first need (`hunter`).
+        let mut mw = i64::MIN;
         let mut fam = [FAM_EMPTY; FAMS];
         for f in fam.iter_mut() {
             f.dmin = i64::MAX;
@@ -319,6 +326,8 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
             }
             if c == FAM_AIR || d <= r + ENGAGE_MARGIN && claim::may_unit(u, claim::REFLEX) {
                 f.act += i64::from(u.value);
+            } else if matches!(c, FAM_NAVY | FAM_SUB) && hunter(u, m.cell, &mut mw) {
+                f.hunt += i64::from(u.value);
             }
         }
         // Our defenses that reach it (the shore).
@@ -365,6 +374,11 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
         // `worth` whatever the pick); else intercept; else none.
         let key = |f: &Fam| (f.vinr, f.act, f.val * 100 / (f.dmin.min(1000) + 10));
         let mut pick = FAMS;
+        // cap4 item 6 (the navy and the air force go for the
+        // carriers and Dreadnoughts first): ships that can hunt it count.
+        for c in [FAM_NAVY, FAM_SUB] {
+            fam[c].act += fam[c].hunt;
+        }
         for c in [FAM_NAVY, FAM_SUB, FAM_COAST] {
             if fam[c].act > 0 && (pick == FAMS || key(&fam[c]) > key(&fam[pick])) {
                 pick = c;
@@ -399,10 +413,12 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
                     .kv("vinr", f.vinr)
                     .kv("act", f.act)
                     .kv("spd", if f.n > 0 && f.spd < i32::MAX { i64::from(f.spd) } else { -1 })
+                    .kv("hunt", f.hunt)
                     .kv("sel", i64::from(c == pick))
                     .log();
             }
             st.lines += 1 + FAMS as i32;
+            d1_mother(s, &m, &fam, pick, frame);
         }
         // The pick's orders (the air force and intercepting are T1's and
         // C-06's).
@@ -410,11 +426,19 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
             continue;
         }
         for u in world.own_units() {
-            if family(u) != Some(pick) || !claim::may_unit(u, claim::REFLEX) {
+            if family(u) != Some(pick) {
                 continue;
             }
             let d = dist(u.cell, m.cell);
             if d > reach(u.ty) + ENGAGE_MARGIN {
+                // cap4 item 6: an uncommanded ship on its water hunts it.
+                if hunter(u, m.cell, &mut mw) && !u.moving {
+                    exec.issue(u.handle, Command::Attack, m.handle, frame, false);
+                    st.hunts += 1;
+                }
+                continue;
+            }
+            if !claim::may_unit(u, claim::REFLEX) {
                 continue;
             }
             exec.issue(u.handle, Command::Attack, m.handle, frame, false);
@@ -430,6 +454,49 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
         }
         charge(COST_STEP * 2 * (world.own_len + world.own_bld_len) as i64);
     }
+}
+
+/// cap4 item 6: a ship or submarine nothing commands (claim RETASK: the
+/// pool, or an attacking operation fighting at its target) on the same
+/// water body as the mother at `at` (`mw` caches the mother's).
+fn hunter(u: &crate::perception::OwnUnit, at: i64, mw: &mut i64) -> bool {
+    if !claim::may_unit(u, claim::RETASK) {
+        return false;
+    }
+    if *mw == i64::MIN {
+        *mw = crate::squad::push::water(at);
+    }
+    *mw >= 0 && crate::squad::push::water(u.cell) == *mw
+}
+
+/// cap4 item 6: the answer to a mother as a D1 think, one
+/// candidate per family (navy and submarines `naval`, air `air`, shore and
+/// AA `defend`): n units, val their value, bud the value it would order
+/// now (hunters included), pri units in reach, def the nearest's distance,
+/// en the mother's threat (itself and what it launched), net the value in
+/// reach; the rule's pick `sel`.
+fn d1_mother(s: usize, m: &Mother, fam: &[Fam; FAMS], pick: usize, frame: i32) {
+    if cfg!(feature = "play") {
+        return;
+    }
+    use crate::botlog::{Act, Fam as F, Reject};
+    let fams = [F::Naval, F::Naval, F::Air, F::Defend, F::Defend];
+    let mut c = [crate::engage_log::Choice::new(F::Naval, Act::Hold); FAMS];
+    for (i, f) in fam.iter().enumerate() {
+        let x = &mut c[i];
+        x.fam = fams[i];
+        x.act = if f.act > 0 { Act::Go } else { Act::Hold };
+        x.n = i64::from(f.n);
+        x.val = f.val;
+        x.bud = f.act;
+        x.pri = i64::from(f.inr);
+        x.def = if f.n > 0 { f.dmin } else { -1 };
+        x.en = m.threat;
+        x.net = f.vinr;
+        x.sel = i == pick;
+        x.rej = if f.n == 0 { Reject::Res } else { Reject::Low };
+    }
+    crate::engage_log::choice(s, frame, m.cell, 0, &c);
 }
 
 fn log_mother(s: usize, m: &Mother, home: i64, world: &WorldView, towers: i32, frame: i32) {
@@ -478,7 +545,8 @@ pub fn status(s: usize, frame: i32) {
         .kv("given", i64::from(st.given))
         .kv("orphans", i64::from(st.orphans))
         .kv("orders", i64::from(st.orders))
-        .kv("towers", i64::from(st.tower_orders));
+        .kv("towers", i64::from(st.tower_orders))
+        .kv("hunts", i64::from(st.hunts));
     for (c, name) in FAM_NAMES.iter().enumerate() {
         l = l.kv(name, i64::from(st.picks[c]));
     }

@@ -147,3 +147,4 @@
 | `fasttrack/src/operations/mod.rs` | statecraft-draft `e5ac794`:`src/operations/mod.rs` | 守家坦克核心与补产 |
 | `fasttrack/src/production.rs` | statecraft-draft `e5ac794`:`src/production.rs` | 守家坦克核心与补产 |
 | `fasttrack/src/operations/air_defense.rs` | statecraft-draft `e89ec10`:`src/operations/air_defense.rs` | 机动防空与拦截特征 |
+| `fasttrack/src/operations/mother.rs` | statecraft-draft `8f1048a`:`src/operations/mother.rs` | 远程猎杀母舰与应答候选 |
