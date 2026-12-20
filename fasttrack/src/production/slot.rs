@@ -175,3 +175,50 @@ mod tests {
         }
     }
 }
+
+pub const WARM_ROWS: usize = 6;
+
+/// Only return a usable prefix after the last page. Retrying starts from
+/// zero, reusing cached classifications but never stale Buildable results.
+pub fn collect_types<T>(
+    rows: &mut [T],
+    mut page: impl FnMut(&mut [i64], i64) -> Option<(usize, i64)>,
+    mut classify: impl FnMut(i64) -> Option<T>,
+) -> Option<usize> {
+    let mut buf = [0; 64];
+    let mut after = 0;
+    let mut len = 0;
+    loop {
+        let (n, next) = page(&mut buf, after)?;
+        for &ty in &buf[..n] {
+            *rows.get_mut(len)? = classify(ty)?;
+            len += 1;
+        }
+        if next == 0 {
+            return Some(len);
+        }
+        if next == after {
+            return None;
+        }
+        after = next;
+    }
+}
+
+#[test]
+fn cold_refresh_rechecks_membership_and_only_publishes_complete_pages() {
+    let mut rows = [0; 3];
+    let page = |buf: &mut [i64], _| {
+        buf[..3].copy_from_slice(&[1, 2, 3]);
+        Some((3, 0))
+    };
+    assert_eq!(collect_types(&mut rows, page, |ty| (ty != 2).then_some(ty)), None);
+    assert_eq!(collect_types(&mut rows[..2], page, Some), None);
+    assert_eq!(collect_types(&mut rows, |_, _| None, Some), None);
+    let len = collect_types(&mut rows, |buf, after| match after {
+        0 => Some((0, 7)),
+        7 => { buf[0] = 2; Some((1, 9)) }
+        9 => { buf[..2].copy_from_slice(&[3, 4]); Some((2, 0)) }
+        _ => unreachable!(),
+    }, Some).unwrap();
+    assert_eq!(&rows[..len], &[2, 3, 4]);
+}

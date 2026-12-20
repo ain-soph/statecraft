@@ -475,7 +475,11 @@ fn tick() {
         }
         if split && (16..=23).contains(&phase) && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            if production::pending(&seat.prod) {
+            if production::retry_types(&seat.prod) {
+                if crate::breaker::admit(180_000) {
+                    production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true);
+                }
+            } else if production::pending(&seat.prod) {
                 measured!("advance", production::advance(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true));
             } else {
                 production::resume_place(&mut seat.prod, &seat.world, me, frame);
@@ -842,6 +846,9 @@ fn tick() {
             if !split {
                 tactics_late(seat, s, me, frame);
             }
+        }
+        if split && seat.prod.on && phase < 15 {
+            production::warm_types(&mut seat.prod, me, frame);
         }
     }
     // ft/k-crew K-04: landed passengers get their task the frame they are out.
