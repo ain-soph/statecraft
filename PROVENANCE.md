@@ -108,3 +108,4 @@
 | `fasttrack/src/strategy.rs` | statecraft-draft `ce50636`:`src/strategy.rs` | 原样 |
 | `fasttrack/src/strike.rs` | statecraft-draft `ce50636`:`src/strike.rs` | 原样 |
 | `fasttrack/src/superweapons.rs` | statecraft-draft `ce50636`:`src/superweapons.rs` | 原样 |
+| `fasttrack/src/sw_logic.rs` | statecraft-draft `ce50636`:`src/sw_logic.rs` | 原样 |
