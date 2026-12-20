@@ -177,6 +177,19 @@ pub fn class_of(h: i64) -> u8 {
     }
 }
 
+/// The own-unit and snapshot positions often agree. Support units and
+/// stale snapshots can shift them, so a hint never substitutes for identity.
+pub fn class_at(i: usize, h: i64) -> u8 {
+    let s = snap();
+    if i < s.n && s.units[i].0 == h { s.units[i].1 } else { class_of(h) }
+}
+
+/// Reuse a class read from this pass for the same unit.
+pub fn reflex_allowed(class: u8, mission: i8) -> bool {
+    let entering = mission == vera20k_sdk::prelude::Mission::Enter as i8;
+    count(if entering { ENTERING } else { class }, REFLEX)
+}
+
 /// Whether non-operation pass `pass` may order unit `h` (counted).
 pub fn may(h: i64, pass: usize) -> bool {
     count(class_of(h), pass)

@@ -386,3 +386,20 @@ fn station_slots_validate_replacements_and_reuse_one_index() {
     assert_eq!(slots.resolve(2, 777, 4, |i| roster[i]), None);
     assert_eq!(Slots::<4>::EMPTY.resolve(0, 42, 0, |_| unreachable!()), None);
 }
+
+/// A historical mission or an estimated weapon radius alone cannot
+/// establish that the defender is currently firing at a visible aircraft.
+pub fn locked_air(live: &[(i64, usize)], attacking: bool, target: i64, in_range: i64) -> Option<usize> {
+    if !attacking || target == 0 || in_range <= 0 { return None; }
+    live.binary_search_by_key(&target, |a| a.0).ok().map(|j| live[j].1)
+}
+
+#[test]
+fn air_lock_requires_live_mission_range_and_visible_handle() {
+    let live = [(42, 5), (44, 3)];
+    assert_eq!(locked_air(&live, true, 44, 1), Some(3));
+    assert_eq!(locked_air(&live, true, 43, 1), None);
+    assert_eq!(locked_air(&live, false, 42, 1), None);
+    assert_eq!(locked_air(&live, true, 42, 0), None);
+    assert_eq!(locked_air(&live, true, 42, -1), None);
+}

@@ -575,21 +575,22 @@ fn intercept_air<const N: usize>(world: &WorldView, exec: &mut Exec, frame: i32,
             cached_range = (u.ty, i64::from(stats(u.ty).range10.max(60) / 10));
         }
         let range = cached_range.1;
-        let reach = range + if claim::class_of(u.handle) == claim::BUSY { 0 } else { 4 };
+        let class = claim::class_at(i, u.handle);
+        let reach = range + if class == claim::BUSY { 0 } else { 4 };
         // Validate the engine's actual attack against the current visible
         // air roster. A staged order can replace it in the upcoming flush.
         let locked = if u.mission == Mission::Attack as i8 && !exec.ordered_now(u.handle, frame) {
-            charge(crate::exec::COST_GET);
-            let h = vera20k_sdk::get(Techno(u.handle), Prop::Target).unwrap_or(0);
-            live.binary_search_by_key(&h, |a| a.0).ok().and_then(|j| {
-                let e = &world.en[live[j].1];
-                (dist2(u.cell, e.cell) <= range * range).then_some(e.ty)
-            })
+            let props = [Prop::Mission.0, Prop::Target.0, Prop::TargetInRange.0];
+            let mut row = [0i64; 3];
+            charge(50 + 10 * props.len() as i64);
+            let ok = vera20k_sdk::get_many(&[u.handle], &props, &mut row).is_ok();
+            super::intercept::locked_air(live, ok && row[0] == Mission::Attack as i64, row[1], row[2])
+                .map(|j| world.en[j].ty)
         } else { None };
         let lock = locked.map(|ty| if ty == disk { DISK } else if ty == zep { ZEP } else { OTHER });
         let Some(j) = super::intercept::select(ship, lock, |k| map.find(k, x, y, reach)) else { continue };
         let a = &world.en[j];
-        if !claim::may_unit(u, claim::REFLEX) { continue; }
+        if !claim::reflex_allowed(class, u.mission) { continue; }
         let c = counters();
         if a.ty == disk {
             c.disk_orders += 1;

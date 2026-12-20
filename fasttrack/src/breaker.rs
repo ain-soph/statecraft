@@ -13,6 +13,15 @@ pub fn warm_air_rules(mut left: impl FnMut() -> i32, mut load: impl FnMut(&str))
     }
 }
 
+/// First-pass defenders use the combat stats cache, distinct from the
+/// yard forecast. Recheck remaining startup budget before each type.
+pub fn warm_defenders(mut left: impl FnMut() -> i32, mut load: impl FnMut(&str)) {
+    for name in ["AEGIS", "FV", "HTK"] {
+        if left() <= 500_000 { break; }
+        load(name);
+    }
+}
+
 // Extra slack for scans inside an admitted lane. In large fights
 // work scales with both armies (especially member x target loops).
 // Empirical only, kept separate from the mandatory flush reserve.
@@ -177,6 +186,14 @@ mod tests {
         let mut count = 0;
         warm_air_rules(|| 5_000_000, |_| count += 1);
         assert_eq!(count, 7);
+    }
+
+    #[test]
+    fn defenders_stop_before_a_cold_lookup_without_headroom() {
+        let mut room = [600_000, 500_001, 500_000].into_iter();
+        let mut seen = Vec::new();
+        warm_defenders(|| room.next().unwrap(), |name| seen.push(name.to_owned()));
+        assert_eq!(seen, ["AEGIS", "FV"]);
     }
 
     #[test]

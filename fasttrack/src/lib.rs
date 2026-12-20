@@ -301,6 +301,11 @@ fn start() {
             base::threat::arms(ty.0);
         }
     });
+    breaker::warm_defenders(vera20k_sdk::budget_left, |name| {
+        if let Ok(ty) = TypeRef::techno_type(name) {
+            squad::target::stats(ty.0);
+        }
+    });
     Line::new()
         .text("SC: StateCraft AI (Forces + Production + SuperWeapons domains)")
         .kv("bot", i64::from(bot_house != 0))
