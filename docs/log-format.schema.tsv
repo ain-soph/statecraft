@@ -27,13 +27,14 @@ rec	err	core	code:tok/code at:tok/erat a:i? b:i?
 rec	bud	core	kind:tok/kind used:u lim:u task:tok/task n:n
 rec	gap	core	lost:u from:u to:u
 rec	cx	decide	th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u
+rec	xp	learn	th:n fam:tok/fam k:n n:n ex:b lp:i ctx:n p:probs
 vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint prod_bld prod_def prod_veh prod_inf prod_air prod_nav front aa site
 vocab	rej	low budget res excl prereq timing cap risk hold other
 vocab	res	done fail wiped retr rway noc cancel recall merge
 vocab	why	goal timeout ratio urgent budget tgone nounits other
 vocab	end	gap retr wiped clear opend
 vocab	src	rule model clamp off
-vocab	g	fo fe ho he cr rg df rf ot go ge gs gm gx pe pb pc pu pn px
+vocab	g	fo fe ho he cr rg df rf ot go ge gs gm gx pe pb pc pu pn px xa xb xc xd xe
 vocab	what	urg lvl prof aggr share tech expand other
 vocab	dwhy	threat econ loss gain timer ini other
 vocab	code	refused invalid notfound readfail oob format invariant other
@@ -61,3 +62,8 @@ group	pc	puri plant def aa air navy defv base
 group	pu	army tank inf aa ainf air navy tankpm
 group	pn	inf veh air reach navy def army n
 group	px	side ctry water nreach lvl raid araid hurt
+group	xa	frame cash inc army earmy base ebase def
+group	xb	edef armyn earmyn harv eharv air eair pwr
+group	xc	lowp lvl thr teta reach aggr homep atkp
+group	xd	inf allied soviet yuri ctry nen prof doct
+group	xe	e0 e1 e2 e3 e4 e5

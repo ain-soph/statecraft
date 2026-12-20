@@ -56,8 +56,9 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `hex` | u32 | 恰好 8 位小写十六进制 | 8 |
 | `tok/<词表>` | 词表里的一个词（≤8 字符） | 原样 | 词表最长词 |
 | `list` | 1..=8 个 i32 | 逗号分隔 | 95 |
+| `probs` | 1..=8 个概率，各 0..=100000（单位 1/100000） | 逗号分隔 | 55 |
 
-每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 154、`cx` 150、`ft` 148。
+每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 154、`xp` 153、`cx` 150、`ft` 148（`xp` 的 `p` 用 `probs` 而不是 `list`，否则最坏 193）。
 
 ## 3. 记录
 
@@ -79,6 +80,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `err` | core | `code:tok/code at:tok/erat a:i? b:i?` | bot 自己发现并活下来的错误（命令被拒、读失败、`find` 超预算等）；`a`、`b` 是附带数字（如命令号、句柄低位） |
 | `bud` | core | `kind:tok/kind used:u lim:u task:tok/task n:n` | 预算告警：超软上限 22 万、接近 35 万、宽扫描开始时已用量超线、任务被推迟、一次性预算偏高；`used`/`lim` 是自计量值和比较的门槛，`n` 推迟的任务数 |
 | `gap` | core | `lost:u from:u to:u` | `Writer` 为守每帧上限丢掉的行数和首末帧（§4）；不受类别掩码限制 |
+| `xp` | learn | `th:n fam:tok/fam k:n n:n ex:b lp:i ctx:n p:probs` | M2 S0 探索与倾向（§6 末）：每个决策一行（同 `th` 的 `tk`），记录可行性掩码和预算仲裁**之后**的行为策略：族、选中候选在该决策候选表里的序号 `k`（从 1）、掩码后的候选数 `n`、是否探索抽样 `ex`（0 = 规则/模型的选择）、`lp` = round(ln π_b(选中) × 1000)（≤0）、所用全局上下文快照 `ctx`（= 写那份 `ft op=0 g=xa..xd` 的 `th`）、候选 k=1..min(n,8) 的 π_b（1/100000） |
 
 词表（完整列表见 `log-format.schema.tsv`；含义见 `botlog.rs` 各枚举的文档）：
 
@@ -91,13 +93,13 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `why` | `goal timeout ratio urgent budget tgone nounits other` |
 | `end`（交战结束） | `gap retr wiped clear opend` |
 | `src` | `rule model clamp off`（§4.3：规则、规则 × 夹紧后的模型修正、修正撞夹紧、模型跳过取规则值） |
-| `g` | `fo fe ho he cr rg df rf ot`（§6 预测器特征），`go ge gs`（思考级局势摘要，§6 末），`gm gx`（经济摘要）和 `pe pb pc pu pn px`（生产决策的局面，L2，§6 末） |
+| `g` | `fo fe ho he cr rg df rf ot`（§6 预测器特征），`go ge gs`（思考级局势摘要，§6 末），`gm gx`（经济摘要）、`pe pb pc pu pn px`（生产决策的局面，L2，§6 末），`xa xb xc xd`（M2 S0 决策的全局上下文，原始值）和 `xe`（econ 模型输出），§6 末 |
 | `what` / `dwhy` | `urg lvl prof aggr share tech expand other` / `threat econ loss gain timer ini other` |
 | `code` / `erat` | `refused invalid notfound readfail oob format invariant other` / `order read find write tick init event log other` |
 | `kind` / `task` | `soft near scan defer init` / `percep infl decide prod ore orders log other` |
 
 ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` 思考号、`op` 行动号、`eng` 交战号；同一座位内唯一。
-`op=0` 不是行动：`ft op=0` 是思考级特征（§6 末）。`RECORDS` 里后加的记录排在末尾（`cx`），已有记录的序号
+`op=0` 不是行动：`ft op=0` 是思考级特征（§6 末）。`RECORDS` 里后加的记录排在末尾（`cx`、`xp`），已有记录的序号
 （`err code=format a=`）不变。
 
 ## 4. 每帧行数、日志缺口、op 成本
@@ -264,6 +266,26 @@ PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考�
   `elim`（先被消灭：竞争事件，`end_in` 到被消灭那帧）或 `cens`（打到帧数上限、赢了、bot 被停：右删失，`end_in` 到最后一份
   摘要）；`drop_cens` = `drop_end == 'cens'`。`end`：该座位怎么结束的（`cap won stopped elim`）。
 
+**全局上下文和探索记录**（M2 S0，`runs/m2/DECISION.md`）：bot 取一份全局上下文快照时写 `ft op=0 th=<快照号>`，`xa xb xc xd`
+四组共 32 个**原始值**（量化在模型行里做：bot 的 `src/feat_logic.rs` `CTX_FEATURES`，孪生 `eval/features.py`）；econ 模型在这份
+快照上跑完后写同 `th` 的 `xe`（6 个输出整数，`e0..e5`）。之后每个用这份快照的决策写一行 `xp ctx=<快照号>`。
+
+| 组 | 元素 |
+| --- | --- |
+| `xa` 时间和钱 | `frame cash inc army earmy base ebase def` |
+| `xb` 兵力 | `edef armyn earmyn harv eharv air eair pwr` |
+| `xc` 电、威胁、战略 | `lowp lvl thr teta reach aggr homep atkp`（`teta` 无威胁时 65535） |
+| `xd` 谁 | `inf allied soviet yuri ctry nen prof doct`（`allied soviet yuri` 三个都写阵营序号 0/1/2，-1 不明；模型行里各自变成 one-hot） |
+| `xe` econ 输出 | `e0 e1 e2 e3 e4 e5` |
+
+`xp`：`k` 是实际选中的候选（`cd` 的同一 `th`、`k`），`n` 是可行性掩码后剩下的候选数，`p` 是这 `n` 个候选里前 8 个的 π_b
+（掩码和预算仲裁之后的条件概率，1/100000）；`lp` 是选中那个的 ln π_b × 1000（四舍五入；确定性选择写 0）。离策略估计用 `lp`
+（`p` 截到 8 个，选中的可能不在里面）。
+
+`eval/botlog.py decisions` 给每个决策加 `xp`（该 `th` 的 `xp` 字段，没有是 `null`）和 `ctx`（`xp.ctx` 指向的 `xa..xd` 四组，
+不全是 `null`）；`contexts(run)` 列出每份完整快照（含 `xe`）。`eval/features.py`（`CAND_VERSION` 2）的 `rows` 用它们拼 96 维
+i8 候选行，`ctx_rows` 拼 econ 模型的 32 维输入。
+
 `cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记
 按对方当前护甲构成（各护甲种类的血量占比）加权求和后的一个数，每个方向两项（全部、射程内）。需要矩阵时由能力表和
 `fe`/`he`（或 `fo`/`ho`）的构成在离线重算。
@@ -293,8 +315,8 @@ match win.sample(frame, contact, stride, u32::from(botlog::CONTACT_GAP_FRAMES)) 
 if w.enabled(class::LEARN) { /* 开了才去算特征 */ }
 ```
 
-- 每种记录一个 `pub` 字段的结构体（`Hi Decision Think Candidate OpOpen OpClose Prediction Features EngOpen EngClose Fault Budget Gap`），
-  字段顺序就是行里的顺序；`Option<_>` 字段是可选字段。千分比用 `Permille`，坐标 `Cell`，哈希 `Hex32`，特征 `List::new(&[..])`。
+- 每种记录一个 `pub` 字段的结构体（`Hi Decision Think Candidate OpOpen OpClose Prediction Features EngOpen EngClose Fault Budget Gap CandForce Explore`），
+  字段顺序就是行里的顺序；`Option<_>` 字段是可选字段。千分比用 `Permille`，坐标 `Cell`，哈希 `Hex32`，特征 `List::new(&[..])`，`xp` 的概率 `Probs::new(&[..])`（值超出 0..=`PROB_ONE` 返回 `None`）。
 - `Writer::emit` 返回 `Sent`/`Off`（类别没开，不占序号）/`Dropped`（本帧满）。记录值越界（如 `Permille(1001)`、特征个数和组不符）
   时不发原行，改发 `err code=format at=log a=<记录序号> b=<字段序号>`。
 - `format`/`format_vals` 只格式化；`parse` 解析行体（不含前缀）为 `Parsed`，`Parsed::format` 还原；`RECORDS`/`VOCABS`/`FEAT_ELEMENTS`

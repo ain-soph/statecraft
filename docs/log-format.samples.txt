@@ -52,3 +52,10 @@ SC1 err q=22 t=2600 code=refused at=order a=3 b=-
 SC1 bud q=23 t=2610 kind=soft used=231400 lim=220000 task=ore n=2
 SC1 gap q=24 t=2611 lost=4 from=2610 to=2610
 SC1 err q=25 t=2700 code=oob at=find a=-1 b=12
+# M2 S0: a decision context (ft op=0 g=xa..xd, raw values), the econ model's outputs on it (xe) and a decision's xp.
+SC1 ft q=26 t=2702 op=0 th=7 g=xa v=12345,10000,2345,23456,456789,30000,0,1601
+SC1 ft q=27 t=2702 op=0 th=7 g=xb v=800,17,3,4,0,2000,99999999,-350
+SC1 ft q=28 t=2702 op=0 th=7 g=xc v=1,2,7000,65535,640,120,60,25
+SC1 ft q=29 t=2702 op=0 th=7 g=xd v=0,1,1,1,7,3,2,-1
+SC1 ft q=30 t=2702 op=0 th=7 g=xe v=1450,1300,-120,900,35,600
+SC1 xp q=31 t=2705 th=8 fam=prod_veh k=2 n=3 ex=1 lp=-1204 ctx=7 p=60000,30000,10000

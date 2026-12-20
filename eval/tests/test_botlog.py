@@ -31,13 +31,19 @@ class SchemaAndLines(unittest.TestCase):
         self.assertEqual(s.version, 'SC1')
         self.assertEqual(s.max_line, 160)
         self.assertEqual(list(s.recs), ['hi', 'dec', 'tk', 'cd', 'oo', 'oc', 'pr', 'ft', 'eo', 'ec', 'err', 'bud',
-                                        'gap', 'cx'])
+                                        'gap', 'cx', 'xp'])
         self.assertEqual(list(s.groups), s.vocabs['g'])
         self.assertEqual(s.pred_groups, list(FEATS))
 
     def test_worst_case_fits(self):
         for tag in botlog.SCHEMA.recs:
             self.assertLessEqual(botlog.SCHEMA.max_len(tag), botlog.SCHEMA.max_line, tag)
+        # xp's widest line (crates/core/src/botlog.rs explore_line): 153 bytes.
+        self.assertEqual(botlog.SCHEMA.max_len('xp'), 153)
+        widest = ('SC1 xp q=65535 t=4294967295 th=65535 fam=waypoint k=65535 n=65535 ex=1 lp=-2147483648 ctx=65535 '
+                  'p=' + ','.join(['100000'] * 8))
+        self.assertEqual(len(widest), 153)
+        self.assertEqual(botlog.format_rec(botlog.parse_body(widest)), widest)
 
     def test_samples_round_trip(self):
         lines = sample_lines()
@@ -78,6 +84,11 @@ class SchemaAndLines(unittest.TestCase):
             ('SC1 eo q=1 t=10 eng=1 op=1 n=1 val=1 en=1 ev=1 at=- who=9F0C11A2', 'value', 7),
             ('SC1 ft q=1 t=10 op=1 th=- g=ot v=1,2,3', 'list_len', 3),
             ('SC1 ft q=1 t=10 op=1 th=- g=fo v=1,2,3,4,5,6,7,8,9', 'value', 3),
+            # M2 S0 xp: probabilities 0..=100000, at most 8 (crates/core/src/botlog.rs explore_line).
+            ('SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 p=100001', 'value', 7),
+            ('SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 p=-1', 'value', 7),
+            ('SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 p=1,2,3,4,5,6,7,8,9', 'value', 7),
+            ('SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 p=-', 'absent', 7),
             ('SC1 gap q=1 t=10 lost=3 from=8 to=9' + ' ' * 160, 'too_long', None),
             # 120 characters but 180 UTF-8 bytes: too long by bytes, as in Rust (checked before the text).
             ('SC1 gap q=1 t=10 lost=3 from=8 to=9 ' + '\u00e9' * 84, 'too_long', None),

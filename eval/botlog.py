@@ -56,6 +56,7 @@ COMPUTER_N = re.compile(r'^Computer(\d+)$')
 
 RANGES = {'n': (0, 65535), 'u': (0, 2 ** 32 - 1), 'i': (-2 ** 31, 2 ** 31 - 1), 'pm': (0, 1000), 'b': (0, 1),
           'hex': (0, 2 ** 32 - 1)}
+PROB_ONE = 100000  # probability 1 in a `probs` list (M2 S0 `xp p=`)
 RESULTS = ('done', 'fail', 'wiped', 'retr', 'rway', 'noc', 'cancel', 'recall', 'merge')
 
 
@@ -111,7 +112,7 @@ class Schema:
 
     def max_width(self, ty, vocab):
         return {'n': 5, 'u': 10, 'i': 11, 'pm': 4, 'b': 1, 'pt': 11, 'hex': 8,
-                'list': self.list_max * 12 - 1}.get(ty) or max(len(w) for w in self.vocabs[vocab])
+                'list': self.list_max * 12 - 1, 'probs': self.list_max * 7 - 1}.get(ty) or max(len(w) for w in self.vocabs[vocab])
 
     def max_len(self, tag):
         _, fields = self.recs[tag]
@@ -169,6 +170,9 @@ def _value(text, ty, vocab, schema):
             return None
         vals = [_sint(p) for p in parts]
         return tuple(vals) if None not in vals else None
+    if ty == 'probs':
+        vals = _value(text, 'list', None, schema)
+        return vals if vals is not None and all(0 <= v <= PROB_ONE for v in vals) else None
     raise ValueError(f'unknown type {ty}')
 
 
@@ -236,7 +240,7 @@ def format_rec(rec, schema=SCHEMA):
             text = f'{v:08x}'
         elif ty == 'pt':
             text = f'{v[0]},{v[1]}'
-        elif ty == 'list':
+        elif ty in ('list', 'probs'):
             text = ','.join(str(x) for x in v)
         else:
             text = str(v)

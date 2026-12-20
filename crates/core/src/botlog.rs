@@ -28,6 +28,8 @@ pub const MAX_LINE: usize = 160;
 pub const MAX_FIELDS: usize = 12;
 /// Most values in a list field.
 pub const LIST_MAX: usize = 8;
+/// Probability 1 in a [`Probs`] list (M2 S0 `xp p=`: units of 1/100000).
+pub const PROB_ONE: i32 = 100_000;
 /// Lines the engine keeps between two drains, for every module together
 /// (vera20k `ext_state::LOG_KEPT`); past it the oldest are dropped.
 pub const ENGINE_LOG_KEPT: u16 = 256;
@@ -111,6 +113,9 @@ pub enum Ty {
     Tok(&'static Vocab),
     /// 1..=[`LIST_MAX`] i32 values, comma-separated.
     List,
+    /// 1..=[`LIST_MAX`] probabilities, each 0..=[`PROB_ONE`],
+    /// comma-separated (M2 S0, appended).
+    Probs,
 }
 
 impl Ty {
@@ -126,6 +131,7 @@ impl Ty {
             Ty::Hex => "hex",
             Ty::Tok(_) => "tok",
             Ty::List => "list",
+            Ty::Probs => "probs",
         }
     }
 
@@ -141,6 +147,7 @@ impl Ty {
             Ty::Hex => 8,
             Ty::Tok(vocab) => vocab.max_len(),
             Ty::List => LIST_MAX * 11 + (LIST_MAX - 1),
+            Ty::Probs => LIST_MAX * 6 + (LIST_MAX - 1),
         }
     }
 }
@@ -219,6 +226,26 @@ impl List {
 
     pub fn as_slice(&self) -> &[i32] {
         &self.v[..usize::from(self.len)]
+    }
+}
+
+/// Up to [`LIST_MAX`] probabilities, 1/[`PROB_ONE`] each (a [`List`]
+/// whose values are all in 0..=[`PROB_ONE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probs(List);
+
+impl Probs {
+    /// The list of `values`, or `None` when empty, longer than
+    /// [`LIST_MAX`] or a value is outside 0..=[`PROB_ONE`].
+    pub fn new(values: &[i32]) -> Option<Self> {
+        if !values.iter().all(|p| (0..=PROB_ONE).contains(p)) {
+            return None;
+        }
+        List::new(values).map(Self)
+    }
+
+    pub fn as_slice(&self) -> &[i32] {
+        self.0.as_slice()
     }
 }
 
@@ -363,6 +390,13 @@ impl Field for List {
     const TY: Ty = Ty::List;
     fn val(&self) -> Val {
         Val::List(*self)
+    }
+}
+
+impl Field for Probs {
+    const TY: Ty = Ty::Probs;
+    fn val(&self) -> Val {
+        Val::List(self.0)
     }
 }
 
@@ -758,6 +792,20 @@ vocab! {
         Pn = "pn",
         /// Side, country, water, threat and raids.
         Px = "px",
+        // M2 S0, appended. The global context of the decisions (`ft op=0
+        // th=<snapshot>`, the th of the think that took it; an `xp` line's
+        // `ctx`): raw values, the model rows quantize them (the bot's
+        // feat_logic.rs, eval/features.py `CTX_FEATURES`).
+        /// Context, time and money.
+        Xa = "xa",
+        /// Context, forces.
+        Xb = "xb",
+        /// Context, power, threat, strategy.
+        Xc = "xc",
+        /// Context, who.
+        Xd = "xd",
+        /// The econ model's 6 outputs on that context (output integers).
+        Xe = "xe",
     }
 }
 
@@ -766,7 +814,7 @@ vocab! {
 pub const PRED_GROUPS: usize = 9;
 
 /// Elements of each feature group, in [`FeatGroup`] order.
-pub const FEAT_ELEMENTS: [&[&str]; 20] = [
+pub const FEAT_ELEMENTS: [&[&str]; 25] = [
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl"],
@@ -789,6 +837,11 @@ pub const FEAT_ELEMENTS: [&[&str]; 20] = [
     &["army", "tank", "inf", "aa", "ainf", "air", "navy", "tankpm"],
     &["inf", "veh", "air", "reach", "navy", "def", "army", "n"],
     &["side", "ctry", "water", "nreach", "lvl", "raid", "araid", "hurt"],
+    &["frame", "cash", "inc", "army", "earmy", "base", "ebase", "def"],
+    &["edef", "armyn", "earmyn", "harv", "eharv", "air", "eair", "pwr"],
+    &["lowp", "lvl", "thr", "teta", "reach", "aggr", "homep", "atkp"],
+    &["inf", "allied", "soviet", "yuri", "ctry", "nen", "prof", "doct"],
+    &["e0", "e1", "e2", "e3", "e4", "e5"],
 ];
 
 impl FeatGroup {
@@ -990,6 +1043,30 @@ record! {
 }
 
 record! {
+    /// `xp`: how a decision's choice was drawn (M2 S0, exploration and
+    /// propensity): one line per decision (`tk` with the same `th`), after
+    /// the feasibility mask and the budget arbitration.
+    Explore = "xp", class::LEARN;
+    /// The decision's think id.
+    th: u16,
+    fam: Fam,
+    /// The chosen candidate's `k` in the decision's candidate list (from 1).
+    k: u16,
+    /// Candidates left by the feasibility mask.
+    n: u16,
+    /// Drawn by exploration (else the rule's or the model's choice).
+    ex: bool,
+    /// ln of the behaviour policy's probability of the choice, times 1000,
+    /// rounded (<= 0).
+    lp: i32,
+    /// The context snapshot it used: the `th` of its `ft op=0 g=xa..xd`.
+    ctx: u16,
+    /// Behaviour probabilities of candidates `k` = 1..=min(n, 8), in
+    /// 1/[`PROB_ONE`].
+    p: Probs,
+}
+
+record! {
     /// `oo`: an operation starts.
     OpOpen = "oo", class::CORE;
     /// Operation id.
@@ -1136,7 +1213,7 @@ record! {
 
 /// The whole schema, in the order of the documentation (later additions
 /// at the end).
-pub static RECORDS: [&RecSpec; 14] = [
+pub static RECORDS: [&RecSpec; 15] = [
     &Hi::SPEC,
     &Decision::SPEC,
     &Think::SPEC,
@@ -1153,6 +1230,8 @@ pub static RECORDS: [&RecSpec; 14] = [
     // Appended (FASTTRACK D1): the indices above (`err code=format a=`)
     // stay.
     &CandForce::SPEC,
+    // M2 S0.
+    &Explore::SPEC,
 ];
 
 /// Every vocabulary, for the schema file.
@@ -1262,7 +1341,7 @@ fn int_range(ty: Ty) -> Option<(i64, i64)> {
         Ty::I => Some((i32::MIN as i64, i32::MAX as i64)),
         Ty::Pm => Some((0, 1000)),
         Ty::B => Some((0, 1)),
-        Ty::Pt | Ty::Tok(_) | Ty::List => None,
+        Ty::Pt | Ty::Tok(_) | Ty::List | Ty::Probs => None,
     }
 }
 
@@ -1286,6 +1365,10 @@ fn check(spec: &RecSpec, vals: &[Val]) -> Result<(), LineError> {
             (Val::Pt(_), Ty::Pt) => true,
             (Val::Tok(w), Ty::Tok(vocab)) => usize::from(w) < vocab.words.len(),
             (Val::List(l), Ty::List) => (1..=LIST_MAX).contains(&usize::from(l.len)),
+            (Val::List(l), Ty::Probs) => {
+                (1..=LIST_MAX).contains(&usize::from(l.len))
+                    && l.as_slice().iter().all(|p| (0..=PROB_ONE).contains(p))
+            }
             _ => false,
         };
         if !ok {
@@ -1437,6 +1520,10 @@ fn parse_val(text: &str, ty: Ty) -> Option<Val> {
             }
             List::new(&v[..n]).map(Val::List)
         }
+        Ty::Probs => match parse_val(text, Ty::List)? {
+            Val::List(l) => Probs::new(l.as_slice()).map(|p| Val::List(p.0)),
+            _ => None,
+        },
     }
 }
 
@@ -1985,6 +2072,7 @@ mod tests {
                     Ty::Pt => Val::Pt(Cell { x: 65535, y: 65535 }),
                     Ty::Tok(vocab) => Val::Tok(vocab.index(longest(vocab)).unwrap()),
                     Ty::List => Val::List(List::new(&[i32::MIN; LIST_MAX]).unwrap()),
+                    Ty::Probs => Val::List(List::new(&[PROB_ONE; LIST_MAX]).unwrap()),
                 });
             }
             if spec.tag == "ft" {
@@ -2111,6 +2199,74 @@ mod tests {
         assert_eq!(format(0, 0, &ft).map(|_| ()), Err(LineError::ListLen(3)));
         assert!(List::new(&[]).is_none());
         assert!(List::new(&[0; LIST_MAX + 1]).is_none());
+    }
+
+    /// M2 S0 `xp`: the widest line (every value at its widest, eight
+    /// probabilities of 1) fits, and the probabilities are checked.
+    #[test]
+    fn explore_line() {
+        let xp = Explore {
+            th: 65535,
+            fam: Fam::Waypoint,
+            k: 65535,
+            n: 65535,
+            ex: true,
+            lp: i32::MIN,
+            ctx: 65535,
+            p: Probs::new(&[PROB_ONE; LIST_MAX]).unwrap(),
+        };
+        let text = line(65535, u32::MAX, &xp);
+        assert_eq!(text.len(), Explore::SPEC.max_len());
+        assert_eq!(text.len(), 153);
+        assert!(text.len() <= MAX_LINE);
+        roundtrip(&text);
+        let xp = Explore {
+            th: 8,
+            fam: Fam::ProdVeh,
+            k: 2,
+            n: 3,
+            ex: true,
+            lp: -1204,
+            ctx: 7,
+            p: Probs::new(&[60_000, 30_000, 10_000]).unwrap(),
+        };
+        assert_eq!(
+            line(31, 2705, &xp),
+            "SC1 xp q=31 t=2705 th=8 fam=prod_veh k=2 n=3 ex=1 lp=-1204 ctx=7 p=60000,30000,10000"
+        );
+        assert!(Probs::new(&[PROB_ONE + 1]).is_none());
+        assert!(Probs::new(&[-1]).is_none());
+        assert!(Probs::new(&[]).is_none());
+        let p = parse("SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 p=100000").unwrap();
+        assert_eq!(p.get("p"), Some(Val::List(List::new(&[PROB_ONE]).unwrap())));
+        for bad in ["p=100001", "p=-1", "p=1,2,3,4,5,6,7,8,9", "p=-"] {
+            let text = ["SC1 xp q=1 t=2 th=8 fam=main k=1 n=1 ex=0 lp=0 ctx=7 ", bad].concat();
+            let want = if bad == "p=-" { LineError::Absent(7) } else { LineError::Value(7) };
+            assert_eq!(parse(&text).map(|_| ()), Err(want), "{text}");
+        }
+        // A list of values outside 0..=PROB_ONE does not format as `p`.
+        let mut vals = xp.vals();
+        vals.v[7] = Val::List(List::new(&[200_000]).unwrap());
+        assert_eq!(
+            format_vals(&Explore::SPEC, 0, 0, vals.as_slice()).map(|_| ()),
+            Err(LineError::Value(7))
+        );
+    }
+
+    /// M2 S0 context groups: xa..xd are the 32 context names in order
+    /// (the bot's feat_logic.rs `CTX_FEATURES`), xe the econ outputs.
+    #[test]
+    fn context_groups() {
+        let names: Vec<&str> = [FeatGroup::Xa, FeatGroup::Xb, FeatGroup::Xc, FeatGroup::Xd]
+            .iter()
+            .flat_map(|g| g.elements().iter().copied())
+            .collect();
+        assert_eq!(names.len(), 32);
+        assert_eq!(&names[..4], &["frame", "cash", "inc", "army"]);
+        assert_eq!(&names[28..], &["ctry", "nen", "prof", "doct"]);
+        assert_eq!(FeatGroup::Xe.elements().len(), 6);
+        assert_eq!(FeatGroup::Xa.word(), "xa");
+        assert_eq!(FeatGroup::Xe as usize, FEAT_ELEMENTS.len() - 1);
     }
 
     #[test]
