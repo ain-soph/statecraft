@@ -117,3 +117,4 @@
 | `fasttrack/tests/host/lib.rs` | statecraft-draft `ce50636`:`tests/host/lib.rs` | 原样 |
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/Cargo.toml` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/Cargo.toml` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/LICENSE` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/LICENSE` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
+| `fasttrack/vendor/sdk/rust/vera20k-sdk/README.md` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/README.md` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
