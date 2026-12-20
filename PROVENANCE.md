@@ -105,3 +105,4 @@
 | `fasttrack/src/squad/reserve.rs` | statecraft-draft `ce50636`:`src/squad/reserve.rs` | 原样 |
 | `fasttrack/src/squad/sniper.rs` | statecraft-draft `ce50636`:`src/squad/sniper.rs` | 原样 |
 | `fasttrack/src/squad/target.rs` | statecraft-draft `ce50636`:`src/squad/target.rs` | 原样 |
+| `fasttrack/src/strategy.rs` | statecraft-draft `ce50636`:`src/strategy.rs` | 原样 |
