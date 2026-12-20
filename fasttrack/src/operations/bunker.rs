@@ -690,7 +690,16 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, fra
             }
             if e.plan_id == 0 && let Some(a) = prod.ledger.asks().iter().find(|a|
                 a.op == OP_POST && a.site == p.key && a.role == p.kind && a.ty == e.ty) {
+                #[cfg(not(feature = "play"))]
+                let from = e.op;
                 e.publish_birth(OP_POST,a.plan_id,p.kind,world.frame,||true);
+                #[cfg(not(feature = "play"))]
+                if e.plan_id == a.plan_id {
+                    // Enrollment in an existing crew is not another order completion.
+                    e.seq = 0;
+                    e.ask_id = a.id;
+                    crate::earmark_log::crew_enrollment(e, from, p.key);
+                }
             }
         }
         e.rebind_post(crew.is_some(), world.frame, frame);

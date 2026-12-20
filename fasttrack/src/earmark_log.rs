@@ -113,6 +113,16 @@ pub fn birth(b: Birth, m: Option<Mark>) {
         .log();
 }
 
+pub fn crew_enrollment(e: &Entry, from: u8, site: i64) {
+    start("enroll", 0, e.ask_id, e.plan_id, e.role, e.purpose)
+        .kv("h", e.handle)
+        .kv("site", site)
+        .kv("from", from.into())
+        .kv("to", e.op.into())
+        .kv("ty", e.ty)
+        .log();
+}
+
 pub fn member(event: &str, e: &Entry, to: u8, reason: u8) {
     if e.plan_id == 0 {
         return;
