@@ -61,3 +61,4 @@
 | `fasttrack/src/econ.rs` | statecraft-draft `ce50636`:`src/econ.rs` | 原样 |
 | `fasttrack/src/econ_e.rs` | statecraft-draft `ce50636`:`src/econ_e.rs` | 原样 |
 | `fasttrack/src/elog_logic.rs` | statecraft-draft `ce50636`:`src/elog_logic.rs` | 原样 |
+| `fasttrack/src/engage_log.rs` | statecraft-draft `ce50636`:`src/engage_log.rs` | 文档链接改用仓库相对路径 |
