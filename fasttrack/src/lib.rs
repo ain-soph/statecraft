@@ -41,6 +41,8 @@ mod banter;
 mod lifecycle;
 #[cfg(not(feature = "play"))]
 mod earmark_log;
+#[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+mod ownership_trace;
 #[cfg(not(feature = "play"))]
 mod loss_join;
 const _: () = assert!(feat_logic::FAM_AT + botlog::Fam::VOCAB.words.len() <= feat_logic::LOCAL_LEN);

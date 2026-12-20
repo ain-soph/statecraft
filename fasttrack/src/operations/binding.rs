@@ -138,6 +138,8 @@ impl Entry {
         self.loan_until = 0;
         self.origin = OP_POOL;
         self.joined = frame;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("invalidate", self);
     }
 
     pub fn rebind_post(&mut self, bound: bool, epoch: i32, frame: i32) {
@@ -155,6 +157,8 @@ impl Entry {
         self.role = role;
         self.joined = frame;
         self.epoch = frame;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("bind", self);
     }
 
     pub fn can_take(&self, to: u8, epoch: i32) -> bool {
@@ -176,6 +180,8 @@ impl Entry {
         }
         self.op = to;
         self.joined = frame;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("move", self);
         true
     }
 
@@ -189,6 +195,8 @@ impl Entry {
         self.plan_id = 0;
         self.purpose = OP_POOL;
         self.role = 0;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("finish", self);
         self.transfer(OP_POOL, epoch, frame)
     }
 
@@ -229,6 +237,8 @@ impl Entry {
         self.loan_from = if self.op == OP_POOL { OP_HOME } else { self.op };
         self.op = to;
         self.joined = frame;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("borrow", self);
         true
     }
 
@@ -247,6 +257,8 @@ impl Entry {
         self.loan_from = 0;
         self.loan_until = 0;
         self.joined = frame;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play"), target_arch = "wasm32"))]
+        crate::ownership_trace::record("return", self);
         true
     }
 }

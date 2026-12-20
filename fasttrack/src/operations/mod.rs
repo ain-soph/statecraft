@@ -240,6 +240,8 @@ impl Ops {
                 // A missing/overflowed event is never authority to consume a slot.
                 e.op = OP_PENDING;
             }
+            #[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+            if !found || self.roster[k].op != e.op { crate::ownership_trace::record("input", &e); }
             e.epoch = world.frame;
             e.return_due(world.frame, 0);
             if e.op == OP_EXIT && !forward_build::waiting_for_exit(world.me) {
@@ -275,9 +277,17 @@ impl Ops {
             let e = if u.support { &mut support }
                 else if let Some(e) = next[..n].iter_mut().find(|e| e.handle == b.h) { e }
                 else { return };
-            if e.op == OP_PENDING { e.op = OP_POOL; }
+            if e.op == OP_PENDING {
+                e.op = OP_POOL;
+                #[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+                crate::ownership_trace::record("release", e);
+            }
             let Some(m) = mark else {
-                if b.attempts < 2 { e.op = OP_PENDING; }
+                if b.attempts < 2 {
+                    e.op = OP_PENDING;
+                    #[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+                    crate::ownership_trace::record("hold", e);
+                }
                 return;
             };
             if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
@@ -356,6 +366,8 @@ impl Ops {
             }
         }
         self.roster = next;
+        #[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+        crate::ownership_trace::snapshot(world.frame, &self.roster[..n], detached.entries());
         self.len = n;
         charge(COST_STEP * 2 * (n + world.own_len) as i64);
         // Kills near a squad are that operation's.
@@ -420,6 +432,8 @@ impl Ops {
         } else if let Some(e) = self.roster[..self.len].iter_mut().find(|e| e.handle == h) {
             // Normal loss accounting happens when this handle leaves the roster.
             e.plan_id = 0;
+            #[cfg(all(feature = "ownership_trace", not(feature = "play")))]
+            crate::ownership_trace::record("killed", e);
         }
     }
 
