@@ -780,7 +780,23 @@ impl Buf {
     pub fn values(&self, x: i64, y: i64, r: i64, weight: Option<i64>) -> (i64, i64) {
         let mut units = 0;
         let mut defs = 0;
-        for i in self.en.buckets.near(x, y, r) {
+        let candidates = self.en.buckets.near(x, y, r);
+        if weight == Some(0) {
+            // Deployment checks include aircraft and ignore every building.
+            // Consume each source word locally for repeated dense queries.
+            let r2 = r * r;
+            for (word, mut bits) in candidates.words.into_iter().enumerate() {
+                while bits != 0 {
+                    let i = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if self.en.flags[i] & ARMED != 0 && self.en.d2(i, x, y) <= r2 {
+                        units += self.en.value[i];
+                    }
+                }
+            }
+            return (units, 0);
+        }
+        for i in candidates {
             let f = self.en.flags[i];
             if f & ARMED != 0 && (weight.is_some() || f & AIR == 0) && self.en.d2(i, x, y) <= r * r
             {
@@ -1482,5 +1498,23 @@ fn changes_skip_clean_runs_and_resume_at_unranked_suffix() {
                 .unwrap_or(start.max(limit));
             assert_eq!(changes.next(start, limit), expected);
         }
+    }
+}
+
+#[test]
+fn zero_weight_matches_armed_scan_across_source_words() {
+    let mut g = Buf::EMPTY;
+    g.building(0, 8, 8, DEFENSE | 1, 500, 100, 120, 80, 150);
+    for i in 0..480 {
+        let flags = [ARMED, AIR | ARMED, AIR, 0][i % 4];
+        g.unit(i, (i % 20) as u16, (i / 20) as u16, flags, i as i64, 50, 4);
+    }
+    g.finish();
+    for (x, y, r) in [(8, 8, 0), (1, 0, 6), (17, 19, 10), (8, 8, 40)] {
+        let sum = (0..480)
+            .filter(|&i| i % 4 < 2 && g.en.d2(i, x, y) <= r * r)
+            .map(|i| i as i64)
+            .sum();
+        assert_eq!(g.values(x, y, r, Some(0)), (sum, 0));
     }
 }
