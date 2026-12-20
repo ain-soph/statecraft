@@ -27,6 +27,7 @@ use vera20k_sdk::{Rules, Status, get, name_of};
 
 use super::WorldView;
 use crate::exec::{COST_GET, COST_STEP, charge};
+use crate::engage_log::Choice;
 use crate::util::{Line, dist2};
 
 const DELAY_FIRE: i32 = 45;
@@ -138,6 +139,9 @@ struct Viewer {
     /// Attack orders sent as ForceAttackCell (`force_cell`).
     forced: i32,
     logged: i32,
+    /// cap4: our seat (D1 log), raw exposure lines written.
+    house_seat: usize,
+    raw_logged: i32,
 }
 
 const VIEWER_EMPTY: Viewer = Viewer {
@@ -152,6 +156,8 @@ const VIEWER_EMPTY: Viewer = Viewer {
     known: 0,
     forced: 0,
     logged: 0,
+    house_seat: 0,
+    raw_logged: 0,
 };
 
 static mut VIEWERS: [Viewer; 8] = [VIEWER_EMPTY; 8];
@@ -268,6 +274,9 @@ pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool
         dist2(cell, world.home) <= r * r
     };
     let masked = disguised(h);
+    if masked && !prev.masked {
+        raw_line(v, h, ty, frame);
+    }
     // Still, disguised, near our base: since when.
     let still_since = if masked && near && prev.seen > 0 && prev.cell == cell {
         if prev.still_since > 0 { prev.still_since } else { prev.seen }
@@ -304,6 +313,9 @@ pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool
             v.events[why] += 1;
         }
         t.known_until = t.known_until.max(at.max(frame) + KNOWN_FRAMES);
+        if fresh {
+            reveal_cands(v.house_seat, world, h, ty, cell, frame, why, at, still_since, masked, v.hidden_now);
+        }
         if fresh && v.logged < LOG_MOST {
             v.logged += 1;
             let mut nb = [0u8; 32];
@@ -334,6 +346,7 @@ pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool
 /// Perception, before its enemy pass: this sense's counts start over.
 pub fn begin(house: i64, frame_step: i32) {
     let v = viewer(house);
+    v.house_seat = crate::seat_of_house(house);
     v.hidden_frames += i64::from(v.hidden_now) * i64::from(frame_step);
     v.hidden_now = 0;
 }
@@ -355,5 +368,115 @@ pub fn status(house: i64, s: usize, frame: i32) {
         .kv("ev_still", i64::from(v.events[1]))
         .kv("ev_detect", i64::from(v.events[2]))
         .kv("forced", i64::from(v.forced))
+        .log();
+}
+
+// ------------------------------------------------------- cap4 item 3
+
+/// What the engine shows a module of a disguiser (logged once per unit,
+/// first `RAW_MOST`): its real type (`Type`, the full-map view sees
+/// through the disguise) and `DisguiseType`: 0 undisguised, a type (a
+/// spy), or `Unsupported` (a Mirage as a tree: no name kind for terrain).
+const RAW_MOST: i32 = 12;
+
+fn raw_line(v: &mut Viewer, h: i64, ty: i64, frame: i32) {
+    if cfg!(feature = "play") || v.raw_logged >= RAW_MOST {
+        return;
+    }
+    v.raw_logged += 1;
+    charge(COST_GET);
+    let mut nb = [0u8; 32];
+    let mut db = [0u8; 32];
+    let l = Line::new().text("SC disg raw f=").num(i64::from(frame)).kv("h", h).text(" type=").text(name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("?")).text(" disguise=");
+    match get(Techno(h), Prop::DisguiseType) {
+        Ok(0) => l.text("none"),
+        Ok(t) => l.text(name_of(NameKind::TechnoType, TypeRef(t).id(), &mut db).unwrap_or("?")),
+        Err(Status::Unsupported) => l.text("unsupported"),
+        Err(_) => l.text("error"),
+    }
+    .log();
+}
+
+/// The experimental reveal rule (the
+/// last "识别幻影坦克" note) beside ours: after it fired, standing within
+/// any of our objects' weapon reach + 2 for `VERA_FIRE_STILL` frames;
+/// standing within `VERA_BLD_CELLS` of a building of ours for
+/// `VERA_BLD_STILL` frames; both stretched by the same jitter.
+const VERA_FIRE_STILL: i32 = 45;
+const VERA_BLD_STILL: i32 = 120;
+const VERA_BLD_CELLS: i64 = 12;
+
+/// cap4 item 3 (the delays are the model's): when something
+/// gives a disguised enemy away, the reveal as D1 candidates: at once,
+/// the rule's delay (`sel`), the vera20k trial rule's delay, never. n the
+/// disguised enemies hidden now, val its cost, bud frames since its last
+/// shot at us (-1 none), pri the cause (0 fire, 1 still, 2 detector, 3
+/// near and known), eta the delay, def the distance to our nearest
+/// building, en how far it stands inside (+) or outside (-) our nearest
+/// object's weapon reach + 2. Text line `SC disg cand`.
+#[allow(clippy::too_many_arguments)]
+fn reveal_cands(s: usize, world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32, why: usize, at: i32, still_since: i32, masked: bool, hidden: i32) {
+    if cfg!(feature = "play") {
+        return;
+    }
+    use crate::botlog::{Act, Fam, Reject};
+    let bld_d = world.own_bld[..world.own_bld_len].iter().map(|b| crate::util::dist(b.cell, cell)).min().unwrap_or(-1);
+    // Inside our reach + 2: the best margin over our armed objects.
+    let mut margin = i64::MIN;
+    for u in world.own_units() {
+        if u.hits == 0 || u.carried {
+            continue;
+        }
+        let r = i64::from(crate::squad::target::stats(u.ty).range10) / 10 + 2;
+        margin = margin.max(r - crate::util::dist(u.cell, cell));
+    }
+    for b in &world.own_bld[..world.own_bld_len] {
+        if !b.defense {
+            continue;
+        }
+        let r = i64::from(crate::squad::target::stats(b.ty).range10) / 10 + 2;
+        margin = margin.max(r - crate::util::dist(b.cell, cell));
+    }
+    charge(COST_STEP * 6 * (world.own_len + world.own_bld_len) as i64);
+    let fired = fired_since(h, world.me, frame - 900).map_or(-1, |f| i64::from(frame - f));
+    let still = if still_since > 0 { frame - still_since } else { 0 };
+    // The trial rule's moment (still frames counted from now when not yet).
+    let vera = if fired >= 0 && margin >= 0 {
+        Some(jitter(h, VERA_FIRE_STILL) - still)
+    } else if bld_d >= 0 && bld_d <= VERA_BLD_CELLS {
+        Some(jitter(h, VERA_BLD_STILL) - still)
+    } else {
+        None
+    };
+    let rule = i64::from((at - frame).max(0));
+    let value = i64::from(crate::util::type_info(ty).cost);
+    let mut c = [Choice::new(Fam::Disguise, Act::Go); 4];
+    let etas = [0i64, rule, vera.map_or(-1, |d| i64::from(d.max(0))), -1];
+    for (i, x) in c.iter_mut().enumerate() {
+        x.act = if i == 3 { Act::Hold } else { Act::Go };
+        x.eta = etas[i];
+        x.net = if etas[i] >= 0 { -etas[i] } else { -100_000 };
+        x.n = i64::from(hidden);
+        x.val = value;
+        x.bud = fired;
+        x.pri = why as i64;
+        x.def = bld_d;
+        x.en = if margin == i64::MIN { -999 } else { margin };
+        x.sel = i == 1;
+        x.rej = if i == 2 && vera.is_none() { Reject::Prereq } else { Reject::Timing };
+    }
+    crate::engage_log::choice(s, frame, cell, rule, &c);
+    Line::new()
+        .text("SC disg cand f=")
+        .num(i64::from(frame))
+        .kv("h", h)
+        .kv("why", why as i64)
+        .kv("masked", i64::from(masked))
+        .kv("rule", rule)
+        .kv("vera", vera.map_or(-1, |d| i64::from(d.max(0))))
+        .kv("fired", fired)
+        .kv("still", i64::from(still))
+        .kv("bld_d", bld_d)
+        .kv("reach_m", if margin == i64::MIN { -999 } else { margin })
         .log();
 }

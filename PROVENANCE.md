@@ -140,3 +140,5 @@
 | `fasttrack/src/operations/bunker.rs` | statecraft-draft `59a2545`:`src/operations/bunker.rs` | 驻军归属与禁卖 |
 | `fasttrack/src/operations/claim.rs` | statecraft-draft `59a2545`:`src/operations/claim.rs` | 驻军归属与禁卖 |
 | `fasttrack/src/production.rs` | statecraft-draft `59a2545`:`src/production.rs` | 驻军归属与禁卖 |
+| `fasttrack/src/lib.rs` | statecraft-draft `6561cf6`:`src/lib.rs` | 幻影识破候选 |
+| `fasttrack/src/perception/disguise.rs` | statecraft-draft `6561cf6`:`src/perception/disguise.rs` | 幻影识破候选 |

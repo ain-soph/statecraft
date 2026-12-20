@@ -174,6 +174,12 @@ pub(crate) fn seat_phase(s: usize, frame: i32) -> i32 {
     (frame + 4 * s as i32 + seats().shift).rem_euclid(p().think_frames.max(6))
 }
 
+/// cap4: the seat index playing house `house` (0 when none).
+pub(crate) fn seat_of_house(house: i64) -> usize {
+    let ss = seats();
+    ss.list[..ss.len].iter().position(|x| x.house == house).unwrap_or(0)
+}
+
 fn seats() -> &'static mut Seats {
     // SAFETY: single-threaded; one export call at a time, and no function
     // holds this reference across a call that takes it again.
