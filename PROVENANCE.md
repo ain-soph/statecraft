@@ -80,3 +80,4 @@
 | `fasttrack/src/operations/harass.rs` | statecraft-draft `ce50636`:`src/operations/harass.rs` | 原样 |
 | `fasttrack/src/operations/home_defense.rs` | statecraft-draft `ce50636`:`src/operations/home_defense.rs` | 原样 |
 | `fasttrack/src/operations/infiltrate.rs` | statecraft-draft `ce50636`:`src/operations/infiltrate.rs` | 原样 |
+| `fasttrack/src/operations/ivan.rs` | statecraft-draft `ce50636`:`src/operations/ivan.rs` | 原样 |
