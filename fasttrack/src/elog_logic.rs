@@ -92,9 +92,11 @@ impl Grid {
     /// Marks every block within `reach` cells of cell (x, y).
     pub fn mark_square(&mut self, x: i64, y: i64, reach: i64) {
         let Some((x0, x1, y0, y1)) = Self::span(x, y, reach) else { return };
-        for row in &mut self.rows[y0..=y1] {
-            for w in x0 / 64..=x1 / 64 {
-                row[w] |= Self::mask(w, x0, x1);
+        // Every row covers the same horizontal interval.
+        for w in x0 / 64..=x1 / 64 {
+            let bits = Self::mask(w, x0, x1);
+            for row in &mut self.rows[y0..=y1] {
+                row[w] |= bits;
             }
         }
         self.touch(y0, y1);
@@ -358,6 +360,21 @@ mod tests {
         assert!(g.any_near(55, 45, 5));
         g.clear();
         assert!(!g.any_near(55, 50, 5) && !g.has(60, 50));
+    }
+
+    #[test]
+    fn square_union_matches_block_distance() {
+        let mut g = Grid::EMPTY;
+        let marks = [(75i64, 92i64, 7i64), (125, 86, 8), (0, 0, 3), (511, 511, 10)];
+        for (x, y, r) in marks { g.mark_square(x, y, r); }
+        for x in 0i64..256 {
+            for y in 0i64..256 {
+                let hit = marks.iter().any(|&(a, b, r)| {
+                    (x - a / 2).abs().max((y - b / 2).abs()) <= (r + 1) / 2
+                });
+                assert_eq!(g.has(2 * x, 2 * y), hit);
+            }
+        }
     }
 
     #[test]
