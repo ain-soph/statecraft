@@ -12,6 +12,8 @@ pub mod econ_e;
 pub mod prod_logic;
 #[path = "../../src/production/ledger.rs"]
 pub mod ledger;
+#[path = "../../src/operations/publication.rs"]
+pub mod publication;
 
 #[path = "../../src/squad/logic.rs"]
 pub mod squad_logic;

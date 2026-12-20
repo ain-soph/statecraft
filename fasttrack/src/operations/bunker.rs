@@ -507,8 +507,9 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
     }
     let queued = t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor;
     for p in &mut st.posts[..st.n] { p.queued &= queued; }
-    reconcile_reactors(st, frame);
-    fill(st, ops, world, prod, frame);
+    let vats = missions[..nv].iter().filter(|m| post_logic::vats_open(core::slice::from_ref(*m))).count();
+    reconcile_reactors(st, frame, prod, vats);
+    fill(st, ops, world, prod, frame, vats);
     #[cfg(not(feature = "play"))]
     reactor_cands(st, frame);
     decide(st, ops, world, prod, frame);
@@ -700,13 +701,16 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, fra
 /// crews waiting for a reactor move into standing
 /// reactors with open places (with or without the vats), before `fill`
 /// claims or asks for anyone; reactor posts with no reactor and nobody waiting are dropped.
-fn reconcile_reactors(st: &mut State, frame: i32) {
+fn reconcile_reactors(st: &mut State, frame: i32, prod: &Prod, vats: usize) {
     let mut view = [(false, 0usize); MAX_POSTS];
     let mut at = [0usize; MAX_POSTS];
     let mut n = 0;
     for (k, p) in st.posts[..st.n].iter().enumerate() {
         if p.kind == REACTOR {
-            view[n] = (p.bunker != 0, p.crew_n);
+            let reserved = if p.bunker != 0 {
+                prod.ledger.reserved(OP_POST, p.key, REACTOR, tys().initiate, frame, vats)
+            } else { 0 };
+            view[n] = (p.bunker != 0, p.crew_n + reserved);
             at[n] = k;
             n += 1;
         }
@@ -753,7 +757,7 @@ fn reconcile_reactors(st: &mut State, frame: i32) {
 
 /// Tank bunkers without a tank take one; battle crews are claimed up to
 /// full. Production is asked for what is missing.
-fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
+fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32, vats: usize) {
     let t = tys();
     let waiting = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0);
     if t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor && st.n < MAX_POSTS
@@ -780,7 +784,10 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             _ => (post_logic::crew_want(p.kind, crew_n, p.crew_n, p.bunker != 0), false),
         };
         let mut have = p.crew_n;
-        while have < want {
+        let reserved = if p.kind == REACTOR {
+            prod.ledger.reserved(OP_POST, p.key, p.kind, crew_ty, frame, vats)
+        } else { 0 };
+        while have < want.saturating_sub(reserved) {
             // Nearest takeable unit of the best rank in the bunker's area.
             let mut best = (true, usize::MAX, i64::MAX, usize::MAX);
             for (k, e) in ops.roster[..ops.len].iter().enumerate() {
@@ -859,7 +866,9 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let ty = if p.kind == TANK { t.fill[0] } else { crew_ty };
         let target = if p.queued { crew_n } else { want };
         let missing = target.saturating_sub(have) as i32;
-        let n = post_logic::dedicated(p.kind, missing, st.cloning);
+        let n = if p.kind == REACTOR && vats > 0 {
+            (missing + vats as i32) / (1 + vats as i32)
+        } else { post_logic::dedicated(p.kind, missing, st.cloning) };
         let refresh = ty != 0 && (frame >= p.next_ask || n != p.last_missing);
         if refresh {
             prod.ledger.refresh(OP_POST, p.key, p.kind, ty, n, ASK_PRIORITY, frame);
@@ -874,7 +883,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             line.text("SC post rask f=").num(i64::from(frame)).text(" ask")
                 .kv("site", p.key).kv("have", have as i64).kv("target", target as i64)
                 .kv("missing", missing.into()).kv("train", n.into())
-                .kv("cloning", st.cloning.into()).kv("refresh", refresh.into());
+                .kv("cloning", st.cloning.into()).kv("refresh", refresh.into()).kv("reserved", reserved as i64);
             st.rlog(&line);
         }
     }

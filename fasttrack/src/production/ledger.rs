@@ -33,7 +33,7 @@ pub struct Birth {
     pub ty: i64,
     pub cell: i64,
     pub clone: bool,
-    pub vat: i64,
+    pub vats: [i64; 4],
     pub attempts: u8,
     #[cfg(not(feature = "play"))]
     pub visible: i32,
@@ -47,7 +47,7 @@ impl Birth {
         ty: 0,
         cell: 0,
         clone: false,
-        vat: 0,
+        vats: [0; 4],
         attempts: 0,
         #[cfg(not(feature = "play"))]
         visible: -1,
@@ -294,7 +294,7 @@ impl Ledger {
                     self.member(m.plan_id, m.owner, m.role, m.ty, frame);
                 }
                 self.births[i].h = 0;
-                let mut paired = false;
+                let mut remaining = b.vats;
                 for c in &mut self.births[..n] {
                     if c.h != 0
                         && c.frame == b.frame
@@ -303,8 +303,9 @@ impl Ledger {
                         && (c.clone || c.producer == 0 || c.producer == b.producer)
                     {
                         // Unknown second exit cannot establish another completion.
-                        if c.clone && !paired {
-                            paired = true;
+                        let source = remaining.iter_mut().find(|v| **v > 0 && **v == c.producer);
+                        if let Some(vat) = source.filter(|_| c.clone) {
+                            *vat = 0;
                             attach(*c, Some(m));
                         } else {
                             attach(Birth { attempts: 2, ..*c }, None);
@@ -312,9 +313,14 @@ impl Ledger {
                         c.h = 0;
                     }
                 }
-                if !paired && m.kind == 2 && b.vat != 0 {
-                    if let Some(slot) = self.twins.iter_mut().find(|slot| slot.is_none()) {
-                        *slot = Some((b.frame, m, b.vat));
+                for vat in remaining.into_iter().filter(|&v| m.kind == 2 && v != 0) {
+                    if let Some(slot) = self
+                        .twins
+                        .iter_mut()
+                        .find(|slot| slot.is_none())
+                        .filter(|_| vat > 0)
+                    {
+                        *slot = Some((b.frame, m, vat));
                     } else {
                         // An untracked primary makes later singleton matches unsafe.
                         self.uncertain_until = self.uncertain_until.max(b.frame + 150);
@@ -345,7 +351,7 @@ impl Ledger {
     }
 
     /// Only one primary and one new unit may qualify per type and vat.
-    /// A barracks callback cannot identify which of two standing vats cloned it.
+    /// Each vat can contribute at most one companion to this completion.
     pub fn infer_visible(
         &mut self,
         owner: u8,
@@ -431,6 +437,32 @@ impl Ledger {
         };
         a.member_until = frame + 150;
         true
+    }
+
+    /// Recompute from live records, so cancellation, expiry and consumption
+    /// release capacity without a second counter to reconcile.
+    pub fn reserved(
+        &self,
+        owner: u8,
+        site: i64,
+        role: u8,
+        ty: i64,
+        frame: i32,
+        vats: usize,
+    ) -> usize {
+        let belongs =
+            |m: &Mark| m.plan_id != 0 && (m.owner, m.site, m.role, m.ty) == (owner, site, role, ty);
+        let pending = self.marks[..self.used]
+            .iter()
+            .filter(|m| belongs(m))
+            .count();
+        let late = self
+            .twins
+            .iter()
+            .flatten()
+            .filter(|(f, m, _)| belongs(m) && (0..=150).contains(&(frame - f)))
+            .count();
+        pending * (1 + vats) + late.min(vats)
     }
 
     pub fn awaiting(&self, h: i64, ty: i64, frame: i32) -> bool {
@@ -714,7 +746,7 @@ mod tests {
     fn inspect(b: &mut Birth) -> bool {
         b.ty = 11;
         b.cell = 100;
-        b.vat = 99;
+        b.vats[0] = 99;
         b.clone = b.producer == 99;
         true
     }
@@ -874,7 +906,7 @@ mod tests {
             f,
             |e| {
                 inspect(e);
-                e.vat = vat;
+                e.vats[0] = vat;
                 true
             },
             |_, _| None,
@@ -923,6 +955,58 @@ mod tests {
             b.infer_visible(10, 30, [(21, 11, 99)].into_iter(), |_, _| panic!());
             assert_eq!(b.used, 0);
         }
+    }
+
+    #[test]
+    fn reserved_places_follow_orders_and_release_on_cancel_or_timeout() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 1, 30, 0);
+        let places = |b: &Ledger, f| b.reserved(10, 17, 2, 11, f, 3);
+        assert_eq!(places(&b, 1), 0);
+        issue(&mut b, 1, 2);
+        assert_eq!(places(&b, 3), 4);
+        assert_eq!(b.reserved(10, 18, 2, 11, 3, 3), 0);
+        assert_eq!(b.reserved(10, 17, 2, 11, 3, 0), 1);
+        b.observe(2, [0; 4], false, 0, 4);
+        assert_eq!(places(&b, 153), 4);
+        b.observe(2, [0; 4], false, 0, 154);
+        assert_eq!(places(&b, 154), 0);
+        issue(&mut b, 1, 155);
+        b.retain(|_| false);
+        assert_eq!(places(&b, 156), 0);
+        assert_eq!(b.used, 1);
+    }
+
+    #[test]
+    fn mixed_callbacks_one_per_vat_keep_next_order() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 2, 30, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 1, 2);
+        b.birth(21, 7, 30, 42);
+        b.birth(22, 99, 30, 42);
+        let mut hits = Vec::new();
+        b.publish(
+            31,
+            |e| {
+                inspect(e);
+                e.vats = [99, 98, 97, 0];
+                true
+            },
+            |_, _| None,
+            |e, m| hits.push((e.h, m.unwrap().seq)),
+        );
+        assert_eq!(b.reserved(10, 17, 2, 11, 31, 3), 6);
+        b.infer_visible(10, 31, [(23, 11, 98), (24, 11, 99)].into_iter(), |e, m| {
+            hits.push((e.h, m.seq))
+        });
+        assert_eq!(b.reserved(10, 17, 2, 11, 31, 3), 5);
+        assert_eq!(b.reserved(10, 17, 2, 11, 181, 3), 4);
+        b.infer_visible(10, 60, [(25, 11, 97)].into_iter(), |e, m| {
+            hits.push((e.h, m.seq))
+        });
+        assert_eq!(hits, [(21, 1), (22, 1), (23, 1), (25, 1)]);
+        assert_eq!((b.used, b.marks[0].seq), (1, 2));
     }
 
     #[test]

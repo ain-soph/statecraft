@@ -38,6 +38,8 @@ use crate::logic::RepairStep;
 use crate::tactics::{MAX_MEMBERS, Squad, needs_repair};
 use crate::util::dist2;
 
+use crate::production::ledger;
+mod publication;
 mod binding;
 pub use binding::*;
 
@@ -313,7 +315,14 @@ impl Ops {
                 crate::earmark_log::member("drop",e,OP_POOL,4);
             }
         };
-        ledger.publish(world.frame, |b| {
+        let nearby = world.own_units().iter().enumerate().filter_map(|(i, u)| {
+            if !missing_event[i] || u.cell == 0 { return None; }
+            let mut vats = world.own_bld[..world.own_bld_len].iter().filter(|p|
+                p.cell != 0 && dist2(p.cell, u.cell) <= 9 && bunker::is_vat(p.ty));
+            let vat = vats.next()?.handle;
+            vats.next().is_none().then_some((u.handle, u.ty, vat))
+        });
+        publication::sync(ledger, world.frame, OP_POST, |b| {
             let Some((i,u)) = world.own_units().iter().enumerate().find(|(_,u)| u.handle == b.h) else { return false };
             if restored[i] || previous[..known].contains(&b.h) { return false; }
             if self.roster[..self.len].iter().any(|e| e.handle == b.h && e.op != OP_PENDING) { return false; }
@@ -324,9 +333,12 @@ impl Ops {
                 // Missing, lost or foreign producer is not exact evidence.
                 b.producer = 0;
             }
-            let mut vats = world.own_bld[..world.own_bld_len].iter().filter(|p| bunker::is_vat(p.ty));
-            b.vat = vats.next().map_or(0, |p| p.handle);
-            if vats.next().is_some() { b.vat = -1; }
+            b.vats = [0; 4];
+            for (j, vat) in world.own_bld[..world.own_bld_len].iter()
+                .filter(|p| bunker::is_vat(p.ty)).enumerate() {
+                if j == b.vats.len() { b.vats = [-1, 0, 0, 0]; break; }
+                b.vats[j] = vat.handle;
+            }
             b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
                 (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
             true
@@ -334,15 +346,7 @@ impl Ops {
             if exit == 0 || dist2(exit, cell) > 36 { return None; }
             let zone = bunker::zone_near(exit);
             (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
-        }, &mut attach);
-        let nearby = world.own_units().iter().enumerate().filter_map(|(i, u)| {
-            if !missing_event[i] || u.cell == 0 { return None; }
-            let mut vats = world.own_bld[..world.own_bld_len].iter().filter(|p|
-                p.cell != 0 && dist2(p.cell, u.cell) <= 9 && bunker::is_vat(p.ty));
-            let vat = vats.next()?.handle;
-            vats.next().is_none().then_some((u.handle, u.ty, vat))
-        });
-        ledger.infer_visible(OP_POST, world.frame, nearby, |b, m| attach(b, Some(m)));
+        }, nearby, &mut attach);
         #[cfg(not(feature = "play"))]
         prof!("earmark.sync.end");
         #[cfg(not(feature = "play"))]
