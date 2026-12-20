@@ -15,7 +15,7 @@ pub fn begin_frame(_seats: usize, _frame: i32) {}
 
 pub fn sensing(_s: usize) {}
 
-pub fn lost(_op: u8, _handle: i64, _value: i32) {}
+pub fn lost(_seat: usize, _op: u8, _handle: i64, _value: i32) {}
 
 pub fn killed(_op: usize, _value: i64) {}
 

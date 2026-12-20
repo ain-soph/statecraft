@@ -248,6 +248,9 @@ fn claimable(ops: &Ops, e: &crate::operations::Entry) -> bool {
 }
 
 fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
+    if op == OP_POOL && ops.detached.entries().iter().any(|e| e.handle == h && e.purpose == OP_STEAL && e.epoch <= frame) {
+        ops.detached.take(h);
+    }
     if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
         if op == OP_POOL {
             e.finish(OP_STEAL, ops.now, frame);
@@ -357,11 +360,11 @@ fn drop_point(d: &crate::squad::logic::Danger, from: i64, target: i64) -> (i64, 
 
 /// Production asks (lib.rs phase 21, every 900 frames): riders (a spy
 /// while one can be built, else an engineer) and an IFV for each.
-pub fn asks(prod: &mut Prod, world: &WorldView, frame: i32) {
+pub fn asks(prod: &mut Prod, ops: &Ops, world: &WorldView, frame: i32) {
     if fv() == 0 || world.home == 0 || frame < ASK_FROM || world.enemy_buildings().is_empty() || !production::buildable(prod, fv()) {
         return;
     }
-    let riders = world.own_units().iter().filter(|u| is_rider(u.ty)).count() as i32;
+    let riders = world.own_units().iter().filter(|u| is_rider(u.ty)).count() as i32 + ops.absent(world, OP_STEAL, is_rider);
     let need = (WANT_RIDERS - riders).max(0);
     if need > 0 {
         let spy = types()[1];
@@ -377,7 +380,7 @@ pub fn asks(prod: &mut Prod, world: &WorldView, frame: i32) {
     let ifvs = world.own_units().iter().filter(|u| u.ty == fv()).count() as i32;
     let more = (riders + need - ifvs).clamp(0, MAX_RAIDS as i32);
     if more > 0 {
-        production::ask(prod, fv(), more, 5, OP_STEAL, frame);
+        prod.ledger.refresh(OP_STEAL, 0, 2, fv(), more, 5, frame);
     }
 }
 
@@ -421,7 +424,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
                 break;
             }
             // ft/k-crew K-02: a repair IFV's engineer is not a raider.
-            if super::mend::reserved(world.me, h) {
+            if super::mend::reserved(world.me, h) || ops.detached.entries().iter().any(|e| e.handle == h && e.purpose != OP_STEAL) {
                 continue;
             }
             charge(COST_GET * 2);

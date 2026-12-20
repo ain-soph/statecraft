@@ -1662,7 +1662,7 @@ pub fn asks(s: usize, prod: &mut Prod, world: &WorldView, frame: i32) {
         let have_ships = world.own_units().iter().filter(|u| kind_of(u.ty).is_some_and(ship_kind)).count() as i32;
         if let Some(k) = [TY_AEGIS, TY_HYD].into_iter().find(|&k| production::buildable(prod, ty(k))) {
             if have_ships < 2 {
-                production::ask(prod, ty(k), 2 - have_ships, 15, OP_AA, frame);
+                prod.ledger.refresh(OP_AA, 0, 2, ty(k), 2 - have_ships, 15, frame);
                 st.asked += 1;
             }
         }

@@ -1291,7 +1291,7 @@ impl Prod {
 /// share); the ask holds for 900 frames unless renewed.
 #[allow(dead_code)]
 pub fn ask(prod: &mut Prod, ty: i64, count: i32, priority: i32, op: u8, frame: i32) {
-    prod.ledger.refresh(op, 0, 0, ty, count, priority, frame);
+    prod.ledger.refresh(op, 0, 1, ty, count, priority, frame);
 }
 
 /// Suppresses unsubmitted requests, keeping accepted assignments intact;
@@ -1410,7 +1410,7 @@ fn select_vehicle_factory(me: House, peer: i64, target: i64) -> bool {
 }
 
 fn read_factories(prod: &mut Prod, me: House, s: usize, frame: i32, world: &WorldView) {
-    prod.ledger.retain(|a| a.until > frame);
+    prod.ledger.expire(frame);
     for k in 0..KINDS {
         let mut valid = true;
         for j in 0..4 {
@@ -1423,7 +1423,9 @@ fn read_factories(prod: &mut Prod, me: House, s: usize, frame: i32, world: &Worl
                 world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == prod.j_primary_set).map_or(0, |b| b.handle)
             } else { 0 };
             spend::revalidate(s, k, prod.fq[k][0]);
-            prod.ledger.observe(k as u8, prod.fq[k], spend::paused(s, k, prod.fq[k][0]), factory, frame);
+            let paused = spend::paused(s, k, prod.fq[k][0])
+                || k == K_VEHICLE as usize && crate::operations::forward_build::held(me.0, prod.fq[k][0]);
+            prod.ledger.observe(k as u8, prod.fq[k], paused, factory, frame);
         }
     }
     charge(COST_GET * 24);
@@ -5141,7 +5143,7 @@ fn squad_asks(prod: &mut Prod, world: &WorldView, frame: i32) {
             if can(prod, fv) {
                 let m = (have(snipe) + n - have(fv)).max(0);
                 if m > 0 {
-                    ask(prod, fv, m, pr, OP_SNIPER, frame);
+                    prod.ledger.refresh(OP_SNIPER, 0, 2, fv, m, pr, frame);
                 }
             }
         }

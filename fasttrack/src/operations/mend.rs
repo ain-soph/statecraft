@@ -233,7 +233,7 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
         let n = Find::objects().owned_by(House(world.me)).of_type(TypeRef(ty)).page(&mut page, 0).map_or(0, |r| r.0);
         charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
         for &h in &page[..n] {
-            if st.n >= want || st.medics[..st.n].iter().any(|m| m.eng == h) || !may_board(h) {
+            if st.n >= want || ops.detached.entries().iter().any(|e| e.handle == h && e.purpose != OP_MEND) || st.medics[..st.n].iter().any(|m| m.eng == h) || !may_board(h) {
                 continue;
             }
             charge(COST_GET * 3);

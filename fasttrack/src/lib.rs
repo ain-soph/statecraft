@@ -659,10 +659,10 @@ fn tick() {
             if frame % 900 < think {
                 // ft/i-special: the special operations' asks.
                 if crate::breaker::admit(100_000) {
-                    operations::ivan::asks(&mut seat.prod, &seat.world, frame);
+                    operations::ivan::asks(&mut seat.prod, &seat.ops, &seat.world, frame);
                 }
                 if crate::breaker::admit(100_000) {
-                    operations::infiltrate::asks(&mut seat.prod, &seat.world, frame);
+                    operations::infiltrate::asks(&mut seat.prod, &seat.ops, &seat.world, frame);
                 }
             }
         } else if phase == 27 && seat.prod.on && seat.world.sensed {
@@ -844,7 +844,7 @@ fn tactics_late(seat: &mut Seat, s: usize, me: House, frame: i32) {
         operations::infiltrate::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
     }
     if crate::breaker::admit(100_000) {
-        operations::forward_build::tactics(&mut seat.prod, &seat.world, frame);
+        operations::forward_build::tactics(&mut seat.prod, &mut seat.ops, &seat.world, frame);
     }
     if crate::breaker::urgent(50_000) {
         operations::mend::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
@@ -1199,7 +1199,10 @@ fn on_killed(r: &EventRecord) {
     let cost = victim.map_or(0, |v| i64::from(type_info(v.ty).cost));
     let g = seats();
     let mut known = true;
-    for seat in g.list[..g.len].iter_mut() {
+    for (s, seat) in g.list[..g.len].iter_mut().enumerate() {
+        if victim.is_none_or(|v| v.owner == seat.house) {
+            seat.ops.killed_member(r.subject, s);
+        }
         known &= logic::account_kill(&mut seat.world.types, seat.house, victim, killer, cost);
     }
     if !known {

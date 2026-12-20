@@ -139,6 +139,7 @@ impl OpState {
 
 pub struct Ops {
     pub roster: [Entry; MAX_OWN],
+    detached: Detached<MAX_OWN>,
     pub len: usize,
     pub ops: [OpState; OPS],
     pub lost_units: i64,
@@ -164,6 +165,7 @@ pub fn members_buf() -> &'static mut [u16; MAX_MEMBERS] {
 impl Ops {
     pub const EMPTY: Self = Self {
         roster: [ENTRY_EMPTY; MAX_OWN],
+        detached: Detached::EMPTY,
         len: 0,
         ops: [OpState::EMPTY; OPS],
         lost_units: 0,
@@ -178,6 +180,8 @@ impl Ops {
     /// operation, adds new combat units to the pool, and credits kills.
     pub fn sync(&mut self, world: &WorldView, ledger: &mut crate::production::ledger::Ledger, seat: usize) {
         self.now = world.frame;
+        self.detached.publish(world.frame);
+        let mut restored = [false; MAX_OWN];
         let mut next = [ENTRY_EMPTY; MAX_OWN];
         let mut n = 0;
         let mut r = 0;
@@ -193,12 +197,15 @@ impl Ops {
             let found = k < self.len;
             if found {
                 for dead in r..k {
-                    self.book_loss(dead);
+                    self.missing(dead, seat);
                 }
                 r = k + 1;
             }
             let mut e = if found {
                 self.roster[k]
+            } else if let Some(e) = self.detached.take(u.handle) {
+                restored[i] = true;
+                e
             } else {
                 Entry {
                     handle: u.handle,
@@ -209,6 +216,10 @@ impl Ops {
             if e.op == OP_PENDING { e.op = OP_POOL; }
             e.epoch = world.frame;
             e.return_due(world.frame, 0);
+            if e.op == OP_EXIT && !forward_build::waiting_for_exit(world.me) {
+                e.finish(OP_EXIT, world.frame, world.frame);
+            }
+            e.ty = u.ty;
             e.idx = i as u16;
             e.value = u.value;
             if n < MAX_OWN {
@@ -217,15 +228,20 @@ impl Ops {
             }
         }
         for dead in r..self.len {
-            self.book_loss(dead);
+            self.missing(dead, seat);
         }
         for m in &mut ledger.marks[..ledger.used] {
             if m.factory != 0 && m.exit == 0 {
                 m.exit = world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == m.factory).map_or(0, |b| b.cell);
             }
         }
+        let detached = &mut self.detached;
+        let known = detached.entries().len();
+        let mut previous = [0; MAX_OWN];
+        for (h, e) in previous.iter_mut().zip(detached.entries()) { *h = e.handle; }
         ledger.publish(world.frame, |b| {
-            let Some(u) = world.own_units().iter().find(|u| u.handle == b.h) else { return false };
+            let Some((i,u)) = world.own_units().iter().enumerate().find(|(_,u)| u.handle == b.h) else { return false };
+            if restored[i] || previous[..known].contains(&b.h) { return false; }
             if self.roster[..self.len].iter().any(|e| e.handle == b.h && e.op != OP_PENDING) { return false; }
             b.ty = u.ty;
             b.cell = u.cell;
@@ -238,19 +254,24 @@ impl Ops {
             let zone = bunker::zone_near(exit);
             (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
         }, |b, mark| {
-            let Some(e) = next[..n].iter_mut().find(|e| e.handle == b.h) else { return };
+            let Some(idx) = world.own_units().iter().position(|u| u.handle == b.h) else { return };
+            let u = &world.own[idx];
+            let mut support = Entry { handle: b.h, ty: b.ty, ..ENTRY_EMPTY };
+            let e = if u.support { &mut support }
+                else if let Some(e) = next[..n].iter_mut().find(|e| e.handle == b.h) { e }
+                else { return };
             if e.op == OP_PENDING { e.op = OP_POOL; }
             let Some(m) = mark else {
                 if b.attempts < 2 { e.op = OP_PENDING; }
                 return;
             };
             if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
-            let u = &world.own[e.idx as usize];
             e.publish_birth(m.owner, m.plan_id, m.role, world.frame, || match m.owner {
                 OP_POST => bunker::attach_birth(seat, b.h, b.ty, m.site, m.role, u.zone),
                 OP_AA => air_defense::attach_birth(seat, u, world.frame),
                 _ => true,
             });
+            if u.support && e.plan_id != 0 { detached.store(*e); }
         });
         self.roster = next;
         self.len = n;
@@ -276,13 +297,34 @@ impl Ops {
         }
     }
 
-    fn book_loss(&mut self, k: usize) {
+    /// Visible riders are already counted by production. Count only absent
+    /// members here, including planned riders inside a transport.
+    pub fn absent(&self, world: &WorldView, op: u8, accepts: impl Fn(i64) -> bool) -> i32 {
+        self.detached.entries().iter().filter(|e| e.purpose == op && accepts(e.ty)
+            && !world.own_units().iter().any(|u| u.handle == e.handle)).count() as i32
+    }
+
+    fn missing(&mut self, k: usize, seat: usize) {
         let e = self.roster[k];
+        if e.plan_id == 0 { self.book_loss(e, seat); }
+        else { self.detached.store(e); }
+    }
+
+    pub fn killed_member(&mut self, h: i64, seat: usize) {
+        if let Some(e) = self.detached.take(h) {
+            self.book_loss(e, seat);
+        } else if let Some(e) = self.roster[..self.len].iter_mut().find(|e| e.handle == h) {
+            // Normal loss accounting happens when this handle leaves the roster.
+            e.plan_id = 0;
+        }
+    }
+
+    fn book_loss(&mut self, e: Entry, seat: usize) {
         let op = &mut self.ops[e.op as usize];
         op.losses += i64::from(e.value);
         op.losses_now += i64::from(e.value);
         self.lost_units += 1;
-        crate::engage_log::lost(e.op, e.handle, e.value);
+        crate::engage_log::lost(seat, e.op, e.handle, e.value);
     }
 
     /// Indices into `world.own` of operation `op`'s units that are not
@@ -480,7 +522,7 @@ impl Ops {
             }
             let u = &world.own[e.idx as usize];
             // ft/d-defense: a bunker's unit stays in it.
-            if u.handle != e.handle || u.hp <= 0 || e.op == OP_POST || e.op == OP_PENDING {
+            if u.handle != e.handle || u.hp <= 0 || matches!(e.op, OP_POST | OP_PENDING | OP_EXIT) {
                 continue;
             }
             if e.op == OP_AIR {

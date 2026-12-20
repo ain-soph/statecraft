@@ -300,22 +300,22 @@ fn cells_in(world: &WorldView, frames: i64, speed: i32) -> i64 {
 
 /// Production asks (lib.rs phase 21, every 900 frames with the squad
 /// asks): Ivans to keep, and for the ride an HTK and riders.
-pub fn asks(prod: &mut Prod, world: &WorldView, frame: i32) {
+pub fn asks(prod: &mut Prod, ops: &Ops, world: &WorldView, frame: i32) {
     if ty(TY_IVAN) == 0 || world.home == 0 || world.enemy_buildings().is_empty() {
         return;
     }
-    let have = |t: i64| world.own_units().iter().filter(|u| u.ty == t).count() as i32;
+    let have = |t: i64| world.own_units().iter().filter(|u| u.ty == t).count() as i32 + ops.absent(world, OP_IVAN, |ty| ty == t);
     let n = (WANT_IVANS - have(ty(TY_IVAN))).max(0);
     if n > 0 {
         production::ask(prod, ty(TY_IVAN), n, 10, OP_IVAN, frame);
     }
     if have(ty(TY_IVAN)) > 0 {
         if have(ty(TY_HTK)) == 0 {
-            production::ask(prod, ty(TY_HTK), 1, 5, OP_IVAN, frame);
+            prod.ledger.refresh(OP_IVAN, 0, 2, ty(TY_HTK), 1, 5, frame);
         }
         let riders = (5 - have(ty(TY_E2))).max(0);
         if riders > 0 {
-            production::ask(prod, ty(TY_E2), riders, 5, OP_IVAN, frame);
+            prod.ledger.refresh(OP_IVAN, 0, 3, ty(TY_E2), riders, 5, frame);
         }
     }
 }

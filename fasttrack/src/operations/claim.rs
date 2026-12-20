@@ -156,7 +156,7 @@ fn snap() -> &'static mut Snap {
 pub fn note(ops: &Ops) {
     let s = snap();
     s.n = 0;
-    for e in &ops.roster[..ops.len] {
+    for e in ops.roster[..ops.len].iter().chain(ops.detached.entries()) {
         if s.n < s.units.len() {
             let c = if e.repair_until > ops.now && !bound(e.op) { REPAIR } else if e.plan_id != 0 && !bound(e.op) && e.loan_reason == 0 { SPECIAL } else { class(ops, e.op) };
             s.units[s.n] = (e.handle, c);

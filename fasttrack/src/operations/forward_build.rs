@@ -222,7 +222,7 @@ pub fn plan(prod: &mut Prod, world: &WorldView, frame: i32) {
                     st.unit_held = order(me, &Order::new(Command::SuspendProduction, 0, st.unit_ty, &[]));
                     probe(st, world, frame, "suspend");
                 } else if vf[0] != st.unit_ty {
-                    production::ask(prod, st.unit_ty, 1, 40, crate::operations::OP_STEAL, frame);
+                    production::ask(prod, st.unit_ty, 1, 40, super::OP_EXIT, frame);
                 }
             }
             let fac_ok = st.fac_ty == 0 || (bf[0] == st.fac_ty && bf[2] != 0);
@@ -231,6 +231,7 @@ pub fn plan(prod: &mut Prod, world: &WorldView, frame: i32) {
             // left to production.
             if fac_ok && def_ok || frame - st.since > PREP_MAX {
                 if !st.unit_held {
+                    prod.ledger.retain(|a| a.op != super::OP_EXIT);
                     st.unit_ty = 0;
                 }
                 st.phase = F_READY;
@@ -250,8 +251,18 @@ pub fn plan(prod: &mut Prod, world: &WorldView, frame: i32) {
     }
 }
 
+pub(crate) fn held(house: i64, ty: i64) -> bool {
+    let st = state(house);
+    st.unit_held && st.resumed == 0 && st.unit_ty == ty
+}
+
+pub(super) fn waiting_for_exit(house: i64) -> bool {
+    let st = state(house);
+    st.unit_held && st.unit_out == 0
+}
+
 /// Each tactics pass: the placements after a capture.
-pub fn tactics(prod: &mut Prod, world: &WorldView, frame: i32) {
+pub fn tactics(prod: &mut Prod, ops: &mut super::Ops, world: &WorldView, frame: i32) {
     let st = state(world.me);
     if st.phase != F_PLACE {
         return;
@@ -302,8 +313,17 @@ pub fn tactics(prod: &mut Prod, world: &WorldView, frame: i32) {
                     st.nbefore += 1;
                 }
             }
-            let resumed = st.unit_held && order(me, &Order::queue_production(TypeRef(st.unit_ty)));
-            st.resumed = frame;
+            let resumed = st.unit_held && factory(me, K_VEHICLE as usize)[0] == st.unit_ty
+                && order(me, &Order::queue_production(TypeRef(st.unit_ty)));
+            if resumed {
+                st.resumed = frame;
+                if let Some(m) = prod.ledger.marks[..prod.ledger.used].iter_mut().find(|m| m.kind == K_VEHICLE && !m.gone && m.ty == st.unit_ty) {
+                    m.paused = false;
+                    if primary { m.factory = b.handle; m.exit = b.cell; }
+                }
+            } else if st.unit_held {
+                st.fac = 0;
+            }
             Line::new()
                 .text("SC fwd primary f=")
                 .num(i64::from(frame))
@@ -321,6 +341,9 @@ pub fn tactics(prod: &mut Prod, world: &WorldView, frame: i32) {
     if st.resumed != 0 && st.unit_out == 0 {
         if let Some(u) = world.own_units().iter().find(|u| u.ty == st.unit_ty && !st.units_before[..st.nbefore].contains(&u.handle)) {
             st.unit_out = frame;
+            if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == u.handle) {
+                e.finish(super::OP_EXIT, world.frame, frame);
+            }
             let fwd = world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == st.fac).map_or(0, |b| b.cell);
             Line::new()
                 .text("SC fwd unit f=")
@@ -391,8 +414,9 @@ fn place(st: &mut State, me: House, ty: i64, frame: i32, what: &str) -> bool {
 /// Lets go of the held buildings (production places them as usual).
 fn release(st: &mut State, prod: &mut Prod, world: &WorldView, frame: i32, why: &str) {
     probe(st, world, frame, why);
+    prod.ledger.retain(|a| a.op != super::OP_EXIT);
     prod.hold = [0; 2];
-    if st.unit_held && st.resumed == 0 {
+    if st.unit_held && st.resumed == 0 && factory(House(world.me), K_VEHICLE as usize)[0] == st.unit_ty {
         let _ = order(House(world.me), &Order::queue_production(TypeRef(st.unit_ty)));
     }
     let placed = st.placed;

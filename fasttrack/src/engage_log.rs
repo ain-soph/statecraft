@@ -550,9 +550,7 @@ pub fn sensing(s: usize) {
 }
 
 /// `ops.sync` booked the loss of `handle` (value `value`) to slot `op`.
-pub fn lost(op: u8, handle: i64, value: i32) {
-    // SAFETY: single-threaded module.
-    let seat = unsafe { CURRENT };
+pub fn lost(seat: usize, op: u8, handle: i64, value: i32) {
     let o = usize::from(op);
     if o < OPS {
         let sortie = seat_log(seat).slots[o].id;

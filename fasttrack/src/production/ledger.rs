@@ -51,6 +51,7 @@ impl Birth {
 pub struct Ledger {
     births: [Birth; 128],
     nbirth: usize,
+    twin: Option<(i32, Mark)>,
     rows: [Ask; 64],
     len: usize,
     serial: u32,
@@ -65,6 +66,7 @@ impl Ledger {
     pub const EMPTY: Self = Self {
         births: [Birth::EMPTY; 128],
         nbirth: 0,
+        twin: None,
         rows: [Ask {
             id: 0,
             plan_id: 0,
@@ -105,7 +107,10 @@ impl Ledger {
     };
 
     pub fn birth(&mut self, h: i64, producer: i64, frame: i32, house: i64) {
-        if h == 0 || self.used == 0 || self.births[..self.nbirth].iter().any(|b| b.h == h) {
+        if h == 0
+            || (self.used == 0 && !self.twin.is_some_and(|(f, _)| f == frame))
+            || self.births[..self.nbirth].iter().any(|b| b.h == h)
+        {
             return;
         }
         if self.nbirth == self.births.len() {
@@ -172,6 +177,7 @@ impl Ledger {
         mut attach: impl FnMut(Birth, Option<Mark>),
     ) {
         let n = self.nbirth;
+        let previous = self.twin.take();
         if n == 0 {
             return;
         }
@@ -205,6 +211,9 @@ impl Ledger {
             attach(b, m);
             if let Some(m) = m {
                 self.births[i].h = 0;
+                if m.kind == 2 {
+                    self.twin = Some((b.frame, m));
+                }
                 for c in &mut self.births[..n] {
                     if c.h != 0
                         && c.frame == b.frame
@@ -214,6 +223,7 @@ impl Ledger {
                     {
                         // Unknown second exit cannot establish another completion.
                         if c.clone {
+                            self.twin = None;
                             attach(*c, Some(m));
                         } else {
                             attach(Birth { attempts: 2, ..*c }, None);
@@ -223,10 +233,19 @@ impl Ledger {
                 }
             }
         }
+        // Perception may have missed just the vat exit at the first publication.
+        let mut previous = previous;
         let mut keep = 0;
         for i in 0..n {
             let b = self.births[i];
             if b.clone && b.h != 0 && b.ty != 0 {
+                if let Some((_, m)) =
+                    previous.filter(|(f, m)| *f == b.frame && m.ty == b.ty && m.house == b.house)
+                {
+                    attach(b, Some(m));
+                    previous = None;
+                    continue;
+                }
                 attach(b, None);
             }
             if b.h != 0 && b.attempts < 2 {
@@ -252,6 +271,22 @@ impl Ledger {
             }
         }
         n
+    }
+
+    /// A refresh deadline stops bidding. Only explicit cancellation
+    /// demotes a submitted slot, even if a hold spans several deadlines.
+    pub fn expire(&mut self, frame: i32) {
+        let mut n = 0;
+        for i in 0..self.len {
+            let a = self.rows[i];
+            if a.until > frame || self.marks[..self.used].iter().any(|m| m.ask_id == a.id) {
+                if n != i {
+                    self.rows[n] = a;
+                }
+                n += 1;
+            }
+        }
+        self.len = n;
     }
 
     pub fn retain(&mut self, keep: impl Fn(&Ask) -> bool) -> i32 {
@@ -289,7 +324,7 @@ impl Ledger {
         priority: i32,
         frame: i32,
     ) {
-        self.retain(|a| a.until > frame);
+        self.expire(frame);
         let index = self
             .asks()
             .iter()
@@ -484,6 +519,50 @@ mod tests {
     }
 
     #[test]
+    fn late_vat_sighting_uses_previous_completion() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 1, 30, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 0, 2);
+        b.birth(21, 99, 30, 42);
+        b.birth(22, 7, 30, 42);
+        b.publish(
+            31,
+            |e| e.h == 22 && inspect(e),
+            |_, _| None,
+            |_, m| assert_eq!(m.unwrap().seq, 1),
+        );
+        let mut matched = 0;
+        b.publish(
+            61,
+            inspect,
+            |_, _| None,
+            |e, m| {
+                assert!(e.clone);
+                matched = m.unwrap().seq;
+            },
+        );
+        assert_eq!(matched, 1);
+        assert_eq!((b.used, b.marks[0].seq), (1, 2));
+    }
+
+    #[test]
+    fn held_order_survives_bid_expiry_and_resumes_once() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(17, 0, 1, 11, 1, 30, 0);
+        issue(&mut b, 1, 1);
+        b.observe(2, [11, 85, 0, 0], true, 55, 40);
+        b.expire(1200);
+        b.refresh(17, 0, 1, 11, 1, 30, 1200);
+        assert_eq!(b.asks()[0].count, 0);
+        b.observe(2, [11, 88, 0, 0], false, 56, 1300);
+        assert_eq!(
+            (b.marks[0].seq, b.marks[0].factory, b.marks[0].plan_id),
+            (1, 56, 1)
+        );
+    }
+
+    #[test]
     fn twins_preserve_next_order() {
         let mut b = Ledger::EMPTY;
         b.refresh(10, 100, 1, 11, 1, 30, 0);
@@ -611,8 +690,9 @@ mod tests {
         b.observe(2, [11, 100, 1, 0], false, 16, 1200);
         assert_eq!(b.marks[0].deadline, 1350);
         b.refresh(10, 100, 1, 11, 1, 30, 1201);
-        let id = b.asks()[0].id;
-        issue(&mut b, id, 1202);
+        assert_eq!(b.asks()[0].id, id);
+        assert!(!b.reserve(id, 11, 1202));
+        assert_eq!(b.used, 1);
         b.observe(2, [0; 4], false, 0, 1210);
         b.observe(2, [0; 4], false, 0, 1359);
         assert_eq!(b.asks()[0].count, 0);

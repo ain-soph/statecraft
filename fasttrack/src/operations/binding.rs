@@ -31,7 +31,8 @@ pub const OP_CREW: u8 = 14;
 pub const OP_MEND: u8 = 15;
 /// ft/j-place J-09: the escorted forward yard (`forward_base`).
 pub const OP_FWDBASE: u8 = 16;
-// 17-19 reserved for the J lane.
+/// Held tank awaiting observation at the forward factory exit.
+pub const OP_EXIT: u8 = 17;
 /// ft/d3-anticipate: the second front: home guard units split off to the
 /// stand of a second incoming attack (`anticipate`), fighting as the home
 /// guard does; back to home defense when that front clears.
@@ -41,12 +42,13 @@ pub const OP_AA: u8 = 21;
 pub const OPS: usize = 22;
 pub const OP_NAMES: [&str; OPS] = [
     "pool", "home", "attack", "harass", "emerg", "reserve", "sniper", "push", "naval", "air",
-    "post", "ivan", "steal", "pending", "crew", "mend", "fwdbase", "-", "-", "-", "front", "aa",
+    "post", "ivan", "steal", "pending", "crew", "mend", "fwdbase", "exit", "-", "-", "front", "aa",
 ];
 
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub handle: i64,
+    pub ty: i64,
     /// Index into `world.own` since the last sync.
     pub idx: u16,
     pub op: u8,
@@ -74,6 +76,7 @@ pub struct Entry {
 
 pub(super) const ENTRY_EMPTY: Entry = Entry {
     handle: 0,
+    ty: 0,
     idx: 0,
     op: 0,
     purpose: 0,
@@ -165,6 +168,7 @@ impl Entry {
                 self.op,
                 OP_PENDING
                     | OP_EMERGENCY
+                    | OP_EXIT
                     | OP_AA
                     | OP_POST
                     | OP_CREW
@@ -208,9 +212,92 @@ impl Entry {
     }
 }
 
+/// Support units and absent planned members have no usable combat roster index.
+pub struct Detached<const N: usize> {
+    entries: [Entry; N],
+    len: usize,
+}
+
+impl<const N: usize> Detached<N> {
+    pub const EMPTY: Self = Self {
+        entries: [ENTRY_EMPTY; N],
+        len: 0,
+    };
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries[..self.len]
+    }
+
+    pub fn get_mut(&mut self, h: i64) -> Option<&mut Entry> {
+        self.entries[..self.len].iter_mut().find(|e| e.handle == h)
+    }
+
+    pub fn store(&mut self, e: Entry) -> bool {
+        if let Some(old) = self.get_mut(e.handle) {
+            *old = e;
+        } else if self.len < N {
+            self.entries[self.len] = e;
+            self.len += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn take(&mut self, h: i64) -> Option<Entry> {
+        let i = self.entries().iter().position(|e| e.handle == h)?;
+        let e = self.entries[i];
+        self.len -= 1;
+        self.entries[i] = self.entries[self.len];
+        Some(e)
+    }
+
+    pub fn publish(&mut self, frame: i32) {
+        for e in &mut self.entries[..self.len] {
+            e.epoch = frame;
+            e.return_due(frame, 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_task_releases_after_observation() {
+        let mut e = ENTRY_EMPTY;
+        e.publish_birth(OP_EXIT, 11, 1, 60, || true);
+        assert!(!e.transfer(OP_STEAL, 60, 61));
+        assert!(!e.borrow(ALARM, 160, 60, 61));
+        assert!(e.finish(OP_EXIT, 60, 62));
+        assert_eq!((e.op, e.plan_id), (OP_POOL, 0));
+    }
+
+    #[test]
+    fn detached_member_returns_once_and_death_ends_loan() {
+        let mut d = Detached::<2>::EMPTY;
+        let mut e = Entry {
+            handle: 81,
+            ty: 44,
+            ..ENTRY_EMPTY
+        };
+        e.attach(OP_PUSH, 9, 2, 30);
+        assert!(e.borrow(ALARM, 60, 30, 31));
+        assert!(d.store(e) && d.store(e));
+        assert_eq!(d.entries().len(), 1);
+        d.publish(75);
+        let restored = d.take(81).unwrap();
+        assert_eq!(
+            (restored.op, restored.plan_id, restored.role, restored.epoch),
+            (OP_PUSH, 9, 2, 75)
+        );
+        assert!(d.take(81).is_none());
+        assert!(d.store(e));
+        assert_eq!(d.take(81).unwrap().loan_reason, ALARM);
+        d.publish(120);
+        assert!(d.entries().is_empty());
+    }
 
     #[test]
     fn raid_first_visible_snapshot() {
