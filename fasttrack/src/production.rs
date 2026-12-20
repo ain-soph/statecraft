@@ -39,6 +39,7 @@ pub mod spend;
 mod prod_logic;
 mod slot;
 mod reserves;
+pub mod ledger;
 use prod_logic::{QCANDS, SAVE};
 
 use crate::botlog::{Act, Fam};
@@ -792,7 +793,7 @@ fn ore_within(cell: i64, r: i64) -> i64 {
 
 pub use prod_logic::Ask;
 
-const ASKS: usize = 8;
+
 const CANDS: usize = 48;
 
 // One frozen candidate list per construction queue. Retry scoring from
@@ -839,7 +840,6 @@ pub struct Prod {
     placements: [Placement; 2],
     purchases: [(i64, i64, u32); 6],
     purchase_next: crate::commit::Cursor,
-    purchase_frame: i32,
     tech_count: i32,
     sale_next: Option<(i32, crate::commit::Cursor)>,
     pub on: bool,
@@ -910,8 +910,7 @@ pub struct Prod {
     pub money: i64,
     power_out: i64,
     power_drain: i64,
-    ask_serial: u32,
-    asks: [Ask; ASKS],
+    pub ledger: ledger::Ledger,
     expand_site: i64,
     expand_since: i32,
     mcv_handle: i64,
@@ -1090,7 +1089,6 @@ impl Prod {
     }
 }
 
-const ASK_EMPTY: Ask = Ask { id: 0, ty: 0, count: 0, priority: 0, op: 0, until: 0 };
 const CAND_EMPTY: UnitCand = UnitCand { ty: 0, cost: 0, kind: 0, roles: 0, eff: 0 };
 
 impl Prod {
@@ -1117,7 +1115,6 @@ impl Prod {
         placements: [Placement::EMPTY; 2],
         purchases: [(0, 0, 0); 6],
         purchase_next: crate::commit::Cursor { next: 6 },
-        purchase_frame: 0,
         tech_count: 0,
         sale_next: None,
         last_place: 0,
@@ -1155,8 +1152,7 @@ impl Prod {
         money: 0,
         power_out: 0,
         power_drain: 0,
-        ask_serial: 0,
-        asks: [ASK_EMPTY; ASKS],
+        ledger: ledger::Ledger::EMPTY,
         expand_site: 0,
         expand_since: 0,
         mcv_handle: 0,
@@ -1295,38 +1291,13 @@ impl Prod {
 /// share); the ask holds for 900 frames unless renewed.
 #[allow(dead_code)]
 pub fn ask(prod: &mut Prod, ty: i64, count: i32, priority: i32, op: u8, frame: i32) {
-    let slot = prod
-        .asks
-        .iter()
-        .position(|a| a.ty == ty && a.op == op)
-        .or_else(|| prod.asks.iter().position(|a| a.count <= 0 || a.until <= frame));
-    if let Some(i) = slot {
-        let old = prod.asks[i];
-        let id = if old.ty == ty && old.op == op && old.count > 0 && old.until > frame {
-            old.id
-        } else {
-            loop {
-                prod.ask_serial = prod.ask_serial.wrapping_add(1).max(1);
-                if !prod.asks.iter().any(|a| a.id == prod.ask_serial) {
-                    break prod.ask_serial;
-                }
-            }
-        };
-        prod.asks[i] = Ask { id, ty, count, priority, op, until: frame + 900 };
-    }
+    prod.ledger.refresh(op, 0, 0, ty, count, priority, frame);
 }
 
-/// Drops the asks `keep` refuses (their count set to 0, not trained);
+/// Drops requests refused by `keep`, preserving ordinary FIFO slots;
 /// returns how many live ones went.
 pub fn retain_asks(prod: &mut Prod, keep: impl Fn(&Ask) -> bool) -> i32 {
-    let mut n = 0;
-    for a in prod.asks.iter_mut() {
-        if a.count > 0 && !keep(a) {
-            a.count = 0;
-            n += 1;
-        }
-    }
-    n
+    prod.ledger.retain(keep)
 }
 
 const FACTORY_PROPS: [[Prop; 4]; KINDS] = [
@@ -1438,10 +1409,21 @@ fn select_vehicle_factory(me: House, peer: i64, target: i64) -> bool {
     order(me, &Order::new(Command::TogglePrimaryFactory, 0, 0, &pair.map(Techno)))
 }
 
-fn read_factories(prod: &mut Prod, me: House, world: &WorldView) {
+fn read_factories(prod: &mut Prod, me: House, s: usize, frame: i32, world: &WorldView) {
+    prod.ledger.retain(|a| a.until > frame);
     for k in 0..KINDS {
+        let mut valid = true;
         for j in 0..4 {
-            prod.fq[k][j] = get(me, FACTORY_PROPS[k][j]).unwrap_or(0);
+            let value = get(me, FACTORY_PROPS[k][j]);
+            valid &= value.is_ok();
+            prod.fq[k][j] = value.unwrap_or(0);
+        }
+        if valid && k >= K_INFANTRY as usize {
+            let factory = if k == K_VEHICLE as usize && prod.j_primary_set != 0 {
+                world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == prod.j_primary_set).map_or(0, |b| b.handle)
+            } else { 0 };
+            spend::revalidate(s, k, prod.fq[k][0]);
+            prod.ledger.observe(k as u8, prod.fq[k], spend::paused(s, k, prod.fq[k][0]), factory, frame);
         }
     }
     charge(COST_GET * 24);
@@ -2074,7 +2056,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         prod.prof |= 1 << 1;
         prod.next_types = frame + 150;
     }
-    read_factories(prod, me, world);
+    read_factories(prod, me, s, frame, world);
     for (h, f) in prod.heads.iter_mut().zip(&prod.fq) {
         h.observe(f[0]);
     }
@@ -2370,8 +2352,8 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         sinking: sink_frames,
         inf_busy: prod.fq[K_INFANTRY as usize][0] != 0,
         eff: kind_eff(prod),
-        naval_asked: prod.asks.iter().any(|a| a.count > 0 && a.until > frame && class(a.ty).kind == K_NAVAL),
-        air_planned: docked + prod.asks.iter().filter(|a| a.until > frame && class(a.ty).docked).map(|a| a.count.max(0)).sum::<i32>(),
+        naval_asked: prod.ledger.asks().iter().any(|a| a.count > 0 && a.until > frame && class(a.ty).kind == K_NAVAL),
+        air_planned: docked + prod.ledger.asks().iter().filter(|a| a.until > frame && class(a.ty).docked).map(|a| a.count.max(0)).sum::<i32>(),
         air_docked: docked,
         lab_pays: false,
         super_cost: match prod.role_ty[B_SUPER as usize] {
@@ -2838,7 +2820,6 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         &prod_log::Think { bi: &bi, mix: &mix, qs: &qs, picks: &picks, harvesters, committed, income, enemy_army },
         frame,
     );
-    prod.purchase_frame = frame;
     prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
     prod.purchases.fill((0, 0, 0));
     prod.purchase_next = crate::commit::Cursor::EMPTY;
@@ -2863,7 +2844,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         }
         prod.purchases[q] = (ty, cost, c.ask_id);
     }
-    drain(prod, world, me, s);
+    drain(prod, world, me, s, frame);
 
     prof!("pt.orders");
     // W1b: the idle harvesters' orders and the MCVs go on the next two
@@ -2882,7 +2863,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
             harvest_idle(prod, world, exec, frame, s);
         }
         prod.sale_next = Some((world.frame, crate::commit::Cursor::EMPTY));
-        drain(prod, world, me, s);
+        drain(prod, world, me, s, frame);
     }
     if !split {
         // W1c: the MCVs now, the site scan's pages all on this frame (at
@@ -3524,7 +3505,7 @@ fn kind_eff(prod: &Prod) -> [i32; KINDS] {
 
 fn best_ask(prod: &Prod, world: &WorldView, frame: i32, kind: u8) -> Option<Ask> {
     let _ = world;
-    prod.asks
+    prod.ledger.asks()
         .iter()
         .filter(|a| a.count > 0 && a.until > frame && class(a.ty).kind == kind && (prod.cands[..prod.cands_len].iter().any(|c| c.ty == a.ty) || prod.ask_only[..prod.ask_only_len].contains(&a.ty)))
         .max_by_key(|a| a.priority)
@@ -3949,14 +3930,14 @@ fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32,
 
 /// P0 continuation. Freeze selected types and costs before sending any.
 /// No yield between a host result and its accounting.
-pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
-    let frame = prod.purchase_frame;
+pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize, frame: i32) {
     while prod.purchase_next.next < 6 {
         if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
         let q = prod.purchase_next.next - 1;
         let (ty, cost, ask_id) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
+        if kind >= K_INFANTRY && !prod.ledger.reserve(ask_id, ty, frame) { continue; }
         if kind == K_VEHICLE && prod.purchase_factory != 0 && prod.post_primary == 0
             && let Some(home) = crate::operations::bunker::factory_in_zone(world, world.home_zone)
             && select_vehicle_factory(me, home, prod.purchase_factory) {
@@ -3975,6 +3956,7 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
             match kind {
                 K_BUILDING | K_DEFENSE => prod.started[class(ty).role as usize] += 1,
                 _ => {
+                    prod.ledger.commit(me.0, kind, ty, ask_id, frame);
                     prod.units_started[kind as usize] += 1;
                     if kind == K_VEHICLE {
                         prod.spent_vehicles += cost;
@@ -3985,7 +3967,7 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
                         prod.mcv_started += 1;
                         prod.expands += i32::from(prod.next_mcv == MCV_EXPAND);
                         prod.e.early_expands += i32::from(prod.next_mcv == MCV_EXPAND && prod.expand_why == crate::econ_e::WHY_EARLY);
-                    } else if prod_logic::debit(&mut prod.asks, ask_id, ty, frame, submitted) {
+                    } else if ask_id != 0 {
                         prod.asked_started += 1;
                     }
                 }
@@ -4424,7 +4406,7 @@ pub fn mcv_type(prod: &Prod) -> i64 {
 
 /// ft/j-place J-06: a naval ask is open (production wants a naval yard).
 pub fn naval_wanted(prod: &Prod, frame: i32) -> bool {
-    prod.asks.iter().any(|a| a.count > 0 && a.until > frame && class(a.ty).kind == K_NAVAL)
+    prod.ledger.asks().iter().any(|a| a.count > 0 && a.until > frame && class(a.ty).kind == K_NAVAL)
 }
 
 fn footprint_site(prod: &Prod, anchor: i64, radius: i64, most: i32, skip: i32) -> i64 {
@@ -5219,7 +5201,7 @@ fn squad_asks(prod: &mut Prod, world: &WorldView, frame: i32) {
             let n = econ::ask_count(targets, 3000, have(ty), 2, 8);
             log[4] = n;
             if n > 0 {
-                ask(prod, ty, n, econ::ask_bonus(targets, 3000, 10), OP_PUSH, frame);
+                ask(prod, ty, n, econ::ask_bonus(targets, 3000, 10), crate::operations::OP_AIR, frame);
             }
         }
     }

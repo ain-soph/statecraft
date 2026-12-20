@@ -190,3 +190,15 @@ pub fn status(s: usize, frame: i32) {
         .kv("money", h.money)
         .log();
 }
+
+pub(super) fn paused(s: usize, kind: usize, ty: i64) -> bool {
+    ty != 0 && hold(s).paused[kind] == ty
+}
+
+// A stale resume would submit a new order for the former head.
+pub(super) fn revalidate(s: usize, kind: usize, ty: i64) {
+    let h = hold(s);
+    if h.paused[kind] != ty {
+        h.paused[kind] = 0;
+    }
+}

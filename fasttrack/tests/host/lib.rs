@@ -10,6 +10,8 @@ pub mod econ;
 pub mod econ_e;
 #[path = "../../src/production/prod_logic.rs"]
 pub mod prod_logic;
+#[path = "../../src/production/ledger.rs"]
+pub mod ledger;
 
 #[path = "../../src/squad/logic.rs"]
 pub mod squad_logic;

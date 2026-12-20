@@ -435,7 +435,7 @@ fn tick() {
         }
         model::set_seat(s);
         if split && seat.prod.on {
-            production::drain(&mut seat.prod, &seat.world, me, s);
+            production::drain(&mut seat.prod, &seat.world, me, s, frame);
         }
         if split && (16..=23).contains(&phase) && seat.prod.on {
             production::resume_place(&mut seat.prod, &seat.world, me, frame);
