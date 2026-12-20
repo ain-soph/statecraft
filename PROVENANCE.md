@@ -94,3 +94,4 @@
 | `fasttrack/src/production/prod_logic.rs` | statecraft-draft `ce50636`:`src/production/prod_logic.rs` | 原样 |
 | `fasttrack/src/production/spend.rs` | statecraft-draft `ce50636`:`src/production/spend.rs` | 原样 |
 | `fasttrack/src/squad/air.rs` | statecraft-draft `ce50636`:`src/squad/air.rs` | 原样 |
+| `fasttrack/src/squad/air_logic.rs` | statecraft-draft `ce50636`:`src/squad/air_logic.rs` | 原样 |
