@@ -168,6 +168,7 @@ struct Seat {
     types_logged: bool,
     pending_flush: Option<i32>,
     attack_retry: Option<breaker::AttackRetry>,
+    last_plan: i32,
     deadline: breaker::Deadline,
     bombers: squad::reflex::Watch,
     enter_gone_logs: i32,
@@ -188,6 +189,7 @@ impl Seat {
         types_logged: false,
         pending_flush: None,
         attack_retry: None,
+        last_plan: 0,
         deadline: breaker::Deadline::EMPTY,
         bombers: squad::reflex::Watch::EMPTY,
         enter_gone_logs: 0,
@@ -644,7 +646,11 @@ fn tick() {
                 operations::infiltrate::plan(s, &mut seat.ops, &seat.world, frame);
             }
             let planned = measured!("plan", seat.ops.plan(&seat.world, &mut seat.strat, frame));
-            seat.attack_retry = (split && !planned).then_some(breaker::AttackRetry {
+            // Preserve the opening defense and isolated denials. Only
+            // intervene after a full pressure interval without a normal
+            // planning pass. Retries do not clear sustained starvation.
+            if planned { seat.last_plan = frame; }
+            seat.attack_retry = (split && !planned && frame - seat.last_plan >= p().pressure_frames).then_some(breaker::AttackRetry {
                 start: frame, view: seat.world.frame, allocated,
             });
             prof!("p6.plan");
