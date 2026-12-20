@@ -168,6 +168,7 @@ struct Seat {
     types_logged: bool,
     pending_flush: Option<i32>,
     deadline: breaker::Deadline,
+    bombers: squad::reflex::Watch,
     enter_gone_logs: i32,
 }
 
@@ -186,6 +187,7 @@ impl Seat {
         types_logged: false,
         pending_flush: None,
         deadline: breaker::Deadline::EMPTY,
+        bombers: squad::reflex::Watch::EMPTY,
         enter_gone_logs: 0,
     };
 }
@@ -491,6 +493,7 @@ fn tick() {
             if split {
                 if FullMap::sense_read(&mut seat.world, frame, false) {
                     seat.deadline.published = frame;
+                    seat.bombers.publish(&seat.world);
                 }
                 prof!("p0.sense");
             } else {
@@ -504,6 +507,9 @@ fn tick() {
                 }
             }
             nudge_deploy(seat, frame);
+        }
+        if split && seat.bombers.active() {
+            measured!("kite", seat.bombers.step(&seat.world, &mut seat.exec, me, frame));
         }
         if split && seat.world.sensed && seat.deadline.published == frame - 1 {
             // W1c: the perception pass's kills and clusters, from phase 0's

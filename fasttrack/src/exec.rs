@@ -330,59 +330,9 @@ impl Exec {
 
     /// Only the post controller can route orders past the tank reservation.
     pub fn issue_post(&mut self, handle: i64, command: Command, target: i64, frame: i32, force: bool) {
-        if command == Command::Attack && (self.banned(target, frame)
-            || crate::perception::disguise::blocked(target, frame)) {
-            meter().blocked_hit += 1;
-            return;
-        }
+        let Ok(slot) = self.prepare(handle, command, target, frame, force) else { return };
         let command = command as i32;
-        if self.carried.blocks(handle, command) {
-            meter().carried_skipped += 1;
-            return;
-        }
-        // ft/t3-sw: a superweapon gather holds its units (no other order).
-        if crate::superweapons::held(handle, frame) {
-            return;
-        }
-        if !force && self.held(handle, frame) {
-            self.hold_skips += 1;
-            return;
-        }
-        // C-01: an order refused twice for this unit and target is not
-        // sent again (one retry; the F2 smoke re-sent a refused Attack on
-        // a terror drone every 30 frames, 239 times).
-        if target != 0 && self.refused.count(handle, target, command, frame) >= RETRIES + 1 {
-            meter().refuse_skips += 1;
-            return;
-        }
         let memo_command = command + 1;
-        charge(COST_STEP * 4);
-        let slot = self.memo_slot(handle, frame);
-        if let Some(at) = slot {
-            let m = self.current(at);
-            if !force && m.handle == handle
-                && m.command == memo_command
-                && m.target == target
-                && frame - m.frame < p().reissue_frames
-            {
-                meter().skipped_repeats += 1;
-                return;
-            }
-        }
-        // Perception may predate the current attack. Check only orders
-        // that survived the memo and retry guards, including auto-fire.
-        if !force && command == Command::Attack as i32 && target != 0 {
-            let staged = slot.is_some_and(|i| self.staged[i].handle == handle);
-            let mut row = [0i64; 3];
-            let props = [Prop::Mission.0, Prop::Target.0, Prop::TargetInRange.0];
-            charge(50 + 10 * props.len() as i64);
-            if vera20k_sdk::get_many(&[handle], &props, &mut row).is_ok()
-                && crate::logic::keep_attack(staged, row[0] == Mission::Attack as i64, row[1], target, row[2])
-            {
-                meter().skipped_repeats += 1;
-                return;
-            }
-        }
         let bucket = match self.buckets[self.cursor.next..self.used]
             .iter()
             .position(|b| b.command == command && b.target == target && b.len < b.units.len())
@@ -409,6 +359,79 @@ impl Exec {
         if let Some(at) = slot {
             self.staged[at] = Memo { handle, command: memo_command, target, frame };
         }
+    }
+
+    /// Immediate bomber avoidance must not flush another lane's batch.
+    pub fn sidestep(&mut self, me: House, handle: i64, target: i64, frame: i32) -> bool {
+        if self.post_tanks[..self.post_count].contains(&handle) { return false; }
+        let Ok(Some(at)) = self.prepare(handle, Command::Move, target, frame, false) else { return false };
+        if self.staged[at].handle != 0 || !crate::commit::room(4_000) { return false; }
+        let ok = crate::commit::send(me, &Order::new(Command::Move, target, 0, &[Techno(handle)])).is_ok();
+        charge(COST_ORDER + COST_STEP);
+        meter().orders += 1;
+        if ok {
+            self.memo[at] = Memo { handle, command: Command::Move as i32 + 1, target, frame };
+            self.hold(handle, frame + 2);
+        }
+        ok
+    }
+
+    // Ok(None) preserves normal batching when all memo probes are occupied.
+    fn prepare(&mut self, handle: i64, command: Command, target: i64, frame: i32, force: bool) -> core::result::Result<Option<usize>, ()> {
+        if command == Command::Attack && (self.banned(target, frame)
+            || crate::perception::disguise::blocked(target, frame)) {
+            meter().blocked_hit += 1;
+            return Err(());
+        }
+        let command = command as i32;
+        if self.carried.blocks(handle, command) {
+            meter().carried_skipped += 1;
+            return Err(());
+        }
+        // ft/t3-sw: a superweapon gather holds its units (no other order).
+        if crate::superweapons::held(handle, frame) {
+            return Err(());
+        }
+        if !force && self.held(handle, frame) {
+            self.hold_skips += 1;
+            return Err(());
+        }
+        // C-01: an order refused twice for this unit and target is not
+        // sent again (one retry; the F2 smoke re-sent a refused Attack on
+        // a terror drone every 30 frames, 239 times).
+        if target != 0 && self.refused.count(handle, target, command, frame) >= RETRIES + 1 {
+            meter().refuse_skips += 1;
+            return Err(());
+        }
+        let memo_command = command + 1;
+        charge(COST_STEP * 4);
+        let slot = self.memo_slot(handle, frame);
+        if let Some(at) = slot {
+            let m = self.current(at);
+            if !force && m.handle == handle
+                && m.command == memo_command
+                && m.target == target
+                && frame - m.frame < p().reissue_frames
+            {
+                meter().skipped_repeats += 1;
+                return Err(());
+            }
+        }
+        // Perception may predate the current attack. Check only orders
+        // that survived the memo and retry guards, including auto-fire.
+        if !force && command == Command::Attack as i32 && target != 0 {
+            let staged = slot.is_some_and(|i| self.staged[i].handle == handle);
+            let mut row = [0i64; 3];
+            let props = [Prop::Mission.0, Prop::Target.0, Prop::TargetInRange.0];
+            charge(50 + 10 * props.len() as i64);
+            if vera20k_sdk::get_many(&[handle], &props, &mut row).is_ok()
+                && crate::logic::keep_attack(staged, row[0] == Mission::Attack as i64, row[1], target, row[2])
+            {
+                meter().skipped_repeats += 1;
+                return Err(());
+            }
+        }
+        Ok(slot)
     }
 
     /// The target of the last order given to `handle` within the memo

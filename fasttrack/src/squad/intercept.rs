@@ -117,6 +117,10 @@ impl<const N: usize> Air<N> {
         }
     }
 
+    pub fn overhead(&self, x: i64, y: i64) -> Option<usize> {
+        self.find(ZEP, x, y, 2)
+    }
+
     /// A station needs a contact even when the engine handles firing.
     /// Class order matches the reflex pass. Each class uses a reachable
     /// representative, with no scan over aircraft sharing a cell.
@@ -265,4 +269,13 @@ fn station_contact_keeps_ordinary_air_and_prioritizes_specials() {
     assert_eq!(air.contact(10, 10, 2), Some((OTHER, 7)));
     assert_eq!(air.contact(10, 10, 4), Some((ZEP, 3)));
     assert_eq!(air.contact(10, 10, 6), Some((DISK, 5)));
+}
+
+#[test]
+fn overhead_is_inclusive_and_ignores_other_aircraft() {
+    let mut a = Air::<3>::EMPTY;
+    a.add(OTHER, 7, 7, 1);
+    a.add(ZEP, 9, 7, 2);
+    assert_eq!(a.overhead(7, 7), Some(2));
+    assert_eq!(a.overhead(7, 8), None);
 }
