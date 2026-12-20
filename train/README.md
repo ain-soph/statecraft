@@ -3,9 +3,9 @@
 DESIGN v1.1 §2.3"训练与导出包"、§4.4（QAT、导出门）、§4.5（整数规格）；任务 P0-TASKS Q1。Python，**不进 wasm、
 不进引擎**，`crates/core` 不依赖它。
 
-Q1a 留下的 TODO(G0) 已按 G0 定稿（`~/workspace/new-ai/gpu-infer/DECISION.md` v2 §2.4、§3）改完整数 oracle、上界证明和
+Q1a 留下的 TODO(G0) 已按 G0 定稿（`../new-ai/gpu-infer/DECISION.md` v2 §2.4、§3）改完整数 oracle、上界证明和
 T18 金向量（Q1b 第一批）；QAT 侧的整数层（`IntGELU`/`IntSoftmax`/`IntLayerNorm`）和 `compare.py` 还没做，仍标
-`TODO(G0)`。模型包字节布局是草案（`~/workspace/new-ai/gpu-infer/PACKAGE-LAYOUT-draft.md`），等三方内核审阅轮确认。
+`TODO(G0)`。模型包字节布局是草案（`../new-ai/gpu-infer/PACKAGE-LAYOUT-draft.md`），等三方内核审阅轮确认。
 
 ## 结构
 
@@ -38,7 +38,7 @@ uv pip install --python .venv/bin/python torch numpy pytest     # torch 2.15.0 C
 
 ## 在 Surface 上跑（P1 起；本次没有在 Surface 上跑）
 
-Surface 的 venv、包装器和规则见 `~/workspace/new-ai/runs/q0/SURFACE.md`。入口是
+Surface 的 venv、包装器和规则见 `../new-ai/runs/q0/SURFACE.md`。入口是
 `python <仓库>\train\run_train.py --config <配置> [--set key=value ...]`，退出码 0 = 完成、75 = STOP。循环按 `sctrain`
 约定写：从建数据到最终保存在一个 `try/except KeyboardInterrupt` 里；`optimizer.step()` 是节流点，梯度累积时每个
 micro-batch、评估每批都调 `gpu_tick()`；STOP 时有未保存的进度就先存检查点再以 75 退出；重启自动从最新检查点续训，

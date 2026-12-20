@@ -53,7 +53,7 @@ vera20k-sdk.workspace = true
 | `t14/` | `probe-t14` | `probe-t14.wasm` | 分段行军：`[StateCraft] T14Arm=move\|stop\|guard`；苏军 12 个单位集结后按 10 格等待点走向敌方基地，每点持守 300 帧，打出界、提前交战、补发命令的计数和敌情（`enemy_near`）；最后一个等待点在"对方最大射程 + 4 格"之外 | T14 |
 | `r10/` | `probe-r10` | `probe-r10.wasm` | 不认领、不下令：每帧一次 `Health==0` 的 find，数还在地图上的己方/他方；每个 `Killed` 记下到离开地图的帧差，以及跟踪期间每帧读到的 `Health`（`hp0_frames`/`hp_pos_frames`） | R10 |
 
-T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `~/workspace/new-ai/runs/p0/w5/make_probe_map.py` 写进地图副本，
+T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `../new-ai/runs/p0/w5/make_probe_map.py` 写进地图副本，
 例如 `make_probe_map.py XMP03T4.MAP T12-crush-ally-XMP03T4.MAP T12Item=crush T12Targets=ally`）：
 
 | 项 | 国家 | 地图/队伍 | 至少帧数 | 说明 |
@@ -70,7 +70,7 @@ T12 各项要的局面（X8 照此开局；`[StateCraft]` 段用 `~/workspace/ne
 R10 两局：XMP08T2 `--computers 2 --difficulty vera,hard` 18,000 帧；XMP03T4 `--computers 4 --difficulty vera,hard,hard,hard`
 （四家各自为战，不加 `--teams`）18,000 帧。
 
-### V8 读法（每个探针；取自 `~/workspace/new-ai/runs/p0/w5/REVIEW.md` 第 2、3 节）
+### V8 读法（每个探针；取自 `../new-ai/runs/p0/w5/REVIEW.md` 第 2、3 节）
 
 只看 `KIT done` 之后的行；`KIT` 阶段的 `REFUSED`（cmd 9 QueueFull、cmd 27 CannotPlace）是造兵噪声。出现 `KIT timeout`
 就是开局没展开好，这一局不判，记"未到下令步骤"。命令 7 被拒、伊文对己方 Attack 被丢、对盟友/己方 Attack 被丢，都是
@@ -126,11 +126,11 @@ dt<750 时不变、dt>750 后下降，才算"罩住时打不动"；dt<750 期间
 
 ### SHA256SUMS（P0 编排者 2026-12-14 定）
 
-W2/W3/W4/W5 的产物建到共用 Bots 目录 `$B=~/workspace/new-ai/bots`（`OUT=$B scripts/build-wasm.sh -p <包>`，或先建到
+W2/W3/W4/W5 的产物建到共用 Bots 目录 `$B=../new-ai/bots`（`OUT=$B scripts/build-wasm.sh -p <包>`，或先建到
 `out/` 再拷）。**每个产物在 `$B/SHA256SUMS` 里只占一行**；重建时**原地替换**自己那一行（位置不动），新产物的行加在末尾，
 **不追加重复行**，不重排别人的行（`scripts/wasm-install.py` 就是这样写的）。历史版本靠两处保留：各批次启动时冻结的
 `$R/<批>/bots/`（带自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `runs/p0/w3/fix/bots-pre-fix/`、
-`runs/p0/w5/fix/bots-pre-fix/`）。旧 sha 写进对应任务的 checkpoint。冒烟命令和结果在 `~/workspace/new-ai/runs/p0/w2/`、
+`runs/p0/w5/fix/bots-pre-fix/`）。旧 sha 写进对应任务的 checkpoint。冒烟命令和结果在 `../new-ai/runs/p0/w2/`、
 `w3/`、`w4/`、`w5/`（W5 审稿修复：`w5/fix/`）。
 
 ## probe-defense（REPORT2 第 3 节：固定防御“主动集火”）
@@ -139,7 +139,7 @@ W2/W3/W4/W5 的产物建到共用 Bots 目录 `$B=~/workspace/new-ai/bots`（`OU
 | --- | --- | --- | --- | --- |
 | `defense/` | `probe-defense` | `probe-defense.wasm` | 两个座位跑同一个文件，房屋序号 1 守、2 攻。`[StateCraft] DefCase=prism\|aa\|para\|edge`、`DefArm=auto\|order`（其余键见 `src/lib.rs` 开头）。`auto` 臂塔自己索敌（对照），`order` 臂 bot 对塔下 `Attack`(3)/`ForceAttackCell`(21)（实验）。只打原始行 `DEF case= arm= role= ev=`，`DefEnd` 帧打 `summary*` 行 | 主动集火探针 |
 
-四个案例（地图副本由 `~/workspace/new-ai/runs/defprobe/mkmaps.sh` 生成，冒烟命令 `runs/defprobe/run.zsh`）：
+四个案例（地图副本由 `../new-ai/runs/defprobe/mkmaps.sh` 生成，冒烟命令 `runs/defprobe/run.zsh`）：
 
 | 案例 | 地图 / 国家（守,攻） | 帧数 | 局面 |
 | --- | --- | --- | --- |

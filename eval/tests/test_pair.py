@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import pair  # noqa: E402
 
-FOLD6337 = os.path.expanduser('~/workspace/pr-queue-20261213/fold6337/runs/pair')
+FOLD6337 = os.environ.get('FOLD6337', 'fold6337/runs/pair')
 
 def load(path):
     with open(path) as f:

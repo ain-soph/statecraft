@@ -1,5 +1,5 @@
 """Checkpoints, throttle points and STOP handling with the Surface `sctrain` conventions
-(~/workspace/new-ai/runs/q0/SURFACE.md §2).
+(../new-ai/runs/q0/SURFACE.md §2).
 
 On the Surface the job wrapper puts `bin\\pycaps` on PYTHONPATH, so `import sctrain` gets the real helpers (C: floor,
 STOP-safe saves, GPU duty cycle). Anywhere else (Studio, tests) this module falls back to local equivalents with the

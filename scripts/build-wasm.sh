@@ -6,7 +6,7 @@
 # probe-empty.wasm, ...).
 #
 # Usage: scripts/build-wasm.sh [cargo build selection, default --workspace]
-#   OUT=$HOME/workspace/new-ai/bots scripts/build-wasm.sh -p probe-empty
+#   OUT=../new-ai/bots scripts/build-wasm.sh -p probe-empty
 set -eu
 cd "$(dirname "$0")/.."
 OUT=${OUT:-out}

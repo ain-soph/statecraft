@@ -1,7 +1,7 @@
 # AGENTS.md：在 statecraft 仓库里工作的规则（所有 agent 必读）
 
-本仓库是新 AI（仍叫 StateCraft）的正式实现。设计依据 `~/workspace/new-ai/DESIGN.md`（v1.0），P0 任务表
-`~/workspace/new-ai/P0-TASKS.md`。旧仓库 `~/workspace/statecraft-draft` 只是开发初稿，只读。
+本仓库是新 AI（仍叫 StateCraft）的正式实现。设计依据 `../new-ai/DESIGN.md`（v1.0），P0 任务表
+`../new-ai/P0-TASKS.md`。旧仓库 `../statecraft-draft` 只是开发初稿，只读。
 
 ## 1. 构建和测试
 
@@ -20,7 +20,7 @@
 - `.cargo/config.toml` 不设默认 target：`cargo test` 跑宿主，wasm 构建要写 `--target wasm32-unknown-unknown`。
   它给 wasm32 加的 `target-cpu=mvp` 和特性表照 RFC 0001 §3，不要改。
   - **唯一例外**：同一组 rustflags 里的两个链接参数 `-C link-arg=--compress-relocations -C link-arg=--strip-debug`
-    （P0 编排者 2026-12-14 批准，依据 `~/workspace/new-ai/runs/p0/w3/REVIEW.md` S10，W3 修复提交加入）。
+    （P0 编排者 2026-12-14 批准，依据 `../new-ai/runs/p0/w3/REVIEW.md` S10，W3 修复提交加入）。
     原因：rustc 预编译的 wasm32 `core` 把 `call_indirect` 的表下标写成可重定位的 5 字节填充 LEB，wasm-ld 默认原样保留，
     引擎加载器拒载（"zero byte expected"）；opt-level 1 下只要有数组下标，越界 panic 的格式化路径就会把它带进来。
     压缩重定位把这些 LEB 改成最短编码（必须配 `--strip-debug`，否则链接器报错）。只是链接参数，不动特性表，
@@ -32,7 +32,7 @@
 - **SHA256SUMS 规则**（P0 编排者 2026-12-14 定，W5 审稿第 4 节）：每个产物在 `SHA256SUMS` 里**只占一行**。重建时
   **原地替换**自己那一行（位置不动），新产物的行加在末尾；**不追加重复行**，不重排别人的行。`build-wasm.sh`
   （`wasm-install.py`）就是这样写的；手工改也照此办。历史版本靠两处保留：各批次启动时冻结的 `$R/<批>/bots/`
-  （连同它自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `~/workspace/new-ai/runs/p0/w3/fix/bots-pre-fix/`）。
+  （连同它自己的 `SHA256SUMS`），以及修复前的备份目录（例如 `../new-ai/runs/p0/w3/fix/bots-pre-fix/`）。
   重建前若旧产物还没被任何批次冻结、又要留作对照，先拷进本任务的 `bots-pre-fix/`；旧 sha 记进本任务的 checkpoint。
 - 本机工具链 rustc 1.100.1，已装 `wasm32-unknown-unknown`。构建不需要网络（SDK 已 vendored，core 无依赖）。
 - P0 全程不用 GPU；本仓库的构建和测试不需要 gpu-lock。
@@ -77,11 +77,11 @@
 - **内部开关只做 ini key**；公平模式 = 信息公平（bot 自己按 `Visible`/`Revealed` 限读），和全知模式用**同一个
   `.wasm`**，不为模式另编产物。
 - 模型推理相关的规则（定点还是浮点、参数上限、推理放不放在 wasm 内）**这里不写**：等 GPU 路线决定和 G3
-  （`~/workspace/new-ai/gpu-inference-findings.md`）。
+  （`../new-ai/gpu-inference-findings.md`）。
 
 ## 5. 搬运旧代码（salvage）
 
-- 来源只读：`git -C ~/workspace/statecraft-draft show <提交>:<路径>`。不改旧仓库已有的分支、提交和文件。
+- 来源只读：`git -C ../statecraft-draft show <提交>:<路径>`。不改旧仓库已有的分支、提交和文件。
 - 每个搬来的源文件一个提交。提交说明首行 `salvage: <模块> from statecraft-draft <短 sha>`，正文每个文件一行
   `Salvaged-From: statecraft-draft <短 sha>:<原路径>`。
 - 同一提交里在 `PROVENANCE.md` 加一行：新路径 ← 来源提交:原路径，改动摘要。

@@ -956,7 +956,7 @@ impl Via {
 /// `bbc59d12b3`: XMP14T2's largest body is 288 cells and the VERA sea
 /// survey found no water route to the enemy there; XMP08T2's is 670
 /// cells and VERA built a naval yard in about a third of its games
-/// (`~/workspace/ai-vera-air/checkpoint-sea.md:38-39`).
+/// (`../ai-vera-air/checkpoint-sea.md:38-39`).
 /// The bot prints the largest body, so the T8 batch can be re-cut at
 /// another size without rerunning.
 pub const WATER_MIN: u32 = 512;

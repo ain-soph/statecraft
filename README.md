@@ -1,7 +1,7 @@
 # statecraft
 
 VERA20K（红警 2 / 尤里的复仇引擎）的电脑对手 bot：一个 `vera:sim@1.0` bot 模块（RFC 0001 §6j），玩家在遭遇战里把
-它放到一个电脑座位上。设计见 `~/workspace/new-ai/DESIGN.md` v1.0；工作规则见 [AGENTS.md](AGENTS.md)。
+它放到一个电脑座位上。设计见 `../new-ai/DESIGN.md` v1.0；工作规则见 [AGENTS.md](AGENTS.md)。
 
 可对局的 bot 用 `fasttrack/build-bots.sh` 构建。默认输出到 `out/`，可用 `OUT` 指定目录。
 `sc-fast.wasm` 开启 `play`，只保留台词；`sc-fast-log.wasm` 不启用额外特性，记录决策。

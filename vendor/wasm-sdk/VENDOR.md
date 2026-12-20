@@ -8,7 +8,6 @@ VERA20K 的 Rust SDK，原样拷贝，没有任何改动。
 | 提交 | `7245c9837546a6ce2ca43616c44777777214ca40`（`7245c98`，Merge pull request #8，2026-12-10） |
 | 拷贝的路径 | `rust/vera20k-sdk/`（`Cargo.toml`、`src/*.rs`）、`LICENSE`（MIT） |
 | 拷贝方式 | `git -C <wasm-sdk 克隆> archive 7245c98 rust/vera20k-sdk LICENSE \| tar -x -C vendor/wasm-sdk` |
-| 本地克隆 | `~/workspace/ai-prep-20261213/build-tp/wasm-sdk` |
 
 为什么 vendored 而不是 git 依赖：本地 worker 没有网络，离线构建要可复现（P0-TASKS R2）。
 

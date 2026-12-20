@@ -4,7 +4,7 @@
 `Salvaged-From:` / `Vendored-From:` 行。
 
 来源仓库：
-- `statecraft-draft`：`~/workspace/statecraft-draft`（原 `~/workspace/statecraft`，12-14 改名；开发初稿，只读）。
+- `statecraft-draft`：`../statecraft-draft`（原 `../statecraft`，12-14 改名；开发初稿，只读）。
   参照提交 `118403e`（`118403e2a3513e98404e03233f71aff315399ef2`，分支 `wip/r6-smoke-fixes-2026-12-13`）。
 - `wasm-sdk`：https://github.com/YuriPlanet/wasm-sdk ，提交 `7245c98`（`7245c9837546a6ce2ca43616c44777777214ca40`）。
 

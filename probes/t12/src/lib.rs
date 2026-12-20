@@ -3,7 +3,7 @@
 //!
 //! The scenario is `[StateCraft] T12Item=` of the merged rules (a map copy
 //! with that section, W2's route 1; `make_probe_map.py` in the run folder
-//! `~/workspace/new-ai/runs/p0/w5/`).
+//! `../new-ai/runs/p0/w5/`).
 //!
 //! | Item | DESIGN row | What it does | Raw lines | What the lines settle (X8 reads them) |
 //! | --- | --- | --- | --- | --- |

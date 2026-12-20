@@ -211,8 +211,8 @@ const fn model(per_pred: u64, per_eval: u64, per_feas: u64, per_subset: u64, per
 /// came out negative dropped) to the engine's exact counts of the W4
 /// calibration games (`c5`: game seeds 1-40 of every arm, 240 games, run
 /// with this code and the previous fit's values, which leave the code's
-/// shape unchanged; `~/workspace/new-ai/runs/p0/w4/smoke/fit2.py`,
-/// residuals in `~/workspace/new-ai/runs/p0/w4/README.md`). Everything of
+/// shape unchanged; `../new-ai/runs/p0/w4/smoke/fit2.py`,
+/// residuals in `../new-ai/runs/p0/w4/README.md`). Everything of
 /// a frame but its two host calls: instance generation, the solve, the
 /// stub, the line. T13 checks them on other seeds.
 ///
@@ -221,7 +221,7 @@ const fn model(per_pred: u64, per_eval: u64, per_feas: u64, per_subset: u64, per
 /// is the least-squares fit, with that point fixed, to the W4 fix's smoke
 /// games of `base8` and `base12` (seeds 1 and 2, engine minus host 18,990
 /// and 18,774 at 8, 23,397 and 24,035 at 12;
-/// `~/workspace/new-ai/runs/p0/w4/fix/smoke/s1.tsv`).
+/// `../new-ai/runs/p0/w4/fix/smoke/s1.tsv`).
 pub const CALIB_NONE: Calib = Calib {
     fixed: 46_545 - 32 * 1_148,
     per_cand: 1_148,
