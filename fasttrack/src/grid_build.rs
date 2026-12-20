@@ -8,6 +8,36 @@ use crate::{
 };
 use core::cell::{Ref, RefCell};
 
+// Read only the type name on a miss. Full weapon stats are unnecessary
+// for the ten target tags and would spend the page budget on cold types.
+fn target_tag(ty: i64) -> u16 {
+    use crate::squad::target::*;
+    use vera20k_sdk::prelude::{NameKind, TypeRef};
+    static mut TAGS: [(i64, u16); 512] = [(0, 0); 512];
+    // SAFETY: single-threaded wasm, no callbacks during name lookup.
+    let entry = unsafe { &mut TAGS[(ty as usize).wrapping_mul(31) % 512] };
+    if entry.0 != ty {
+        let mut buf = [0; 32];
+        let name =
+            vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("");
+        let tag = match name {
+            "DISK" => T_DISK,
+            "ZEP" => T_ZEP,
+            "AEGIS" => T_AEGIS,
+            "MGTK" => T_MGTK,
+            "NAPSIS" => T_NAPSIS,
+            "CLEG" => T_CLEG,
+            "NATBNK" => T_TANK_BUNKER,
+            "FV" => T_IFV,
+            "GACNST" | "NACNST" | "YACNST" => T_YARD,
+            "V3" => T_V3,
+            _ => 0,
+        };
+        *entry = (ty, tag);
+    }
+    entry.1
+}
+
 struct Builder {
     buf: Buf,
     units: [(i64, i64, u8); 480],
@@ -31,6 +61,7 @@ fn state() -> &'static RefCell<Builder> {
     unsafe { &*(&raw const STATE) }
 }
 pub fn reset() {
+    crate::squad::reset_fixed();
     let mut s = state().borrow_mut();
     s.seat = 0;
     s.buf = Buf::EMPTY;
@@ -158,6 +189,7 @@ impl Builder {
                     range,
                     type_info(u.ty).speed as u8,
                 );
+                b.en.classify(i, target_tag(u.ty));
                 cold
             } else {
                 let j = i - w.en_len;
@@ -203,6 +235,7 @@ impl Builder {
                     range,
                     weight.into(),
                 );
+                b.bld.classify(j, target_tag(e.ty));
                 cold
             };
             if cold {

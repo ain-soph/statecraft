@@ -7,6 +7,9 @@
 
 // ------------------------------------------------------------ Danger map
 
+#[path = "fixed.rs"]
+pub mod fixed;
+
 /// Cells per block side and blocks per map side (320 cells).
 pub const DB: i64 = 4;
 pub const DW: usize = 80;

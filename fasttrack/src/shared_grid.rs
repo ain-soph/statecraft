@@ -101,6 +101,10 @@ pub struct Buckets<const N: usize> {
     prev: [u16; N],
     slot: [u16; N],
     source: [u16; N],
+    leaders: [[u16; 10]; CELLS],
+    tag: [u16; N],
+    tag_next: [u16; N],
+    tag_prev: [u16; N],
 }
 
 impl<const N: usize> Buckets<N> {
@@ -111,6 +115,10 @@ impl<const N: usize> Buckets<N> {
         prev: [0; N],
         slot: identity(),
         source: identity(),
+        leaders: [[0; 10]; CELLS],
+        tag: [0; N],
+        tag_next: [0; N],
+        tag_prev: [0; N],
     };
 
     fn insert(&mut self, k: usize, i: usize) {
@@ -127,8 +135,44 @@ impl<const N: usize> Buckets<N> {
         self.head[k] = id;
     }
 
+    // Target tags are mutually exclusive type names. Each list uses
+    // stable nodes, so a source splice never changes its representative.
+    fn link_tag(&mut self, k: usize, slot: usize, tag: u16) {
+        if tag == 0 {
+            return;
+        }
+        let head = &mut self.leaders[k][tag.trailing_zeros() as usize];
+        self.tag[slot] = tag;
+        self.tag_prev[slot] = 0;
+        self.tag_next[slot] = *head;
+        if *head != 0 {
+            self.tag_prev[*head as usize - 1] = slot as u16 + 1;
+        }
+        *head = slot as u16 + 1;
+    }
+
+    pub fn representative(&self, k: usize, tag: u16) -> Option<usize> {
+        if !tag.is_power_of_two() || tag >= 1024 {
+            return None;
+        }
+        let id = self.leaders.get(k)?[tag.trailing_zeros() as usize];
+        (id != 0).then(|| self.source[id as usize - 1] as usize)
+    }
+
     fn remove(&mut self, k: usize, i: usize) {
         let i = self.slot[i] as usize;
+        if self.tag[i] != 0 {
+            let (prev, next) = (self.tag_prev[i], self.tag_next[i]);
+            if prev == 0 {
+                self.leaders[k][self.tag[i].trailing_zeros() as usize] = next;
+            } else {
+                self.tag_next[prev as usize - 1] = next;
+            }
+            if next != 0 {
+                self.tag_prev[next as usize - 1] = prev;
+            }
+            self.tag[i] = 0;
+        }
         let (prev, next) = (self.prev[i], self.next[i]);
         if prev == 0 {
             self.head[k] = next;
@@ -281,6 +325,12 @@ pub struct Rows<const N: usize> {
     keys: [u16; N],
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct NearCursor {
+    block: usize,
+    next: u16,
+}
+
 impl<const N: usize> Rows<N> {
     const EMPTY: Self = Self {
         buckets: Buckets::EMPTY,
@@ -298,6 +348,76 @@ impl<const N: usize> Rows<N> {
         ranked: 0,
         keys: [0; N],
     };
+    pub(crate) fn classify(&mut self, i: usize, tag: u16) {
+        self.buckets
+            .link_tag(self.key(i), self.buckets.slot[i] as usize, tag);
+    }
+
+    /// Stop before reading a candidate beyond cap. Continue in row-major
+    /// bucket order next time. Return a short page at the end of a sweep.
+    pub fn near_capped(
+        &self,
+        x: i64,
+        y: i64,
+        radius: i64,
+        cap: usize,
+        cursor: &mut NearCursor,
+    ) -> Candidates {
+        let mut out = Candidates {
+            words: [0; 8],
+            word: 0,
+        };
+        if cap == 0 {
+            return out;
+        }
+        let r = radius.saturating_abs();
+        let left = axis(x.saturating_sub(r));
+        let right = axis(x.saturating_add(r));
+        let top = axis(y.saturating_sub(r));
+        let bottom = axis(y.saturating_add(r));
+        let mask = (2u64 << right) - (1u64 << left);
+        let b = &self.buckets;
+        let mut seen = 0;
+        for _ in 0..2 {
+            let start = cursor.block;
+            for row in top.max(start / SIDE)..=bottom {
+                let mut cols = b.occupied[row] & mask;
+                if row == start / SIDE {
+                    cols &= u64::MAX << (start % SIDE);
+                }
+                while cols != 0 {
+                    let k = row * SIDE + cols.trailing_zeros() as usize;
+                    cols &= cols - 1;
+                    let mut id = b.head[k];
+                    if k == start && cursor.next != 0 && cursor.next as usize <= N {
+                        let slot = cursor.next as usize - 1;
+                        let i = b.source[slot] as usize;
+                        if i < self.len && b.slot[i] as usize == slot && self.key(i) == k {
+                            id = cursor.next;
+                        }
+                    }
+                    while id != 0 {
+                        let slot = id as usize - 1;
+                        let i = b.source[slot] as usize;
+                        out.words[i / 64] |= 1 << (i % 64);
+                        id = b.next[slot];
+                        seen += 1;
+                        if seen == cap {
+                            cursor.block = k + usize::from(id == 0);
+                            cursor.next = id;
+                            return out;
+                        }
+                    }
+                }
+            }
+            *cursor = NearCursor::default();
+            if seen != 0 || start == 0 {
+                break;
+            }
+        }
+        out
+    }
+
     pub fn d2(&self, i: usize, x: i64, y: i64) -> i64 {
         (i64::from(self.x[i]) - x).pow(2) + (i64::from(self.y[i]) - y).pow(2)
     }
@@ -350,8 +470,11 @@ impl<const N: usize> Rows<N> {
         if old == new {
             return None;
         }
+        let slot = self.buckets.slot[i] as usize;
+        let tag = self.buckets.tag[slot];
         self.buckets.remove(old, i);
         self.buckets.insert(new, i);
+        self.buckets.link_tag(new, slot, tag);
         self.keys[i] = new as u16;
         Some((old, new))
     }
@@ -392,6 +515,10 @@ pub struct Buf {
     pub def_nofire: [i64; 320],
     pub def_rank: [u16; 320],
     pub defs: u16,
+    pub(crate) def_slots: [u16; 320],
+    // Only the fixed danger layer consumes this journal. It spans skipped
+    // prebuilds and is acknowledged after a complete publication.
+    pub(crate) fixed_dirty: core::cell::Cell<[u64; 5]>,
     pub grid: [[i64; 3]; CELLS],
     contributors: [u16; CELLS],
     weighted: [i64; 320],
@@ -408,6 +535,8 @@ impl Buf {
         def_nofire: [0; 320],
         def_rank: [0; 320],
         defs: 0,
+        def_slots: [0; 320],
+        fixed_dirty: core::cell::Cell::new([0; 5]),
         grid: [[0; 3]; CELLS],
         contributors: [0; CELLS],
         weighted: [0; 320],
@@ -449,7 +578,28 @@ impl Buf {
         }
     }
 
+    fn note_fixed(&mut self, i: usize) {
+        if self.bld.flags[i] & (DEFENSE | 1) == DEFENSE | 1 {
+            let slot = self.bld.buckets.slot[i] as usize;
+            self.fixed_dirty.get_mut()[slot / 64] |= 1 << (slot % 64);
+        }
+    }
+
+    pub(crate) fn fixed_site(&self, slot: usize) -> Option<(i64, i64, i64, i64)> {
+        let i = self.bld.buckets.source[slot] as usize;
+        if i >= self.bld.len || self.bld.buckets.slot[i] as usize != slot || self.def_rank[i] == 0 {
+            return None;
+        }
+        Some((
+            self.bld.x[i].into(),
+            self.bld.y[i].into(),
+            i64::from(self.bld.reach6[i]) + 1,
+            self.bld.value[i],
+        ))
+    }
+
     pub fn remove_building(&mut self, i: usize) {
+        self.note_fixed(i);
         self.bld.ranked = self.bld.ranked.min(self.bld.len);
         let k = self.bld.key(i);
         self.bld.buckets.remove(k, i);
@@ -496,6 +646,9 @@ impl Buf {
     }
 
     pub fn move_building(&mut self, i: usize, x: u16, y: u16) {
+        if (self.bld.x[i], self.bld.y[i]) != (x, y) {
+            self.note_fixed(i);
+        }
         if let Some((old, new)) = self.bld.relocate(i, x, y) {
             if self.bld.flags[i] & DEFENSE != 0 {
                 self.withdraw(old);
@@ -538,6 +691,7 @@ impl Buf {
             0
         };
         self.def_rank[i] = if flags & (DEFENSE | 1) == DEFENSE | 1 {
+            self.def_slots[defs as usize] = self.bld.buckets.slot[i];
             defs += 1;
             defs
         } else {
@@ -590,6 +744,7 @@ impl Buf {
             self.rank_building(i);
         }
         if defense {
+            self.note_fixed(i);
             self.contribute(k);
             self.weighted[i] = raw * weight / 100;
             self.grid[k][1] += self.weighted[i];
@@ -1055,4 +1210,43 @@ fn source_splices_keep_surviving_nodes_and_order() {
             assert!(b.bld.buckets.near(x, y, 0).eq(expected));
         }
     }
+}
+
+#[test]
+fn capped_dense_rotation_and_tag_successors() {
+    let mut b = Buf::EMPTY;
+    for i in 0..480 {
+        b.unit(i, if i < 470 { 7 } else { 12 }, 4, ARMED, 1, 2, 3);
+        b.en.classify(i, 1 << (i % 10));
+    }
+    b.finish();
+    let mut cursor = NearCursor::default();
+    let mut seen = [false; 480];
+    assert_eq!(b.en.near_capped(8, 4, 8, 0, &mut cursor).count(), 0);
+    for page in 0..37 {
+        let mut n = 0;
+        for i in b.en.near_capped(8, 4, 8, 13, &mut cursor) {
+            assert!(!seen[i]);
+            seen[i] = true;
+            n += 1;
+        }
+        assert_eq!(n, if page == 36 { 12 } else { 13 });
+    }
+    assert!(seen.into_iter().all(|v| v));
+    assert_eq!(b.en.near_capped(8, 4, 8, 1, &mut cursor).next(), Some(469));
+    for tag in 0..10 {
+        assert_eq!(b.en.buckets.representative(0, 1 << tag), Some(460 + tag));
+    }
+    b.move_unit(469, 12, 4);
+    assert_eq!(b.en.buckets.representative(0, 512), Some(459));
+    assert_eq!(b.en.buckets.representative(1, 512), Some(469));
+    b.shift_unit(468, false);
+    for i in 468..b.en.len {
+        b.move_unit(i, 12, 4);
+    }
+    b.finish();
+    assert_eq!(b.en.buckets.representative(0, 256), Some(458));
+    assert_eq!(b.en.buckets.representative(1, 512), Some(468));
+    assert_eq!(b.en.near_capped(0, 0, 0, 1, &mut cursor).next(), Some(467));
+    assert_eq!(b.en.buckets.representative(0, 3), None);
 }

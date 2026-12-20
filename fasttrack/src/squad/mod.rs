@@ -223,6 +223,13 @@ struct Pre {
 
 static mut PRE: Pre = Pre { map: Danger::EMPTY, seat: 0, epoch: 0, next: 0, complete: false, touched: 0 };
 
+static mut GRID_FIXED: logic::fixed::FixedLayer = logic::fixed::FixedLayer::EMPTY;
+
+pub(crate) fn reset_fixed() {
+    // SAFETY: single-threaded scenario initialization.
+    unsafe { (&mut *(&raw mut GRID_FIXED)).invalidate(); }
+}
+
 type Site = (i64, i64, i64, i64);
 const SITES: usize = crate::perception::MAX_EN_BLD;
 
@@ -240,6 +247,14 @@ static mut FIXED: Fixed = Fixed { valid: false, n: 0, old: [(0, 0, 0, 0); SITES]
 fn update_fixed(d: &mut Danger, world: &WorldView) -> Option<i64> {
     // SAFETY: only called inside the single-threaded prebuild step.
     let cache = unsafe { &mut *(&raw mut FIXED) };
+    // The two writers share PRE.fixed. Switching sources invalidates
+    // the other writer's baseline, even if this update later yields.
+    let layer = unsafe { &mut *(&raw mut GRID_FIXED) };
+    if let Some(g) = crate::grid_build::get(world) {
+        cache.valid = false;
+        return layer.update(d, &g, || crate::breaker::admit(40_000));
+    }
+    layer.invalidate();
     if !cache.valid || d.bound[1] > i64::from(i32::MAX) {
         cache.n = 0;
         d.fixed.fill(0);
