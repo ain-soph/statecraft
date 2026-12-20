@@ -525,7 +525,7 @@ impl Ops {
     }
 
     /// Steps 1-3 of the allocation (module docs).
-    pub fn allocate(&mut self, world: &WorldView, frame: i32) {
+    pub fn allocate<const RETRY: bool>(&mut self, world: &WorldView, frame: i32) {
         if world.frame != self.now || frame < self.now { return; }
         self.tally();
         let slack = i64::from(p().release_slack_pct);
@@ -559,7 +559,7 @@ impl Ops {
             let mut best = (0i64, OP_POOL);
             for o in [OP_HOME, OP_ATTACK, OP_HARASS] {
                 let op = &self.ops[o as usize];
-                if op.paused || op.owned >= op.budget || (o == OP_ATTACK && op.owned_units >= attack_limit) {
+                if op.paused || op.owned >= op.budget || (RETRY && o == OP_ATTACK && op.owned_units >= attack_limit) {
                     continue;
                 }
                 let bid = i64::from(op.priority) * i64::from(Self::suitability(world, o, e.idx));
@@ -589,10 +589,10 @@ impl Ops {
                 {
                     continue;
                 }
-                let mut slots = if taker == OP_ATTACK { attack_limit - t.owned_units } else { i32::MAX };
+                let mut slots = if RETRY && taker == OP_ATTACK { attack_limit - t.owned_units } else { i32::MAX };
                 let mut need = t.budget - t.owned;
                 for k in 0..self.len {
-                    if need <= 0 || slots <= 0 {
+                    if need <= 0 || (RETRY && slots <= 0) {
                         break;
                     }
                     let e = self.roster[k];
@@ -602,7 +602,7 @@ impl Ops {
                         && Self::suitability(world, taker, e.idx) > 0
                         && !(giver == OP_HOME && self.core[..self.core_n].contains(&e.handle))
                     {
-                        if self.roster[k].transfer(taker, world.frame, frame) { slots -= 1; }
+                        if self.roster[k].transfer(taker, world.frame, frame) && RETRY { slots -= 1; }
                         need -= i64::from(e.value);
                     }
                 }

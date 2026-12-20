@@ -627,7 +627,7 @@ fn tick() {
             seat.strat.escort_frame = seat.prod.harv_threat_frame;
             let allocated = gate!("alloc", crate::breaker::admit(200_000));
             if allocated {
-                measured!("alloc", seat.ops.allocate(&seat.world, frame));
+                measured!("alloc", seat.ops.allocate::<false>(&seat.world, frame));
             }
             prof!("p6.alloc");
             // ft/i-special: the special operations (car bombs, IFV raids)
@@ -804,7 +804,7 @@ fn tick() {
             if phase == 7 {
                 if job.allocated || gate!("alloc", breaker::admit(200_000)) {
                     if !job.allocated {
-                        measured!("alloc", seat.ops.allocate(&seat.world, frame));
+                        measured!("alloc", seat.ops.allocate::<true>(&seat.world, frame));
                     }
                     seat.attack_retry = Some(breaker::AttackRetry { allocated: true, ..job });
                 }
