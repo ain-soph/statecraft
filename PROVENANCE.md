@@ -120,3 +120,4 @@
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/README.md` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/README.md` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/src/client.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/client.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/src/decide.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/decide.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
+| `fasttrack/vendor/sdk/rust/vera20k-sdk/src/ini.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/ini.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
