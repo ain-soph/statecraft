@@ -578,11 +578,11 @@ pub fn resume(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec:
 
 fn publish(st: &State, prod: &mut Prod, exec: &mut Exec) {
     let t = tys();
-    // A reactor crew waiting (its reactor fell): production builds one
-    // (with or without the vats: the crew is units we have).
+    sample!("post_bound", st.posts[..st.n].iter().map(|p| p.crew_n as i32).sum::<i32>());
+    sample!("post_enters", st.enters);
     let rebuild = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
     exec.post_count = 0;
-    prod.reactor_wanted = if rebuild { t.reactor } else { 0 };
+    prod.reactor_wanted = if rebuild { t.reactor } else { 0 }; // Waiting crews need a new reactor even without vats.
     for p in &st.posts[..st.n] {
         if p.kind == TANK && p.crew_n > 0 {
             exec.post_tanks[exec.post_count] = p.crew[0];
