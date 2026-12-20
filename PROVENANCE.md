@@ -87,3 +87,4 @@
 | `fasttrack/src/operations/mother.rs` | statecraft-draft `ce50636`:`src/operations/mother.rs` | 原样 |
 | `fasttrack/src/params.rs` | statecraft-draft `ce50636`:`src/params.rs` | 原样 |
 | `fasttrack/src/perception/disguise.rs` | statecraft-draft `ce50636`:`src/perception/disguise.rs` | 原样 |
+| `fasttrack/src/perception/full_map.rs` | statecraft-draft `ce50636`:`src/perception/full_map.rs` | 原样 |
