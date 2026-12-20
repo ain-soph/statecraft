@@ -95,6 +95,10 @@ const fn identity<const N: usize>() -> [u16; N] {
 }
 
 pub struct Buckets<const N: usize> {
+    // Repeated dense queries share source masks. Singleton buckets
+    // bypass the cache. A splice changes source indices across buckets.
+    cached: [core::cell::Cell<u16>; 64],
+    masks: [core::cell::Cell<[u64; 8]>; 64],
     occupied: [u64; SIDE],
     head: [u16; CELLS],
     next: [u16; N],
@@ -109,6 +113,8 @@ pub struct Buckets<const N: usize> {
 
 impl<const N: usize> Buckets<N> {
     pub const EMPTY: Self = Self {
+        cached: [const { core::cell::Cell::new(0) }; 64],
+        masks: [const { core::cell::Cell::new([0; 8]) }; 64],
         occupied: [0; SIDE],
         head: [0; CELLS],
         next: [0; N],
@@ -122,6 +128,7 @@ impl<const N: usize> Buckets<N> {
     };
 
     fn insert(&mut self, k: usize, i: usize) {
+        self.cached[k % 64].set(0);
         let i = self.slot[i] as usize;
         let first = self.head[k];
         let id = i as u16 + 1;
@@ -160,6 +167,7 @@ impl<const N: usize> Buckets<N> {
     }
 
     fn remove(&mut self, k: usize, i: usize) {
+        self.cached[k % 64].set(0);
         let i = self.slot[i] as usize;
         if self.tag[i] != 0 {
             let (prev, next) = (self.tag_prev[i], self.tag_next[i]);
@@ -200,13 +208,30 @@ impl<const N: usize> Buckets<N> {
         for row in axis(y.saturating_sub(r))..=axis(y.saturating_add(r)) {
             let mut cols = self.occupied[row] & mask;
             while cols != 0 {
-                let mut id = self.head[row * SIDE + cols.trailing_zeros() as usize];
+                let k = row * SIDE + cols.trailing_zeros() as usize;
                 cols &= cols - 1;
-                while id != 0 {
-                    let i = id as usize - 1;
-                    let src = self.source[i] as usize;
+                let mut id = self.head[k];
+                let first = id as usize - 1;
+                if self.next[first] == 0 {
+                    let src = self.source[first] as usize;
                     result.words[src / 64] |= 1 << (src % 64);
-                    id = self.next[i];
+                    continue;
+                }
+                let slot = k % 64;
+                if self.cached[slot].get() != k as u16 + 1 {
+                    let mut mask = [0u64; 8];
+                    while id != 0 {
+                        let i = id as usize - 1;
+                        let src = self.source[i] as usize;
+                        mask[src / 64] |= 1 << (src % 64);
+                        id = self.next[i];
+                    }
+                    self.masks[slot].set(mask);
+                    self.cached[slot].set(k as u16 + 1);
+                }
+                let mask = self.masks[slot].get();
+                for j in 0..N.div_ceil(64) {
+                    result.words[j] |= mask[j];
                 }
             }
         }
@@ -429,6 +454,7 @@ impl<const N: usize> Rows<N> {
     // inverse map is repaired with ranks before publication, never used
     // for writes, so preemption midway through the suffix is harmless.
     fn shift(&mut self, at: usize, insert: bool) {
+        self.buckets.cached = [const { core::cell::Cell::new(0) }; 64];
         let end = self.len;
         let (from, to, spare) = if insert {
             (at, at + 1, end)
