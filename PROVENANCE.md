@@ -91,3 +91,4 @@
 | `fasttrack/src/perception/mod.rs` | statecraft-draft `ce50636`:`src/perception/mod.rs` | 原样 |
 | `fasttrack/src/production.rs` | statecraft-draft `ce50636`:`src/production.rs` | 原样 |
 | `fasttrack/src/production/prod_log.rs` | statecraft-draft `ce50636`:`src/production/prod_log.rs` | 原样 |
+| `fasttrack/src/production/prod_logic.rs` | statecraft-draft `ce50636`:`src/production/prod_logic.rs` | 原样 |
