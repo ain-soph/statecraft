@@ -59,7 +59,7 @@ pub fn run(w: &WorldView, seat: usize, start: bool) {
         return;
     }
     #[cfg(feature = "opsprof")]
-    let mut peaks = [0; 4];
+    let mut peaks = [0; 2];
     prof!("grid.begin");
     // Background work yields before spending the last 180k, including
     // the next 30k page. Keep the frame exit and lane reservations too.
@@ -81,18 +81,24 @@ pub fn run(w: &WorldView, seat: usize, start: bool) {
         .text("SC grid")
         .kv("epoch", i64::from(w.frame + 1))
         .kv("done", i64::from(s.seat == 0))
-        .kv("clear", peaks[0].into())
-        .kv("rows", peaks[1].into())
-        .kv("prefix", peaks[2].into())
-        .kv("scatter", peaks[3].into())
+        .kv("retire", peaks[1].into())
+        .kv("rows", peaks[0].into())
         .log();
 }
 impl Builder {
+    fn publish(&mut self) -> bool {
+        self.buf.finish();
+        self.buf.seat = self.seat;
+        self.buf.epoch = self.epoch;
+        self.seat = 0;
+        true
+    }
+
     fn page(&mut self, w: &WorldView) -> bool {
         let b = &mut self.buf;
-        // Shrink from the tail first. len always describes the links
-        // currently present, even if another snapshot preempts this one.
-        if self.stage == 0 {
+        // Preserve the tail until we know whether a missing row was
+        // removed in the middle. Bound the number of retirements per page.
+        if self.stage == 1 {
             for _ in 0..24 {
                 if b.en.len > w.en_len {
                     b.en.len -= 1;
@@ -101,8 +107,7 @@ impl Builder {
                     b.bld.len -= 1;
                     b.remove_building(b.bld.len);
                 } else {
-                    self.stage = 1;
-                    break;
+                    return self.publish();
                 }
             }
             return false;
@@ -120,7 +125,19 @@ impl Builder {
                     | AIR * u8::from(u.air)
                     | HARVESTER * u8::from(u.harvester);
                 let (x, y) = (cx(u.cell) as u16, cy(u.cell) as u16);
-                if i < b.en.len {
+                let len = b.en.len;
+                let mut inserted = false;
+                if i < len && self.units[i].0 != u.handle {
+                    if len == w.en_len + 1 && self.units[i + 1].0 == u.handle {
+                        b.shift_unit(i, false);
+                        self.units.copy_within(i + 1..len, i);
+                    } else if len + 1 == w.en_len && self.units[i].0 == w.en[i + 1].handle {
+                        b.shift_unit(i, true);
+                        self.units.copy_within(i..len, i + 1);
+                        inserted = true;
+                    }
+                }
+                if i < len && !inserted {
                     if self.units[i] == id
                         && b.en.flags[i] == f
                         && b.en.value[i] == i64::from(u.value)
@@ -151,7 +168,21 @@ impl Builder {
                     e.handle, e.ty, e.owner, e.cost, e.hp, fire, weight, e.defense,
                 );
                 let (x, y) = (cx(e.cell) as u16, cy(e.cell) as u16);
-                if j < b.bld.len {
+                let len = b.bld.len;
+                let mut inserted = false;
+                if j < len && self.buildings[j].0 != e.handle {
+                    if len == w.en_bld_len + 1 && self.buildings[j + 1].0 == e.handle {
+                        b.shift_building(j, false);
+                        self.buildings.copy_within(j + 1..len, j);
+                    } else if len + 1 == w.en_bld_len
+                        && self.buildings[j].0 == w.en_bld[j + 1].handle
+                    {
+                        b.shift_building(j, true);
+                        self.buildings.copy_within(j..len, j + 1);
+                        inserted = true;
+                    }
+                }
+                if j < len && !inserted {
                     if self.buildings[j] == id {
                         b.move_building(j, x, y);
                         continue;
@@ -181,11 +212,11 @@ impl Builder {
         if self.at < n {
             return false;
         }
-        b.finish();
-        b.seat = self.seat;
-        b.epoch = self.epoch;
-        self.seat = 0;
-        true
+        if b.en.len > w.en_len || b.bld.len > w.en_bld_len {
+            self.stage = 1;
+            return false;
+        }
+        self.publish()
     }
 }
 

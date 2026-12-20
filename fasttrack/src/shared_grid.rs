@@ -84,11 +84,23 @@ impl<const N: usize> Reference<N> {
 
 // One-based links leave zero as the empty sentinel. The occupancy
 // mask skips empty columns even for large, sparse neighbourhoods.
+const fn identity<const N: usize>() -> [u16; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = i as u16;
+        i += 1;
+    }
+    out
+}
+
 pub struct Buckets<const N: usize> {
     occupied: [u64; SIDE],
     head: [u16; CELLS],
     next: [u16; N],
     prev: [u16; N],
+    slot: [u16; N],
+    source: [u16; N],
 }
 
 impl<const N: usize> Buckets<N> {
@@ -97,9 +109,12 @@ impl<const N: usize> Buckets<N> {
         head: [0; CELLS],
         next: [0; N],
         prev: [0; N],
+        slot: identity(),
+        source: identity(),
     };
 
     fn insert(&mut self, k: usize, i: usize) {
+        let i = self.slot[i] as usize;
         let first = self.head[k];
         let id = i as u16 + 1;
         if first == 0 {
@@ -113,6 +128,7 @@ impl<const N: usize> Buckets<N> {
     }
 
     fn remove(&mut self, k: usize, i: usize) {
+        let i = self.slot[i] as usize;
         let (prev, next) = (self.prev[i], self.next[i]);
         if prev == 0 {
             self.head[k] = next;
@@ -144,7 +160,8 @@ impl<const N: usize> Buckets<N> {
                 cols &= cols - 1;
                 while id != 0 {
                     let i = id as usize - 1;
-                    result.words[i / 64] |= 1 << (i % 64);
+                    let src = self.source[i] as usize;
+                    result.words[src / 64] |= 1 << (src % 64);
                     id = self.next[i];
                 }
             }
@@ -288,6 +305,31 @@ impl<const N: usize> Rows<N> {
         self.keys[i] as usize
     }
 
+    // Keep bucket nodes stable across a contiguous source shift. The
+    // inverse map is repaired with ranks before publication, never used
+    // for writes, so preemption midway through the suffix is harmless.
+    fn shift(&mut self, at: usize, insert: bool) {
+        let end = self.len;
+        let (from, to, spare) = if insert {
+            (at, at + 1, end)
+        } else {
+            (at + 1, at, at)
+        };
+        let slot = self.buckets.slot[spare];
+        self.buckets.slot.copy_within(from..end, to);
+        self.buckets.slot[if insert { at } else { end - 1 }] = slot;
+        self.x.copy_within(from..end, to);
+        self.y.copy_within(from..end, to);
+        self.keys.copy_within(from..end, to);
+        self.flags.copy_within(from..end, to);
+        self.speed.copy_within(from..end, to);
+        self.value.copy_within(from..end, to);
+        self.reach5.copy_within(from..end, to);
+        self.reach6.copy_within(from..end, to);
+        self.ranked = self.ranked.min(at);
+        self.len = if insert { end + 1 } else { end - 1 };
+    }
+
     fn counts(&self, end: usize) -> (u16, u16) {
         if end == 0 {
             (0, 0)
@@ -417,6 +459,24 @@ impl Buf {
         }
     }
 
+    // Insertions must fill the open row before yielding to the scheduler.
+    pub fn shift_unit(&mut self, i: usize, insert: bool) {
+        if !insert {
+            self.remove_unit(i);
+        }
+        self.en.shift(i, insert);
+    }
+
+    pub fn shift_building(&mut self, i: usize, insert: bool) {
+        if !insert {
+            self.remove_building(i);
+        }
+        let (from, to) = if insert { (i, i + 1) } else { (i + 1, i) };
+        self.weighted.copy_within(from..self.bld.len, to);
+        self.def_nofire.copy_within(from..self.bld.len, to);
+        self.bld.shift(i, insert);
+    }
+
     pub fn move_unit(&mut self, i: usize, x: u16, y: u16) {
         if let Some((old, new)) = self.en.relocate(i, x, y) {
             if self.en.flags[i] & ARMED != 0 {
@@ -450,6 +510,7 @@ impl Buf {
     }
 
     fn rank_unit(&mut self, i: usize) {
+        self.en.buckets.source[self.en.buckets.slot[i] as usize] = i as u16;
         let (mut threats, mut air) = self.en.counts(i);
         let flags = self.en.flags[i];
         self.en.threat_rank[i] = if flags & (ARMED | 1) == ARMED | 1 {
@@ -467,6 +528,7 @@ impl Buf {
     }
 
     fn rank_building(&mut self, i: usize) {
+        self.bld.buckets.source[self.bld.buckets.slot[i] as usize] = i as u16;
         let (mut threats, mut defs) = self.bld.counts(i);
         let flags = self.bld.flags[i];
         self.bld.threat_rank[i] = if flags & DEFENSE != 0 {
@@ -926,6 +988,71 @@ fn building_events_match_rebuild() {
         for k in 0..CELLS {
             let (x, y) = ((k % SIDE * 8) as i64, (k / SIDE * 8) as i64);
             assert!(b.bld.buckets.near(x, y, 0).eq(reference.near(x, y, 0)));
+        }
+    }
+}
+
+#[test]
+fn source_splices_keep_surviving_nodes_and_order() {
+    let mut b = Buf::EMPTY;
+    let mut ids: Vec<usize> = (0..320).collect();
+    let add = |b: &mut Buf, i: usize, id: usize| {
+        let (x, y) = ((id % 300) as u16, (id % 23) as u16);
+        let air = if id % 2 == 0 { AIR } else { 0 };
+        b.unit(i, x, y, ARMED | 1 | air, id as i64, 17, 3);
+        b.building(i, x, y, DEFENSE | 1, id as i64, 100, 100, 27, 150);
+    };
+    for (i, &id) in ids.iter().enumerate() {
+        add(&mut b, i, id);
+    }
+    b.finish();
+    for (step, at) in [0, 150, 30, 0, 318, 1].into_iter().enumerate() {
+        b.begin();
+        let insert = step % 2 == 1;
+        b.shift_unit(at, insert);
+        b.shift_building(at, insert);
+        if insert {
+            ids.insert(at, 400 + step);
+            add(&mut b, at, ids[at]);
+        } else {
+            ids.remove(at);
+        }
+        // Preempt after a partial suffix, then restart from the first row.
+        for i in at..(at + 3).min(ids.len()) {
+            b.move_unit(i, b.en.x[i], b.en.y[i]);
+            b.move_building(i, b.bld.x[i], b.bld.y[i]);
+        }
+        b.begin();
+        let mut expected = [[0i64; 3]; CELLS];
+        for (i, &id) in ids.iter().enumerate() {
+            let (x, y) = ((id % 300) as u16, (id % 23) as u16);
+            b.move_unit(i, x, y);
+            b.move_building(i, x, y);
+            if id < 320 {
+                assert_eq!(b.en.buckets.slot[i] as usize, id);
+                assert_eq!(b.bld.buckets.slot[i] as usize, id);
+            }
+            assert_eq!(b.en.value[i], id as i64);
+            assert_eq!(b.def_nofire[i], id as i64);
+            assert_eq!(b.def_rank[i] as usize, i + 1);
+            let v = &mut expected[block(x.into(), y.into())];
+            v[0] += id as i64;
+            v[1] += id as i64 * 150 / 100;
+            v[2] += id as i64 * 3;
+        }
+        b.finish();
+        assert_eq!(b.grid, expected);
+        assert!(
+            b.air_idx[..b.air_n]
+                .iter()
+                .map(|&i| i as usize)
+                .eq((0..ids.len()).filter(|&i| ids[i] % 2 == 0))
+        );
+        for k in 0..CELLS {
+            let (x, y) = ((k % SIDE * 8) as i64, (k / SIDE * 8) as i64);
+            let expected = (0..ids.len()).filter(|&i| b.en.key(i) == k);
+            assert!(b.en.buckets.near(x, y, 0).eq(expected.clone()));
+            assert!(b.bld.buckets.near(x, y, 0).eq(expected));
         }
     }
 }
