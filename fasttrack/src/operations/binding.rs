@@ -106,6 +106,21 @@ pub(super) const ENTRY_EMPTY: Entry = Entry {
 pub const ALARM: u8 = 1;
 pub const SERVICE: u8 = 2;
 
+/// The caller checks tactical availability before borrowing the roster mutably.
+/// A support-only engineer may have no row. Medic::eng still reserves its handle.
+pub fn bind_medic(roster: &mut [Entry], vehicle: usize, rider: Option<usize>, epoch: i32, frame: i32) -> bool {
+    let eligible = |i: usize| roster.get(i).is_some_and(|e| e.can_take(OP_MEND, epoch));
+    if frame < epoch || !eligible(vehicle) || rider.is_some_and(|i| i == vehicle || !eligible(i)) {
+        return false;
+    }
+    // Both writes have passed the transfer guard before either member changes.
+    roster[vehicle].transfer(OP_MEND, epoch, frame);
+    if let Some(i) = rider {
+        roster[i].transfer(OP_MEND, epoch, frame);
+    }
+    true
+}
+
 impl Entry {
     pub fn publish_birth(
         &mut self,
@@ -326,6 +341,31 @@ impl<const N: usize> Detached<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn medic_owns_both_members_until_release() {
+        let mut pair = [ENTRY_EMPTY; 2];
+        pair[1].op = OP_HOME;
+        assert!(bind_medic(&mut pair, 0, Some(1), 0, 6));
+        for e in &mut pair {
+            assert_eq!(e.op, OP_MEND);
+            assert!(!e.borrow(ALARM, 60, 0, 7));
+            assert!(e.finish(OP_MEND, 0, 8));
+            assert_eq!(e.op, OP_POOL);
+        }
+        assert!(bind_medic(&mut pair, 0, None, 0, 10));
+    }
+
+    #[test]
+    fn medic_rejects_stale_or_committed_engineer_before_taking_vehicle() {
+        let mut pair = [ENTRY_EMPTY; 2];
+        pair[1].epoch = 30;
+        assert!(!bind_medic(&mut pair, 0, Some(1), 0, 36));
+        pair[0].epoch = 30;
+        pair[1].publish_birth(OP_STEAL, 7, 1, 30, || true);
+        assert!(!bind_medic(&mut pair, 0, Some(1), 30, 36));
+        assert_eq!((pair[0].op, pair[1].op, pair[1].plan_id), (OP_POOL, OP_STEAL, 7));
+    }
 
     #[test]
     fn cancellation_clears_detached_and_active_loans_and_rejects_cross_plan() {

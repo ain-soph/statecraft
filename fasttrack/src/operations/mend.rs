@@ -5,9 +5,9 @@
 //!
 //! Up to `MAX_MEDICS` medics (one per `PER_MEDIC` damaged vehicles): an
 //! engineer on foot near home boards the nearest empty idle IFV (or an
-//! IFV that already has one is taken as it is). The IFV is `OP_MEND`'s;
-//! the engineer is a support unit (no roster entry), and `reserved` keeps
-//! the raids (`infiltrate`) off it while it walks.
+//! IFV that already has one is taken as it is). Both roster members belong
+//! to `OP_MEND`. The handle reservation also covers support-only engineers
+//! outside the roster while boarding.
 //!
 //! Each tactics pass a medic takes the most hurt vehicle within `REACH`
 //! cells it can reach without driving over or next to an enemy vehicle
@@ -200,6 +200,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             st.lost += 1;
             Line::new().text("SC mend lost f=").num(i64::from(frame)).kv("ifv", m.ifv).kv("ifv_alive", i64::from(alive)).log();
             set_op(ops, m.ifv, OP_POOL, frame);
+            set_op(ops, m.eng, OP_POOL, frame);
             st.medics[k] = st.medics[st.n - 1];
             st.n -= 1;
             continue;
@@ -236,6 +237,11 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
             if st.n >= want || ops.detached.entries().iter().any(|e| e.handle == h && e.purpose != OP_MEND) || st.medics[..st.n].iter().any(|m| m.eng == h) || !may_board(h) {
                 continue;
             }
+            let rider = ops.roster[..ops.len].iter().position(|e| e.handle == h);
+            charge(COST_STEP * rider.map_or(ops.len, |i| i + 1) as i64);
+            if rider.is_some_and(|i| !idle_op(ops, &ops.roster[i])) {
+                continue;
+            }
             charge(COST_GET * 3);
             let t = get(Techno(h), Prop::Transport).unwrap_or(0);
             if t != 0 {
@@ -243,7 +249,7 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
                 let ok = get(Techno(t), Prop::Type).unwrap_or(0) == fv
                     && ops.roster[..ops.len].iter().any(|e| e.handle == t && idle_op(ops, &e));
                 if ok {
-                    add(st, ops, t, h, S_WORK, frame);
+                    add(st, ops, t, h, rider, S_WORK, frame);
                 }
                 continue;
             }
@@ -269,19 +275,22 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
             if best.1 == 0 || aboard(best.1) != 0 || !crate::squad::crew::may_board(s) {
                 continue;
             }
-            add(st, ops, best.1, h, S_BOARD, frame);
+            add(st, ops, best.1, h, rider, S_BOARD, frame);
         }
     }
 }
 
-fn add(st: &mut State, ops: &mut Ops, ifv: i64, eng: i64, step: u8, frame: i32) {
+fn add(st: &mut State, ops: &mut Ops, ifv: i64, eng: i64, rider: Option<usize>, step: u8, frame: i32) {
     if st.n >= MAX_MEDICS {
+        return;
+    }
+    let Some(vehicle) = ops.roster[..ops.len].iter().position(|e| e.handle == ifv) else { return };
+    if !super::bind_medic(&mut ops.roster[..ops.len], vehicle, rider, ops.now, frame) {
         return;
     }
     st.medics[st.n] = Medic { ifv, eng, step, since: frame, patient: 0, patient_hp: 0, shore: ShoreVisit::EMPTY };
     st.n += 1;
     st.formed += 1;
-    set_op(ops, ifv, OP_MEND, frame);
     Line::new()
         .text("SC mend form f=")
         .num(i64::from(frame))
@@ -323,6 +332,7 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
             } else if frame - m.since > BOARD_MAX || unit(world, m.eng).is_none() {
                 st.board_fail += 1;
                 set_op(ops, m.ifv, OP_POOL, frame);
+                set_op(ops, m.eng, OP_POOL, frame);
                 st.medics[k] = st.medics[st.n - 1];
                 st.n -= 1;
                 continue;
