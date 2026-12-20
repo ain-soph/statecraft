@@ -578,3 +578,25 @@ fn birth_before_placement_and_noncombat_departures() {
     assert_eq!(departure(7, true, Some(8), Some(1)), Some("transfer"));
     assert_eq!(departure(7, true, None, None), Some("gone"));
 }
+
+/// Weapon reach in the engagement log depends only on the techno type.
+pub fn cached_reach(last: &mut Option<(i64, i64)>, ty: i64, read: impl FnOnce(i64) -> i64) -> i64 {
+    if let Some((prev, r)) = *last {
+        if prev == ty { return r; }
+    }
+    let r = read(ty);
+    *last = Some((ty, r));
+    r
+}
+
+#[test]
+fn reach_changes_with_type_including_zero() {
+    let mut last = None;
+    let mut reads = 0;
+    let got = [0, 0, 7, 7, 0].map(|ty| cached_reach(&mut last, ty, |t| {
+        reads += 1;
+        5 + t
+    }));
+    assert_eq!(got, [5, 5, 12, 12, 5]);
+    assert_eq!(reads, 3);
+}

@@ -200,7 +200,10 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                 Fight::Hold => {
                     // All defenders here use the same goal and visible roster.
                     let mut nearest = [None; 4];
-                    let muster = muster_point(sq, world, members, frame);
+                    let Some(muster) = crate::breaker::muster_if_ready(
+                        crate::breaker::admit(75_000),
+                        || muster_point(sq, world, members, frame),
+                    ) else { return };
                     for (n, &i) in members.iter().enumerate() {
                         if !crate::breaker::admit(75_000) {
                             return;
@@ -344,6 +347,22 @@ fn muster_point(sq: &mut crate::tactics::Squad, world: &WorldView, members: &[u1
     if crate::util::lanchester_pct(ours, eu + ed) >= 100 {
         return 0;
     }
+    // After the deadline only the hold odds matter. An upper bound on
+    // ground strength can establish a hold without scanning the squad.
+    if frame - sq.muster_since > p.defend_muster {
+        let hold = |value: i64| sq.rally != 0
+            && crate::util::lanchester_pct(value.max(ours), eu + ed) < i64::from(p.defend_hold_odds_pct);
+        if hold(sq.value) { return sq.rally; }
+        let mut ground = 0;
+        for &i in members {
+            let u = &world.own[i as usize];
+            if u.hp > 0 && !u.air { ground += i64::from(u.value); }
+        }
+        crate::exec::charge(crate::exec::COST_STEP * members.len() as i64);
+        if hold(ground) { return sq.rally; }
+        sq.mustered = true;
+        return 0;
+    }
     let muster = toward(sq.goal, world.home, (fr + 2).min(d));
     let g2 = i64::from((p.gather_radius + 2) * (p.gather_radius + 2));
     let (mut total, mut together) = (0i64, 0i64);
@@ -362,7 +381,7 @@ fn muster_point(sq: &mut crate::tactics::Squad, world: &WorldView, members: &[u1
     if crate::util::lanchester_pct(total.max(ours), eu + ed) < i64::from(p.defend_hold_odds_pct) && sq.rally != 0 {
         return sq.rally;
     }
-    if total == 0 || together * 100 >= total * i64::from(p.defend_muster_pct) || frame - sq.muster_since > p.defend_muster {
+    if total == 0 || together * 100 >= total * i64::from(p.defend_muster_pct) {
         sq.mustered = true;
         return 0;
     }

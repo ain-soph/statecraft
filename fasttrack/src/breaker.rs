@@ -36,6 +36,12 @@ pub fn pressure(phase: i32, units: usize) -> i32 {
     (units.saturating_sub(72).min(90) as i32 * 3_000).min(limit)
 }
 
+/// Do not evaluate or advance a muster that cannot issue even the
+/// first member's order. Members recheck after the forecast itself.
+pub fn muster_if_ready(ready: bool, forecast: impl FnOnce() -> i64) -> Option<i64> {
+    ready.then(forecast)
+}
+
 fn fits(left: i32, next: i32, pending: i32) -> bool {
     left >= next + pending + EXIT + MARGIN
 }
@@ -205,6 +211,16 @@ mod tests {
         assert_eq!(pressure(6, 200), 210_000);
         assert_eq!(pressure(10, 200), 265_000);
         assert_eq!(pressure(15, 200), 65_000);
+    }
+
+    #[test]
+    fn deferred_muster_does_not_mutate_squad_state() {
+        let mut calls = 0;
+        let mut forecast = || { calls += 1; 0 };
+        assert_eq!(muster_if_ready(false, &mut forecast), None);
+        assert_eq!(muster_if_ready(true, &mut forecast), Some(0));
+        assert_eq!(calls, 1);
+        assert_eq!(muster_if_ready(true, || 91), Some(91));
     }
 
     #[test]

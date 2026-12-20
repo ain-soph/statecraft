@@ -980,12 +980,14 @@ fn open_eng(s: usize, o: usize, world: &WorldView, members: &[u16], kv0: i64, kn
     let sl = &g.slots[o];
     let (mut n, mut val, mut who) = (sl.pend_lc, sl.pend_lo, sl.pend_who);
     let (mut sx, mut sy, mut gn) = (0i64, 0i64, 0i64);
+    let mut last = None;
     for &i in members {
         let u = &world.own[i as usize];
-        let v = seen(u, true);
+        let mut v = seen(u, false);
         if !elog_logic::fights(&v) {
             continue;
         }
+        v.reach = elog_logic::cached_reach(&mut last, u.ty, reach);
         parts.insert(u.handle);
         n += 1;
         val += i64::from(u.value);
