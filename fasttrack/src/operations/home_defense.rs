@@ -251,7 +251,7 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                     // All defenders here use the same goal and visible roster.
                     let mut nearest = [None; 4];
                     let Some(muster) = crate::breaker::muster_if_ready(
-                        crate::breaker::admit(75_000),
+                        crate::breaker::admit(crate::breaker::muster_budget(sq.mustered)),
                         || muster_point(sq, world, members, frame),
                     ) else {
                         defer(which, sq, world, members, frame);
