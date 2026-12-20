@@ -547,6 +547,9 @@ impl Ops {
             }
         }
         self.tally();
+        // Bound the work of the next gather. A deferred allocation can
+        // otherwise move an entire accumulated pool into one sortie.
+        let attack_limit = p().attack_max_units;
         // 2. Bids for the pool.
         for k in 0..self.len {
             let e = self.roster[k];
@@ -556,7 +559,7 @@ impl Ops {
             let mut best = (0i64, OP_POOL);
             for o in [OP_HOME, OP_ATTACK, OP_HARASS] {
                 let op = &self.ops[o as usize];
-                if op.paused || op.owned >= op.budget {
+                if op.paused || op.owned >= op.budget || (o == OP_ATTACK && op.owned_units >= attack_limit) {
                     continue;
                 }
                 let bid = i64::from(op.priority) * i64::from(Self::suitability(world, o, e.idx));
@@ -586,9 +589,10 @@ impl Ops {
                 {
                     continue;
                 }
+                let mut slots = if taker == OP_ATTACK { attack_limit - t.owned_units } else { i32::MAX };
                 let mut need = t.budget - t.owned;
                 for k in 0..self.len {
-                    if need <= 0 {
+                    if need <= 0 || slots <= 0 {
                         break;
                     }
                     let e = self.roster[k];
@@ -598,7 +602,7 @@ impl Ops {
                         && Self::suitability(world, taker, e.idx) > 0
                         && !(giver == OP_HOME && self.core[..self.core_n].contains(&e.handle))
                     {
-                        self.roster[k].transfer(taker, world.frame, frame);
+                        if self.roster[k].transfer(taker, world.frame, frame) { slots -= 1; }
                         need -= i64::from(e.value);
                     }
                 }
@@ -748,9 +752,10 @@ impl Ops {
         main_attack::prepare(self, world, part, parts);
     }
 
-    /// One planning pass (targets, launches) for every operation.
-    pub fn plan(&mut self, world: &WorldView, strat: &mut Strategy, frame: i32) {
-        if gate!("main", crate::breaker::admit(200_000)) {
+    /// Returns whether the main attack got its planning pass.
+    pub fn plan(&mut self, world: &WorldView, strat: &mut Strategy, frame: i32) -> bool {
+        let planned = gate!("main", crate::breaker::admit(200_000));
+        if planned {
             measured!("main", main_attack::plan(self, world, strat, frame));
         }
         prof!("p6.main");
@@ -761,5 +766,6 @@ impl Ops {
         if crate::breaker::admit(130_000) {
             harass::plan(self, world, strat, frame);
         }
+        planned
     }
 }

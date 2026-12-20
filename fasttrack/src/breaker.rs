@@ -114,6 +114,30 @@ fn fits(left: i32, next: i32, pending: i32) -> bool {
     left >= next + pending + EXIT + MARGIN
 }
 
+/// One phase-6 denial, valid only until tactics consumes this view.
+#[derive(Clone, Copy)]
+pub struct AttackRetry {
+    pub start: i32,
+    pub view: i32,
+    pub allocated: bool,
+}
+
+impl AttackRetry {
+    pub fn current(self, frame: i32, phase: i32, view: i32) -> bool {
+        self.view == view && matches!(phase, 7 | 8) && frame - self.start == phase - 6
+    }
+}
+
+#[test]
+fn attack_retry_expires_before_tactics_or_on_new_view() {
+    let job = AttackRetry { start: 36, view: 30, allocated: false };
+    assert!(job.current(37, 7, 30));
+    assert!(job.current(38, 8, 30));
+    assert!(!job.current(37, 7, 37));
+    assert!(!job.current(39, 9, 30));
+    assert!(!job.current(67, 7, 30));
+}
+
 pub fn wait_for_page(split: bool, ready: bool) -> bool {
     split && !ready
 }

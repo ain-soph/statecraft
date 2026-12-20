@@ -167,6 +167,7 @@ struct Seat {
     deploy_nudges: i32,
     types_logged: bool,
     pending_flush: Option<i32>,
+    attack_retry: Option<breaker::AttackRetry>,
     deadline: breaker::Deadline,
     bombers: squad::reflex::Watch,
     enter_gone_logs: i32,
@@ -186,6 +187,7 @@ impl Seat {
         deploy_nudges: 0,
         types_logged: false,
         pending_flush: None,
+        attack_retry: None,
         deadline: breaker::Deadline::EMPTY,
         bombers: squad::reflex::Watch::EMPTY,
         enter_gone_logs: 0,
@@ -621,7 +623,8 @@ fn tick() {
             seat.strat.escort_cell = seat.prod.harv_threat_cell;
             seat.strat.escort_value = seat.prod.harv_threat_value;
             seat.strat.escort_frame = seat.prod.harv_threat_frame;
-            if gate!("alloc", crate::breaker::admit(200_000)) {
+            let allocated = gate!("alloc", crate::breaker::admit(200_000));
+            if allocated {
                 measured!("alloc", seat.ops.allocate(&seat.world, frame));
             }
             prof!("p6.alloc");
@@ -640,7 +643,10 @@ fn tick() {
             if crate::breaker::admit(100_000) {
                 operations::infiltrate::plan(s, &mut seat.ops, &seat.world, frame);
             }
-            measured!("plan", seat.ops.plan(&seat.world, &mut seat.strat, frame));
+            let planned = measured!("plan", seat.ops.plan(&seat.world, &mut seat.strat, frame));
+            seat.attack_retry = (split && !planned).then_some(breaker::AttackRetry {
+                start: frame, view: seat.world.frame, allocated,
+            });
             prof!("p6.plan");
             measured!("sqplan", squad::plan(s, &mut seat.ops, &seat.world, &seat.strat, frame));
             // ft/k-crew K-02: repair IFVs.
@@ -780,6 +786,24 @@ fn tick() {
                 if crate::breaker::admit(100_000) {
                     log_types(seat, s, frame);
                 }
+            }
+        }
+        // A large bunker pass can exclude both allocation and main planning
+        // on every think. Retry after air planning, before tactics at 9.
+        if split && matches!(phase, 7 | 8)
+            && let Some(job) = seat.attack_retry.take()
+            && job.current(frame, phase, seat.world.frame) && seat.world.sensed
+        {
+            enter(L_OPERATIONS, frame);
+            if phase == 7 {
+                if job.allocated || gate!("alloc", breaker::admit(200_000)) {
+                    if !job.allocated {
+                        measured!("alloc", seat.ops.allocate(&seat.world, frame));
+                    }
+                    seat.attack_retry = Some(breaker::AttackRetry { allocated: true, ..job });
+                }
+            } else if job.allocated && gate!("main", breaker::admit(200_000)) {
+                measured!("main", operations::main_attack::plan(&mut seat.ops, &seat.world, &mut seat.strat, frame));
             }
         }
         if split && seat.world.sensed && (phase - 10).rem_euclid(tac) == 0 {
