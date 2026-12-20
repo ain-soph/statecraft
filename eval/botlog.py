@@ -9,7 +9,11 @@
     python3 eval/botlog.py decisions LOG...                    decision log (FASTTRACK D1): one JSON object per
                                                                `tk` with its candidates (`cd` + `cx`), think-level
                                                                features (`ft op=0`), the operations it started
-                                                               (`oo th=`) with their `oc`, and its `pr` lines
+                                                               (`oo th=`) with their `oc`, and its `pr` lines;
+                                                               `kind` think / fight / prod (L2 production queues)
+    python3 eval/botlog.py econ LOG...                         economy forecast (FASTTRACK L2): one JSON object per
+                                                               mining summary (`ft op=0 g=gm/gx`) with income
+                                                               labels 1800/3600/7200 frames on and the income break
 
 A LOG is one sim-bench output. Bot lines reach it as U1's `module_log tick=N <file> (seat L): <body>` (vera20k
 6fe0d88f4e; L is the engine's launch seat); the `bot seat=N ... launch_seat=L` end line maps L to the --bot seat N.
@@ -565,23 +569,24 @@ def decisions(run, schema=SCHEMA):
         ops = operations(seat)
         cur = {}
         rows = []
-        # The latest summary: (frame, th) of its lines and the groups.
-        last = {'key': None, 't': None, 'g': OrderedDict()}
+        # The latest think-level line of each group (FASTTRACK L2: groups come at different times; the
+        # production context `pe pb pc pu pn px` comes before the production decisions it is for).
+        last, last_t = OrderedDict(), None
         for r in seat.recs:
             if r.tag == 'ft' and r['op'] == 0:
-                if last['key'] != (r.t, r['th']):
-                    last = {'key': (r.t, r['th']), 't': r.t, 'g': OrderedDict()}
-                last['g'][r['g']] = list(r['v'])
+                last[r['g']] = list(r['v'])
+                last_t = r.t
                 if r['th'] in cur:
                     # The summary of that think (written with it or a few frames after it).
-                    cur[r['th']]['feat'], cur[r['th']]['feat_t'] = last['g'], last['t']
+                    cur[r['th']]['feat'][r['g']] = list(r['v'])
+                    cur[r['th']]['feat_t'] = r.t
                 continue
             th = r.f.get('th') if r.tag != 'tk' else r['th']
             if r.tag == 'tk':
                 d = OrderedDict([('file', os.path.basename(run['path'])), ('seat', key), ('th', r['th']),
                                  ('t', r.t)])
                 d.update((k, v) for k, v in r.f.items() if k != 'th')
-                d['cands'], d['feat'], d['feat_t'], d['ops'], d['pr'] = [], last['g'], last['t'], [], []
+                d['cands'], d['feat'], d['feat_t'], d['ops'], d['pr'] = [], OrderedDict(last), last_t, [], []
                 cur[r['th']] = d
                 rows.append(d)
             elif th is None or th not in cur:
@@ -603,6 +608,78 @@ def decisions(run, schema=SCHEMA):
                     ('oc', None if close is None else OrderedDict([('t', close.t)] + list(close.f.items())))]))
             elif r.tag == 'pr':
                 cur[th]['pr'].append(OrderedDict([('t', r.t)] + list(r.f.items())))
+        for d in rows:
+            d['kind'] = decision_kind(d)
+        out.extend(rows)
+    return out
+
+
+def decision_kind(d):
+    """'prod' (a production queue's choice, `cd fam=prod_*`), 'fight' (hold/retreat) or 'think' (operations)."""
+    if any(str(c['fam']).startswith('prod_') for c in d['cands']):
+        return 'prod'
+    if any(c['cx'] is not None and c['cx']['act'] in ('hold', 'retr') for c in d['cands']):
+        return 'fight'
+    return 'think'
+
+
+# Economy forecast (FASTTRACK L2): horizons of the income labels, the drop threshold (share of the running peak),
+# the least running peak that counts (credits a minute) and the first frame a drop counts (the opening's income is
+# still rising).
+ECON_HORIZONS = (1800, 3600, 7200)
+ECON_DROP_PCT = 50
+ECON_DROP_MIN_PEAK = 500
+ECON_DROP_FROM = 2700
+
+
+def econ(run, schema=SCHEMA):
+    """Economy forecast rows (FASTTRACK L2), one per think-level mining summary (`ft op=0 g=gm`) of each seat:
+    `gm` and `gx` (by element name; the gx right after its gm, same th, within 60 frames; None when lost), and the
+    labels: `inc_<N>` the income (gm `inc`, credits a
+    minute) of the summary nearest `t + N` (within 450 frames) for N in ECON_HORIZONS (None past the seat's
+    log); `peak` the running peak of `inc` up to t, `dropped` whether inc is under ECON_DROP_PCT % of it now;
+    `drop_in` frames from t to the first summary at or after t (and at or after ECON_DROP_FROM) whose inc is under
+    ECON_DROP_PCT % of the running peak (that peak at least ECON_DROP_MIN_PEAK), None when none comes before the
+    log ends (`drop_cens`);
+    `drop_t` the seat's first such frame (the game's income break)."""
+    gm_names, gx_names = schema.groups['gm'], schema.groups['gx']
+    out = []
+    for key, seat in run['seats'].items():
+        rows = []
+        for r in seat.recs:
+            if r.tag != 'ft' or r['op'] != 0 or r['g'] not in ('gm', 'gx'):
+                continue
+            if r['g'] == 'gm':
+                rows.append(OrderedDict([('file', os.path.basename(run['path'])), ('seat', key), ('t', r.t),
+                                         ('th', r['th']), ('gm', OrderedDict(zip(gm_names, r['v']))), ('gx', None)]))
+            elif rows and rows[-1]['gx'] is None and rows[-1]['th'] == r['th'] and r.t - rows[-1]['t'] <= 60:
+                # Its gm's pair (the writer may put it a light frame later).
+                rows[-1]['gx'] = OrderedDict(zip(gx_names, r['v']))
+        if not rows:
+            continue
+        end = rows[-1]['t']
+        ts = [d['t'] for d in rows]
+        inc = [d['gm']['inc'] for d in rows]
+        peak, run_peak = [], 0
+        for v in inc:
+            run_peak = max(run_peak, v)
+            peak.append(run_peak)
+        drop = [t >= ECON_DROP_FROM and p >= ECON_DROP_MIN_PEAK and v * 100 < p * ECON_DROP_PCT
+                for t, v, p in zip(ts, inc, peak)]
+        first = next((t for t, x in zip(ts, drop) if x), None)
+        for i, d in enumerate(rows):
+            lab = OrderedDict()
+            for n in ECON_HORIZONS:
+                want = d['t'] + n
+                j = min(range(len(ts)), key=lambda j: abs(ts[j] - want))
+                lab[f'inc_{n}'] = inc[j] if want <= end + 450 and abs(ts[j] - want) <= 450 else None
+            lab['peak'] = peak[i]
+            lab['dropped'] = drop[i]
+            nxt = next((ts[j] for j in range(i, len(ts)) if drop[j]), None)
+            lab['drop_in'] = None if nxt is None else nxt - d['t']
+            lab['drop_cens'] = nxt is None
+            lab['drop_t'] = first
+            d['label'] = lab
         out.extend(rows)
     return out
 
@@ -622,6 +699,8 @@ def main(argv=None):
     lb.add_argument('--horizon', type=int, default=None)
     dc = sub.add_parser('decisions', help='decision log: thinks with candidates, features, results (JSON lines)')
     dc.add_argument('logs', nargs='+')
+    ec = sub.add_parser('econ', help='economy forecast: mining summaries with income labels (JSON lines)')
+    ec.add_argument('logs', nargs='+')
     args = ap.parse_args(argv)
 
     if args.cmd == 'check':
@@ -654,9 +733,10 @@ def main(argv=None):
             with open(args.json, 'w') as fh:
                 json.dump(rows, fh, indent=1)
         return 0
-    if args.cmd == 'decisions':
+    if args.cmd in ('decisions', 'econ'):
+        fn = decisions if args.cmd == 'decisions' else econ
         for path in args.logs:
-            for d in decisions(read_run(path)):
+            for d in fn(read_run(path)):
                 print(json.dumps(d, separators=(',', ':')))
         return 0
     for path in args.logs:

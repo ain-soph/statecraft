@@ -519,6 +519,23 @@ vocab! {
         Towercap = "towercap",
         /// Waypoint marches (item 21).
         Waypoint = "waypoint",
+        // FASTTRACK D1/L2 (user 12-19: building and production choices
+        // scored by the model): one production decision per factory queue,
+        // its candidates (`cx act=`) what that queue could take, or `save`.
+        // Appended: the words above keep their indices.
+        /// The base's building queue (economy, production, tech, depot,
+        /// naval yard, superweapon...).
+        ProdBld = "prod_bld",
+        /// The defence building queue.
+        ProdDef = "prod_def",
+        /// The war factory.
+        ProdVeh = "prod_veh",
+        /// The barracks.
+        ProdInf = "prod_inf",
+        /// The aircraft factory.
+        ProdAir = "prod_air",
+        /// The naval yard.
+        ProdNav = "prod_nav",
     }
 }
 
@@ -531,6 +548,56 @@ vocab! {
         Hold = "hold",
         Retr = "retr",
         Other = "other",
+        // FASTTRACK L2: production candidates (`cd fam=prod_*`), appended.
+        // Building roles:
+        Power = "power",
+        Refinery = "refinery",
+        Barracks = "barracks",
+        /// War factory.
+        Warfact = "warfact",
+        Radar = "radar",
+        /// Service depot (repairs).
+        Depot = "depot",
+        /// Battle lab.
+        Lab = "lab",
+        /// Ore purifier.
+        Purifier = "purifier",
+        /// Industrial plant.
+        Plant = "plant",
+        /// Ground defence building.
+        Defense = "defense",
+        /// Anti-air defence building.
+        Aadef = "aadef",
+        Airfield = "airfield",
+        /// Naval yard.
+        Navyard = "navyard",
+        /// Superweapon building.
+        Sw = "sw",
+        /// Build nothing now: keep the money.
+        Save = "save",
+        // Unit classes (the queue's rule picks the type within the class):
+        /// Main battle tanks and other tank-role vehicles.
+        Tank = "tank",
+        /// Anti-infantry units.
+        Antiinf = "antiinf",
+        /// Anti-air units.
+        Aa = "aa",
+        /// Plain infantry.
+        Inf = "inf",
+        /// Harvester.
+        Harv = "harv",
+        /// MCV (expansion, rebuild, spare yard).
+        Mcv = "mcv",
+        /// Home guard type (Guardian GI).
+        Guard = "guard",
+        /// A type an operation asked for (V3, Prism, snipers, ...).
+        Ask = "ask",
+        /// Aircraft not asked for.
+        Air = "air",
+        /// Ships not asked for.
+        Ship = "ship",
+        /// Any other unit type.
+        Unit = "unit",
     }
 }
 
@@ -661,6 +728,25 @@ vocab! {
         Ge = "ge",
         /// Think-level strategy state.
         Gs = "gs",
+        // FASTTRACK L2, appended. Think-level (every summary):
+        /// Mining: ore left by the own refineries and how fast it goes.
+        Gm = "gm",
+        /// Expansion: free ore fields known, how far.
+        Gx = "gx",
+        // Production context (`ft op=0` before the production decisions of
+        // a think; the latest of each group holds):
+        /// Economy: cash, income, power, harvesters.
+        Pe = "pe",
+        /// Own buildings by role (counts), first part.
+        Pb = "pb",
+        /// Own buildings by role, second part, and values.
+        Pc = "pc",
+        /// Own units by class (values).
+        Pu = "pu",
+        /// Enemy units by class (values), enemy defence.
+        Pn = "pn",
+        /// Side, country, water, threat and raids.
+        Px = "px",
     }
 }
 
@@ -669,7 +755,7 @@ vocab! {
 pub const PRED_GROUPS: usize = 9;
 
 /// Elements of each feature group, in [`FeatGroup`] order.
-pub const FEAT_ELEMENTS: [&[&str]; 12] = [
+pub const FEAT_ELEMENTS: [&[&str]; 20] = [
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl"],
@@ -684,6 +770,14 @@ pub const FEAT_ELEMENTS: [&[&str]; 12] = [
     &["cash", "army", "armyn", "def", "base", "bldn", "harv", "air"],
     &["n", "army", "armyn", "def", "base", "bldn", "harv", "air"],
     &["lvl", "thr", "teta", "reach", "aggr", "home", "atk", "inf"],
+    &["home", "f1", "f2", "f3", "inc", "dep", "empty", "nref"],
+    &["nfld", "neard", "nearv", "bestd", "bestv", "rate", "trip", "exp"],
+    &["cash", "inc", "commit", "pout", "pdrain", "harv", "harvw", "bank"],
+    &["power", "ref", "barr", "fact", "radar", "depot", "lab", "yard"],
+    &["puri", "plant", "def", "aa", "air", "navy", "defv", "base"],
+    &["army", "tank", "inf", "aa", "ainf", "air", "navy", "tankpm"],
+    &["inf", "veh", "air", "reach", "navy", "def", "army", "n"],
+    &["side", "ctry", "water", "nreach", "lvl", "raid", "araid", "hurt"],
 ];
 
 impl FeatGroup {

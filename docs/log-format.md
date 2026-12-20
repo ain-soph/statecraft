@@ -57,7 +57,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `tok/<词表>` | 词表里的一个词（≤8 字符） | 原样 | 词表最长词 |
 | `list` | 1..=8 个 i32 | 逗号分隔 | 95 |
 
-每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 154、`ft` 148、`cx` 147。
+每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 154、`cx` 150、`ft` 148。
 
 ## 3. 记录
 
@@ -84,14 +84,14 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 
 | 词表 | 词 |
 | --- | --- |
-| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push`，再加 FASTTRACK §4.2 括号里的族名 `sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint`（超过 8 字母的缩写：guardrail → `guardrl`、prism-mirage → `prism`、ungarrison → `ungarr`）。新词只加在末尾，旧词序号不变 |
-| `act`（`cx`） | `go hold retr other`：思考的候选是 `go`（该族按它的兵力去它的目标）；交战决策的两个候选是 `hold`（继续打）和 `retr`（撤） |
+| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push`，再加 FASTTRACK §4.2 括号里的族名 `sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint`（超过 8 字母的缩写：guardrail → `guardrl`、prism-mirage → `prism`、ungarrison → `ungarr`），再加生产队列 `prod_bld prod_def prod_veh prod_inf prod_air prod_nav`（FASTTRACK L2：基地建筑、防御建筑、战车工厂、兵营、机场、船厂各一个决策，§6 末）。新词只加在末尾，旧词序号不变 |
+| `act`（`cx`） | `go hold retr other`：思考的候选是 `go`（该族按它的兵力去它的目标）；交战决策的两个候选是 `hold`（继续打）和 `retr`（撤）。生产决策（L2）的候选：建筑 `power refinery barracks warfact radar depot lab purifier plant defense aadef airfield navyard sw`，单位类别 `tank antiinf aa inf harv mcv guard ask air ship unit`，以及 `save`（不造，存钱） |
 | `rej`（放弃原因） | `low budget res excl prereq timing cap risk hold other` |
 | `res`（行动结果） | `done fail wiped retr rway noc cancel recall merge`；`rway` = 途中撤退（未接触就撤），`noc` = 无接触结束 |
 | `why` | `goal timeout ratio urgent budget tgone nounits other` |
 | `end`（交战结束） | `gap retr wiped clear opend` |
 | `src` | `rule model clamp off`（§4.3：规则、规则 × 夹紧后的模型修正、修正撞夹紧、模型跳过取规则值） |
-| `g` | `fo fe ho he cr rg df rf ot`（§6 预测器特征），`go ge gs`（思考级局势摘要，§6 末） |
+| `g` | `fo fe ho he cr rg df rf ot`（§6 预测器特征），`go ge gs`（思考级局势摘要，§6 末），`gm gx`（经济摘要）和 `pe pb pc pu pn px`（生产决策的局面，L2，§6 末） |
 | `what` / `dwhy` | `urg lvl prof aggr share tech expand other` / `threat econ loss gain timer ini other` |
 | `code` / `erat` | `refused invalid notfound readfail oob format invariant other` / `order read find write tick init event log other` |
 | `kind` / `task` | `soft near scan defer init` / `percep infl decide prod ore orders log other` |
@@ -215,8 +215,45 @@ PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考�
 | `gs` 战略状态 | `lvl thr teta reach aggr home atk inf`：紧急等级 0–3，威胁价值，威胁到家帧数（没有写 -1），能及时到家的敌方价值，进攻性 %，守家份额 %，进攻份额 %，整体劣势 0/1 | |
 
 `python3 eval/botlog.py decisions LOG...`：每个 `tk` 一个 JSON 对象：`tk` 的字段，`cands`（同 `th` 的 `cd`，按日志顺序，
-并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`/`feat_t`（同 `th` 的那份 `ft op=0`，否则之前最近的一份，和它写出的帧），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
-还没结束是 `null`），`pr`（同 `th` 的 `pr`）。这是 D3 转换器的输入。
+并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`/`feat_t`（`tk` 那一刻每组 `ft op=0` 最新的一行，再由之后写出的同 `th` 的行覆盖；`feat_t` 是其中最后一行的帧），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
+还没结束是 `null`），`pr`（同 `th` 的 `pr`），`kind`（`think` 行动思考、`fight` 交战、`prod` 生产队列，L2）。这是 D3 转换器的输入。
+
+**生产决策**（FASTTRACK L2，用户 12-19：造什么由模型打分）。sc-fast 每次生产思考后（晚 4 帧），对每个能接单的队列
+（基地建筑、防御建筑、战车工厂、兵营、机场、船厂），这次下了单就记一个决策；没下单的队列每 450 帧最多记一个 `save`
+决策。一个决策是 `tk`（`pick` 1 = 下了单，0 = 没下）加每个候选一对 `cd`+`cx`，候选是该队列此刻能造的每个建筑角色或
+单位类别，再加 `save`：
+
+- `cd fam=prod_*`：`tgt=-`；`net` 规则分 = 规则要它时分配器给它的出价优先级（经济建筑 90，雷达/维修厂 70，其余按
+  战略的进攻份额；单位按 `pick_unit` 的单位分折算到兵种出价），规则不要时 0；`ps` 空闲钱能付它造价的千分比；`lo`
+  造价；`dur=0`；`sel` 该队列实际下的单（没下就是 `save`）；`rej`：`budget` 规则选了它但钱不够，`excl` 规则也要它但
+  选了别的，`cap` 开局兵营上限，`other` 规则从不造（超武），`low` 规则不要。
+- `cx`：`act` 造什么；`n`、`val` 我方该角色/类别现有的数量和价值；`bud` 空闲钱（钱减去在造的余款）；`pri` 它会拿到的
+  出价优先级；`eta=-`；`def` 造价；`en` 它针对的敌方价值（防空、飞机 → 敌方空军；反步兵、步兵 → 敌步兵；坦克 → 敌战车；
+  防御、维修厂、工厂 → 敌方最大机动部队；船厂、舰船 → 敌方海军）。
+
+决策之前写局面 `ft op=0 th=<本轮第一个生产决策>`（`pe pu pn px` 每次写，`pb pc` 变了才写；读的一方取每组最新的一行）：
+
+| 组 | 元素 | 单位 |
+| --- | --- | --- |
+| `pe` 经济 | `cash inc commit pout pdrain harv harvw bank`：钱，bot 自己算的收入（钱 + 花费，每分钟），在造余款，发电，耗电，矿车数，想要的矿车数，钱压线的帧数 | 价值；每 900 帧 |
+| `pb` 建筑一 | `power ref barr fact radar depot lab yard`：电厂、矿厂、兵营、战车工厂、雷达、维修厂、实验室、基地车数量（含工厂里在造的） | 个 |
+| `pc` 建筑二 | `puri plant def aa air navy defv base`：矿石精炼器、工业工厂、防御、防空、机场、船厂数量，防御价值，基地价值 | 个；价值 |
+| `pu` 我方部队 | `army tank inf aa ainf air navy tankpm`：机动部队价值，坦克、步兵、对空（含防空建筑）、反步兵（坦克算一半）、空军、海军价值，坦克占比 | 价值；千分比 |
+| `pn` 敌方 | `inf veh air reach navy def army n`：敌步兵、战车、空军价值，能及时飞到我家的空军价值，海军价值，固定防御价值，最大一家的机动部队价值，敌方家数 | 价值 |
+| `px` 局势 | `side ctry water nreach lvl raid araid hurt`：阵营（0 盟军、1 苏军、2 尤里、3 其他、-1 不明），国家序号，家附近有水（0/1，还没读是 -1），水路通敌方基地（0/1/-1），紧急等级，距上次基地遇袭帧数，距上次空袭帧数（没有写 -1），基地车受伤（0/1） | |
+
+**经济摘要**（L2，用户 12-19：中期经济断档要能提前看到）：约每 900 帧一份 `ft op=0 th=<最近一次行动思考>`，`gm` 后跟 `gx`
+（写出可能差一个轻帧）：
+
+| 组 | 元素 | 单位 |
+| --- | --- | --- |
+| `gm` 采矿 | `home f1 f2 f3 inc dep empty nref`：我方矿厂 15 格内的矿（每块只算一次），最大三个矿厂 12 格内的矿，采矿收入（钱上涨之和，近 3,600 帧，每分钟），家门口矿的减少速度（近两份摘要之间，每分钟；矿厂数变了写 0），按 `home ÷ inc` 估的采空帧数（没收入写 -1），矿厂数 | 价值；帧 |
+| `gx` 扩张 | `nfld neard nearv bestd bestv rate trip exp`：已知可扩张矿区数（没被任何矿厂 12 格、我方基地车 25 格占的 300+ 矿块，按 10 格聚成矿区，够扩张最小值的），最近一个的距离和矿量，最大一个的距离和矿量（没有写 -1、0），每辆矿车的产出，矿车平均单程，已扩张次数 | 格；价值 |
+
+`python3 eval/botlog.py econ LOG...`：每份 `gm` 一个 JSON 对象，带 `gm`、`gx` 和预测标签：`inc_1800`/`inc_3600`/`inc_7200`
+（N 帧后那份摘要的 `inc`，超出日志写 `null`），`peak`（到此为止 `inc` 的峰值），`dropped`（此刻低于峰值的 50%），`drop_in`
+（从此刻到首次低于当时峰值 50% 的帧数；只算 2,700 帧以后、峰值至少 500 的；日志结束前没有就是 `null`，`drop_cens`
+为真），`drop_t`（该座位第一次断档的帧）。
 
 `cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记
 按对方当前护甲构成（各护甲种类的血量占比）加权求和后的一个数，每个方向两项（全部、射程内）。需要矩阵时由能力表和

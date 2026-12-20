@@ -16,6 +16,21 @@ SC1 cx q=6 t=1515 th=5 k=2 act=retr n=12 val=9600 bud=0 pri=80 eta=- def=0 en=52
 SC1 ft q=6 t=1500 op=0 th=4 g=go v=2400,11200,22,3500,9800,14,3,0
 SC1 ft q=6 t=1500 op=0 th=4 g=ge v=1,8800,17,4200,12000,19,4,1600
 SC1 ft q=6 t=1500 op=0 th=4 g=gs v=1,3200,450,5100,100,35,65,0
+SC1 ft q=6 t=1500 op=0 th=4 g=gm v=42000,18000,15000,9000,1450,1300,26068,3
+SC1 ft q=6 t=1500 op=0 th=4 g=gx v=4,38,9500,61,16000,520,9,1
+SC1 ft q=6 t=1519 op=0 th=6 g=pe v=2400,1450,600,500,380,4,4,0
+SC1 ft q=6 t=1519 op=0 th=6 g=pb v=2,2,1,1,1,0,0,1
+SC1 ft q=6 t=1519 op=0 th=6 g=pc v=0,0,2,0,0,0,1600,9800
+SC1 ft q=6 t=1519 op=0 th=6 g=pu v=11200,7000,1200,900,1600,0,0,625
+SC1 ft q=6 t=1519 op=0 th=6 g=pn v=900,7900,1600,800,0,4200,8800,17
+SC1 ft q=6 t=1519 op=0 th=6 g=px v=1,3,0,0,1,240,-1,0
+SC1 tk q=6 t=1519 th=6 cand=3 pre=3 pick=1 keep=0 cost=45500
+SC1 cd q=6 t=1519 th=6 k=1 fam=prod_bld tgt=- net=90 adj=- ps=1000 lo=2000 dur=0 sel=1 rej=-
+SC1 cx q=6 t=1519 th=6 k=1 act=refinery n=2 val=4000 bud=1800 pri=90 eta=- def=2000 en=0
+SC1 cd q=6 t=1519 th=6 k=2 fam=prod_bld tgt=- net=0 adj=- ps=1000 lo=800 dur=0 sel=0 rej=low
+SC1 cx q=6 t=1519 th=6 k=2 act=depot n=0 val=0 bud=1800 pri=70 eta=- def=800 en=7900
+SC1 cd q=6 t=1519 th=6 k=3 fam=prod_veh tgt=- net=0 adj=- ps=1000 lo=0 dur=0 sel=0 rej=low
+SC1 cx q=6 t=1519 th=6 k=3 act=save n=0 val=0 bud=1800 pri=0 eta=- def=0 en=0
 SC1 oo q=7 t=1500 op=12 th=4 fam=main tgt=81,64 n=14 val=11200 eta=420
 SC1 pr q=8 t=1500 op=12 th=4 src=model pc=820 lo=310 ko=560 dur=240 blo=350 bko=500
 SC1 ft q=9 t=1500 op=12 th=4 g=fo v=5400,1200,0,2600,0,4100,2900,14

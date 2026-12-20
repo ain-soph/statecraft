@@ -485,6 +485,76 @@ class Decisions(Base):
             self.assertEqual(botlog.main(['decisions', self.write('\n'.join(b.out + end_lines()) + '\n')]), 0)
         self.assertEqual(len(buf.getvalue().splitlines()), 2)
 
+    def test_production_decisions(self):
+        """FASTTRACK L2: the production context comes before the queue's tk; each group's latest line holds."""
+        b = Lines()
+        for g, v in (('go', '1,2,3,4,5,6,7,8'), ('ge', '1,2,3,4,5,6,7,8'), ('gs', '1,2,3,4,5,6,7,8')):
+            b.sc(95, 'ft', f'op=0 th=1 g={g} v={v}')
+        for g in ('pe', 'pb', 'pc', 'pu', 'pn', 'px'):
+            b.sc(109, 'ft', f'op=0 th=2 g={g} v=1,2,3,4,5,6,7,8')
+        b.sc(109, 'tk', 'th=2 cand=2 pre=2 pick=1 keep=0 cost=32500')
+        b.sc(109, 'cd', 'th=2 k=1 fam=prod_bld tgt=- net=90 adj=- ps=1000 lo=2000 dur=0 sel=1 rej=-')
+        b.sc(109, 'cx', 'th=2 k=1 act=refinery n=1 val=2000 bud=2400 pri=90 eta=- def=2000 en=0')
+        b.sc(110, 'cd', 'th=2 k=2 fam=prod_bld tgt=- net=0 adj=- ps=1000 lo=0 dur=0 sel=0 rej=low')
+        b.sc(110, 'cx', 'th=2 k=2 act=save n=0 val=0 bud=2400 pri=0 eta=- def=0 en=0')
+        # A later production think sends only the groups that changed.
+        b.sc(139, 'ft', 'op=0 th=3 g=pe v=9,9,9,9,9,9,9,9')
+        b.sc(139, 'tk', 'th=3 cand=1 pre=1 pick=0 keep=0 cost=19500')
+        b.sc(139, 'cd', 'th=3 k=1 fam=prod_veh tgt=- net=0 adj=- ps=0 lo=0 dur=0 sel=1 rej=-')
+        b.sc(139, 'cx', 'th=3 k=1 act=save n=0 val=0 bud=0 pri=0 eta=- def=0 en=0')
+        one, two = botlog.decisions(self.run_of(b))
+        self.assertEqual(one['kind'], 'prod')
+        self.assertEqual(list(one['feat']), ['go', 'ge', 'gs', 'pe', 'pb', 'pc', 'pu', 'pn', 'px'])
+        self.assertEqual(one['feat_t'], 109)
+        self.assertEqual([c['cx']['act'] for c in one['cands']], ['refinery', 'save'])
+        self.assertEqual(two['feat']['pe'], [9] * 8)
+        self.assertEqual(two['feat']['pb'], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual((two['pick'], two['kind']), (0, 'prod'))
+
+    def test_kinds(self):
+        b = Lines()
+        b.sc(93, 'tk', 'th=1 cand=1 pre=1 pick=1 keep=0 cost=6500')
+        b.sc(93, 'cd', 'th=1 k=1 fam=main tgt=50,50 net=60 adj=- ps=615 lo=200 dur=300 sel=1 rej=-')
+        b.sc(94, 'tk', 'th=2 cand=1 pre=1 pick=1 keep=0 cost=6500')
+        b.sc(94, 'cd', 'th=2 k=1 fam=main tgt=50,50 net=60 adj=- ps=615 lo=200 dur=0 sel=1 rej=-')
+        b.sc(94, 'cx', 'th=2 k=1 act=hold n=7 val=700 bud=0 pri=100 eta=- def=0 en=900')
+        self.assertEqual([d['kind'] for d in botlog.decisions(self.run_of(b))], ['think', 'fight'])
+
+
+class Econ(Base):
+    """FASTTRACK L2: income labels N frames on and the income break from the mining summaries."""
+
+    def test_econ_labels(self):
+        b = Lines()
+        incs = [0, 600, 1200, 1500, 1400, 1300, 900, 700, 650, 1000, 1100]
+        for i, inc in enumerate(incs):
+            t = 100 + 900 * i
+            b.sc(t, 'ft', f'op=0 th={i + 1} g=gm v=40000,20000,10000,0,{inc},0,-1,2')
+            b.sc(t, 'ft', f'op=0 th={i + 1} g=gx v=3,40,9000,60,15000,500,9,0')
+        rows = botlog.econ(self.run_of(b))
+        self.assertEqual(len(rows), len(incs))
+        first = rows[0]
+        self.assertEqual(first['gm']['inc'], 0)
+        self.assertEqual(first['gx']['nfld'], 3)
+        lab = first['label']
+        self.assertEqual((lab['inc_1800'], lab['inc_3600'], lab['inc_7200']), (1200, 1400, 650))
+        # Peak 1500 at t=2800; 700 < 750 at t=6400 is the first break.
+        self.assertEqual(lab['drop_t'], 6400)
+        self.assertEqual(lab['drop_in'], 6300)
+        self.assertFalse(lab['drop_cens'])
+        self.assertEqual(rows[6]['label']['drop_in'], 0 + 900)
+        self.assertTrue(rows[7]['label']['dropped'])
+        last = rows[-1]['label']
+        self.assertIsNone(last['inc_1800'])
+        self.assertIsNone(last['drop_in'])
+        self.assertTrue(last['drop_cens'])
+        # 1000 < 1500/2 is false: back over the line.
+        self.assertFalse(rows[9]['label']['dropped'])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(botlog.main(['econ', self.write('\n'.join(b.out + end_lines()) + '\n')]), 0)
+        self.assertEqual(len(buf.getvalue().splitlines()), len(incs))
+
 
 if __name__ == '__main__':
     unittest.main()
