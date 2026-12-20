@@ -50,6 +50,9 @@ MODULE_LOG = re.compile(r'^module_log tick=(\d+) (.*)$')
 PREFIX = re.compile(r'^([A-Za-z0-9][A-Za-z0-9 ._-]*?) \(seat (\d+)\): (.*)$')
 FULL = '(the log is full'
 BOT_OPS = re.compile(r'^BOT_OPS (seat=\d+.*)$')
+# The bot's legacy free-text production line (every 900 frames): its frame and the buildings sold so far.
+SC_PROD2 = re.compile(r'^SC prod2 f=(\d+) .*\bsold=(\d+)\b')
+COMPUTER_N = re.compile(r'^Computer(\d+)$')
 
 RANGES = {'n': (0, 65535), 'u': (0, 2 ** 32 - 1), 'i': (-2 ** 31, 2 ** 31 - 1), 'pm': (0, 1000), 'b': (0, 1),
           'hex': (0, 2 ** 32 - 1)}
@@ -421,6 +424,7 @@ class SeatLog:
         self.bad = []        # (tick, body, LineError)
         self.lanes = []      # (tick, kind, fields) of the text lines of a `LANES` kind
         self.lane_bad = []   # (tick, body, LaneError)
+        self.sold = []       # (frame, buildings sold so far) of the legacy `SC prod2 f= ... sold=` lines
         self.q_jumps = []    # (tick of the line before, tick of this line, lines missing in between)
         self.nolog = True    # no line at all from this seat
         self._q = None
@@ -436,6 +440,9 @@ class SeatLog:
                     self.lanes.append((tick,) + parse_lane(body, kind))
                 except LaneError as e:
                     self.lane_bad.append((tick, body, e))
+            m = SC_PROD2.match(body)
+            if m:
+                self.sold.append((int(m.group(1)), int(m.group(2))))
             return
         try:
             rec = parse_body(body, schema)
@@ -784,23 +791,76 @@ def decision_kind(d):
 
 # Economy forecast (FASTTRACK L2): horizons of the income labels, the drop threshold (share of the running peak),
 # the least running peak that counts (credits a minute) and the first frame a drop counts (the opening's income is
-# still rising).
+# still rising). ECON_INC_BUCKETS x ECON_INC_FRAMES is the bot's `gm inc` window (prod_log.rs MINED_BUCKETS,
+# MINED_FRAMES: the current bucket and the seven before it).
 ECON_HORIZONS = (1800, 3600, 7200)
 ECON_DROP_PCT = 50
 ECON_DROP_MIN_PEAK = 500
 ECON_DROP_FROM = 2700
+ECON_INC_BUCKETS = 8
+ECON_INC_FRAMES = 450
+
+
+def _inc_window(t):
+    """(first frame, frames) of the bot's `gm inc` window at frame t (prod_log.rs mined_per_minute)."""
+    b = t // ECON_INC_FRAMES
+    lo = max(0, (b - ECON_INC_BUCKETS + 1) * ECON_INC_FRAMES)
+    span = min((ECON_INC_BUCKETS - 1) * ECON_INC_FRAMES + t % ECON_INC_FRAMES + 1, max(t, 1))
+    return lo, max(span, 1)
+
+
+def seat_end(run, key):
+    """How the seat's game ended, for the income-break risk set: (kind, frame). kind `stopped` (the bot was
+    stopped), `elim` (its house was defeated: a competing event), `won` (the match was decided without it losing)
+    or `cap` (the run hit its tick limit); all but `elim` are right censoring."""
+    obs_end, stopped = log_end(run, key)
+    if stopped:
+        return 'stopped', obs_end
+    end = run['end']
+    house = end['bots'].get(str(key), {}).get('house')
+    if house in end['defeat']:
+        return 'elim', end['defeat'][house]
+    if end['decided'] is not None:
+        return 'won', end['decided']
+    return 'cap', obs_end
+
+
+def refunds(run, key):
+    """The seat's sale refunds, to strip from `gm inc` (it sums every rise of the money, sales included):
+    ('econ', [(tick, credits)]) from sim-bench's ECON `ev=sell` lines (vera20k local commit 51a81bc546: every
+    `type_refund` payout of house Computer<N>: buildings, upgrades, units sold at a depot, undeploys, grinders) when
+    the run has ECON lines; else ('sold', [(frame, buildings sold so far)]) from the bot's `SC prod2` lines (when
+    its own sales happened, not what they paid; depot unit sales are not in it); else ('none', [])."""
+    end = run['end']
+    if end['econ']:
+        m = COMPUTER_N.match(str(end['bots'].get(str(key), {}).get('house', '')))
+        ev = end['econ'].get(m.group(1), []) if m else []
+        return 'econ', [(int(d['tick']), int(d['refund'])) for d in ev
+                        if d.get('ev') == 'sell' and str(d.get('tick', '')).isdigit()
+                        and SINT.match(str(d.get('refund', '')))]
+    seat = run['seats'].get(key)
+    if seat is not None and seat.sold:
+        return 'sold', list(seat.sold)
+    return 'none', []
 
 
 def econ(run, schema=SCHEMA):
     """Economy forecast rows (FASTTRACK L2), one per think-level mining summary (`ft op=0 g=gm`) of each seat:
-    `gm` and `gx` (by element name; the gx right after its gm, same th, within 60 frames; None when lost), and the
-    labels: `inc_<N>` the income (gm `inc`, credits a
-    minute) of the summary nearest `t + N` (within 450 frames) for N in ECON_HORIZONS (None past the seat's
-    log); `peak` the running peak of `inc` up to t, `dropped` whether inc is under ECON_DROP_PCT % of it now;
-    `drop_in` frames from t to the first summary at or after t (and at or after ECON_DROP_FROM) whose inc is under
-    ECON_DROP_PCT % of the running peak (that peak at least ECON_DROP_MIN_PEAK), None when none comes before the
-    log ends (`drop_cens`);
-    `drop_t` the seat's first such frame (the game's income break)."""
+    `gm` and `gx` (by element name; the gx right after its gm, same th, within 60 frames; None when lost; `gm inc`
+    as the bot saw it), `refund_src` (`refunds`) and `label`:
+    - `inc`: the income the labels use: gm `inc` less the sale refunds paid in its window (credits a minute,
+      `refund`; source `econ`); None when sales of unknown value fall in the window (source `sold`); gm `inc` as is
+      when the run says nothing about sales (source `none`).
+    - `inc_<N>`: the label `inc` of the summary nearest `t + N` (within 450 frames) for N in ECON_HORIZONS (None
+      past the seat's log or when that `inc` is None).
+    - `peak`: the running peak of `inc` up to t; `dropped`: inc is under ECON_DROP_PCT % of it now (from
+      ECON_DROP_FROM, peak at least ECON_DROP_MIN_PEAK). `drop_t`: the seat's first such frame (the income break).
+    - First-drop risk set (M2 DECISION vote 7): `drop_risk` is t < drop_t (every row when no break). Rows at or
+      after the break, recovered ones too, are out of it: `drop_in`, `drop_end`, `end_in`, `drop_cens` None. In it:
+      `drop_end` `drop` (the break came: `drop_in` = drop_t - t), `elim` (the house was defeated first: a
+      competing event) or `cens` (the game ended otherwise: tick cap, a win, the bot stopped); `end_in` the frames
+      to that end (defeat frame for `elim`; the last summary for `cens`); `drop_cens` is `drop_end == 'cens'`.
+    - `end`: the seat's `seat_end` kind."""
     gm_names, gx_names = schema.groups['gm'], schema.groups['gx']
     out = []
     for key, seat in run['seats'].items():
@@ -817,27 +877,57 @@ def econ(run, schema=SCHEMA):
         if not rows:
             continue
         end = rows[-1]['t']
+        end_kind, end_frame = seat_end(run, key)
+        src, ev = refunds(run, key)
         ts = [d['t'] for d in rows]
-        inc = [d['gm']['inc'] for d in rows]
+        inc, refund = [], []
+        for d in rows:
+            raw = d['gm']['inc']
+            lo, span = _inc_window(d['t'])
+            if src == 'econ':
+                cr = sum(c for tick, c in ev if lo <= tick <= d['t'])
+                refund.append(cr * 900 // span)
+                inc.append(max(0, raw - refund[-1]))
+            elif src == 'sold':
+                # A sale between two prod2 lines (counter up) whose interval meets the window: value unknown.
+                hit = any(n1 > n0 and f1 >= lo and f0 < d['t'] for (f0, n0), (f1, n1) in zip(ev, ev[1:]))
+                refund.append(None)
+                inc.append(None if hit else raw)
+            else:
+                refund.append(None)
+                inc.append(raw)
         peak, run_peak = [], 0
         for v in inc:
-            run_peak = max(run_peak, v)
+            run_peak = max(run_peak, v or 0)
             peak.append(run_peak)
-        drop = [t >= ECON_DROP_FROM and p >= ECON_DROP_MIN_PEAK and v * 100 < p * ECON_DROP_PCT
+        drop = [v is not None and t >= ECON_DROP_FROM and p >= ECON_DROP_MIN_PEAK and v * 100 < p * ECON_DROP_PCT
                 for t, v, p in zip(ts, inc, peak)]
         first = next((t for t, x in zip(ts, drop) if x), None)
         for i, d in enumerate(rows):
             lab = OrderedDict()
+            lab['inc'] = inc[i]
+            lab['refund'] = refund[i]
             for n in ECON_HORIZONS:
                 want = d['t'] + n
                 j = min(range(len(ts)), key=lambda j: abs(ts[j] - want))
                 lab[f'inc_{n}'] = inc[j] if want <= end + 450 and abs(ts[j] - want) <= 450 else None
             lab['peak'] = peak[i]
             lab['dropped'] = drop[i]
-            nxt = next((ts[j] for j in range(i, len(ts)) if drop[j]), None)
-            lab['drop_in'] = None if nxt is None else nxt - d['t']
-            lab['drop_cens'] = nxt is None
+            risk = first is None or d['t'] < first
+            lab['drop_risk'] = risk
+            if not risk:
+                lab['drop_in'] = lab['drop_end'] = lab['end_in'] = lab['drop_cens'] = None
+            elif first is not None:
+                lab['drop_in'], lab['drop_end'], lab['end_in'] = first - d['t'], 'drop', first - d['t']
+            elif end_kind == 'elim':
+                lab['drop_in'], lab['drop_end'], lab['end_in'] = None, 'elim', max(end_frame, end) - d['t']
+            else:
+                lab['drop_in'], lab['drop_end'], lab['end_in'] = None, 'cens', end - d['t']
+            if risk:
+                lab['drop_cens'] = lab['drop_end'] == 'cens'
             lab['drop_t'] = first
+            lab['end'] = end_kind
+            d['refund_src'] = src
             d['label'] = lab
         out.extend(rows)
     return out

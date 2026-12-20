@@ -546,14 +546,109 @@ class Econ(Base):
         self.assertTrue(rows[7]['label']['dropped'])
         last = rows[-1]['label']
         self.assertIsNone(last['inc_1800'])
+        # Rows at or after the break are out of the first-drop risk set.
+        self.assertFalse(last['drop_risk'])
         self.assertIsNone(last['drop_in'])
-        self.assertTrue(last['drop_cens'])
+        self.assertIsNone(last['drop_cens'])
+        self.assertEqual(rows[0]['refund_src'], 'none')
+        self.assertEqual(lab['inc'], 0)
         # 1000 < 1500/2 is false: back over the line.
         self.assertFalse(rows[9]['label']['dropped'])
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(botlog.main(['econ', self.write('\n'.join(b.out + end_lines()) + '\n')]), 0)
         self.assertEqual(len(buf.getvalue().splitlines()), len(incs))
+
+    @staticmethod
+    def summaries(b, incs, t0=900, step=900):
+        for i, inc in enumerate(incs):
+            t = t0 + step * i
+            b.sc(t, 'ft', f'op=0 th={i + 1} g=gm v=40000,20000,10000,0,{inc},0,-1,2')
+            b.sc(t, 'ft', f'op=0 th={i + 1} g=gx v=3,40,9000,60,15000,500,9,0')
+
+    def econ_of(self, b, extra=(), **end):
+        return botlog.econ(botlog.read_run(self.write('\n'.join(b.out + list(extra) + end_lines(**end)) + '\n')))
+
+    def test_first_drop_risk_set(self):
+        """M2 review (t6-codex, t8-claude): incomes 400/1200/500/1100/300 every 900 frames. The old labels gave the
+        break row drop_in=0 (a trivial label) and the recovered row 3600 drop_in=900 (a recurrent drop)."""
+        b = Lines()
+        self.summaries(b, [400, 1200, 500, 1100, 300])
+        rows = self.econ_of(b, ticks=6000)
+        labs = [r['label'] for r in rows]
+        self.assertEqual([x['drop_t'] for x in labs], [2700] * 5)
+        self.assertEqual([x['dropped'] for x in labs], [False, False, True, False, True])
+        self.assertEqual([x['drop_risk'] for x in labs], [True, True, False, False, False])
+        self.assertEqual([x['drop_in'] for x in labs], [1800, 900, None, None, None])
+        self.assertEqual([x['drop_end'] for x in labs], ['drop', 'drop', None, None, None])
+        self.assertEqual([x['drop_cens'] for x in labs], [False, False, None, None, None])
+        self.assertEqual(labs[0]['end'], 'cap')
+
+    def test_elimination_is_a_competing_event(self):
+        b = Lines()
+        self.summaries(b, [400, 1200, 1100, 1000])
+        rows = self.econ_of(b, ['tick=4000 defeated Computer1 (computer, bot)',
+                                'tick=4000 match decided, left: Computer2 (computer, Original AI)'], ticks=4000)
+        labs = [r['label'] for r in rows]
+        self.assertTrue(all(x['drop_risk'] for x in labs))
+        self.assertEqual({x['drop_end'] for x in labs}, {'elim'})
+        self.assertEqual([x['end_in'] for x in labs], [3100, 2200, 1300, 400])
+        self.assertEqual({x['drop_cens'] for x in labs}, {False})
+        self.assertEqual(labs[0]['end'], 'elim')
+
+    def test_cap_win_and_stop_are_censoring(self):
+        for extra, end, kind in (((), {}, 'cap'),
+                                 (('tick=4000 defeated Computer2 (computer, Original AI)',
+                                   'tick=4000 match decided, left: Computer1 (computer, bot)'), {}, 'won'),
+                                 ((), {'bots': ((1, 2, 'yes', '3900'),)}, 'stopped')):
+            b = Lines()
+            self.summaries(b, [400, 1200, 1100, 1000])
+            labs = [r['label'] for r in self.econ_of(b, extra, ticks=6000, **end)]
+            self.assertEqual({x['drop_end'] for x in labs}, {'cens'}, kind)
+            self.assertEqual({x['drop_cens'] for x in labs}, {True}, kind)
+            self.assertEqual([x['end_in'] for x in labs], [2700, 1800, 900, 0], kind)
+            self.assertEqual(labs[0]['end'], kind)
+
+    # Raw gm inc 1800 from t=4049 on is a 4,000-credit sale at 4000 (1,000 a minute over the 3,600-frame window);
+    # left in, the 1,800 peak makes 800 a false break.
+    SALE_INCS = [0, 600, 800, 800, 1800, 1800, 1800, 1800, 800, 800]
+
+    def test_sale_refunds_stripped_from_econ_lines(self):
+        b = Lines()
+        self.summaries(b, self.SALE_INCS, t0=449)
+        econ = ['ECON seat=1 tick=0 ev=start pr=0 cmd=1 diff=0 rof=1.000000 grant=0 money=10000 pb=1.000000'
+                ' rp=0.500000',
+                'ECON seat=1 tick=4000 ev=sell site=bld type=GAPOWR pr=0 soy=0 cost=4000 refund=4000',
+                'ECON seat=2 tick=4100 ev=sell site=bld type=NAPOWR pr=0 soy=0 cost=800 refund=800']
+        rows = self.econ_of(b, econ, ticks=10000)
+        self.assertEqual({r['refund_src'] for r in rows}, {'econ'})
+        labs = [r['label'] for r in rows]
+        self.assertEqual([x['refund'] for x in labs], [0, 0, 0, 0, 1000, 1000, 1000, 1000, 0, 0])
+        self.assertEqual([x['inc'] for x in labs], [0, 600, 800, 800, 800, 800, 800, 800, 800, 800])
+        self.assertEqual(rows[4]['gm']['inc'], 1800)  # the feature stays what the bot saw
+        self.assertEqual(labs[2]['inc_1800'], 800)
+        self.assertIsNone(labs[0]['drop_t'])
+        self.assertEqual(labs[0]['peak'], 0)
+        self.assertEqual(labs[-1]['peak'], 800)
+        # Without the strip the same summaries break at 7649.
+        b = Lines()
+        self.summaries(b, self.SALE_INCS, t0=449)
+        self.assertEqual(self.econ_of(b, ticks=10000)[0]['label']['drop_t'], 7649)
+
+    def test_sales_of_unknown_value_mask_the_income(self):
+        b = Lines()
+        self.summaries(b, self.SALE_INCS, t0=449)
+        for k in range(11):
+            f = 12 + 900 * k
+            b.raw(f + 1, f'SC prod2 f={f} seat=0 inf=0 veh=0 harv_built=0 mcv=0 asked=0 b=0/0 placed=0'
+                         f' place_rf=0 cancel=0 sold={1 if f > 4000 else 0} harvest=0 deploys=0')
+        rows = self.econ_of(b, ticks=10000)
+        self.assertEqual({r['refund_src'] for r in rows}, {'sold'})
+        labs = [r['label'] for r in rows]
+        self.assertEqual([x['inc'] for x in labs], [0, 600, 800, 800, None, None, None, None, None, 800])
+        self.assertEqual(labs[0]['inc_3600'], None)  # the summary at 4049 is masked
+        self.assertEqual([x['dropped'] for x in labs], [False] * 10)
+        self.assertIsNone(labs[0]['drop_t'])
 
 
 # One real line of each lane kind (sim-bench / scn smokes of ft/main and its lanes, 2026-12-19).
