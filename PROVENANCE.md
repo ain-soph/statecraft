@@ -148,3 +148,4 @@
 | `fasttrack/src/production.rs` | statecraft-draft `e5ac794`:`src/production.rs` | 守家坦克核心与补产 |
 | `fasttrack/src/operations/air_defense.rs` | statecraft-draft `e89ec10`:`src/operations/air_defense.rs` | 机动防空与拦截特征 |
 | `fasttrack/src/operations/mother.rs` | statecraft-draft `8f1048a`:`src/operations/mother.rs` | 远程猎杀母舰与应答候选 |
+| `scenarios/*.py`, `scenarios/x14/*.scn` | M2 场景工具同名文件（2026-12-19 快照） | 场景生成、探测、断言与统计，外置资源路径，移除地图提取依赖 |

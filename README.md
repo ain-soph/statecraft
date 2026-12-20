@@ -23,6 +23,7 @@ VERA20K（红警 2 / 尤里的复仇引擎）的电脑对手 bot：一个 `vera:
 | `scripts/check-wasm.py` | 不用引擎，按 vera20k `bbc59d12b3` 的加载规则检查 `.wasm` 能否入座 |
 | `scripts/wasm-install.py` | `build-wasm.sh` 用：从 cargo 的 JSON 输出取产物、检查、拷贝、写校验和 |
 | `docs/` | 规格文档：`log-format.md`（bot 结构化日志 `SC1`，S3）及其 `log-format.schema.tsv`（由 `crates/core/src/botlog.rs` 生成）、`log-format.samples.txt` |
+| `scenarios/` | 短场景生成、行为断言和配对统计，见目录说明 |
 | `eval/` | 评估统计：`pair.py`（得分率、换座位配对差、按图分层 + 种子聚类自助法、硬目标检验，DESIGN §8.2，P0-TASKS S2）；`botlog.py`（读 bot 的 `SC1` 日志行：按座位汇总交战/行动/缺口，导出交战预测器标签，P0-TASKS S3）；`tests/` 是它们的单元测试 |
 | `train/` | QAT 训练、导出和整数参考实现（Python，不进 wasm、不进引擎；DESIGN §2.3、§4.4、§4.5，P0-TASKS Q1）：`intref.py` 整数规格的标准答案、`bounds.py` 上界证明、`export.py`、`qat/` fake-quant、`pipeline/` 训练骨架；自己的 venv `train/.venv`，见 `train/README.md` |
 | `PROVENANCE.md` | 搬运和 vendored 文件的来源表 |

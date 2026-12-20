@@ -1,0 +1,40 @@
+map XMP08T2.MAP
+seed 1
+seat 1 dummy Americans pos=0
+seat 2 dummy Russia pos=1
+clear 1
+clear 2
+credits 1 9000
+spawn 1 GACNST @1 0 0 tag=yard1
+spawn 1 GAPOWR @1 5 0
+spawn 1 GAPILE @1 0 5
+spawn 1 GAPOWR @1 -7 -8 tag=anchor
+spawn 2 NACNST @2 0 0
+spawn 1 GAWALL 21 44
+spawn 1 GAWALL 22 44
+spawn 1 GAWALL 23 44
+spawn 1 GAWALL 24 44
+spawn 1 GAWALL 25 44
+spawn 1 GAWALL 26 44
+spawn 1 GAWALL 21 48
+spawn 1 GAWALL 22 48
+spawn 1 GAWALL 23 48
+spawn 1 GAWALL 24 48
+spawn 1 GAWALL 25 48
+spawn 1 GAWALL 26 48
+spawn 1 GAWALL 21 45
+spawn 1 GAWALL 21 46
+spawn 1 GAWALL 21 47
+spawn 1 GAWALL 26 45
+spawn 1 GAWALL 26 46
+spawn 1 GAWALL 26 47
+order 1 - build GAREFN at=1
+order 1 - place GAREFN 22 45 at=1800
+order 1 - place GAREFN 22 45 at=1900
+order 1 - place GAREFN 22 45 at=2000
+order 1 - place GAREFN 22 45 at=2100
+order 1 - place GAREFN 22 45 at=2200
+order 1 - place GAREFN 22 45 at=2300
+ticks 3000
+sample 50
+track house 1
