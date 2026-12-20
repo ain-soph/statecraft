@@ -845,6 +845,9 @@ fn tick() {
         if split && phase == 28 && seat.prod.on && seat.world.sensed {
             production::retry_econ(&mut seat.prod, &seat.world, s, frame);
         }
+        if split && matches!(phase, 11..=13 | 26..=28) {
+            operations::home_defense::resume(&mut seat.ops, &seat.world, frame);
+        }
         prof!("phase");
         if seat.world.sensed && (phase - 9).rem_euclid(tac) == 0 {
             enter(L_TACTICS, frame);

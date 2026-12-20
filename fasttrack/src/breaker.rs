@@ -42,6 +42,32 @@ pub fn muster_if_ready(ready: bool, forecast: impl FnOnce() -> i64) -> Option<i6
     ready.then(forecast)
 }
 
+/// A forecast belongs to one published view and one defensive objective.
+/// Only the three light frames after late tactics can consume it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MusterKey {
+    pub view: i32,
+    pub since: i32,
+    pub goal: i64,
+}
+
+impl MusterKey {
+    pub fn current(self, now: Self, age: i32) -> bool {
+        self == now && (2..=4).contains(&age)
+    }
+}
+
+#[test]
+fn muster_resume_rejects_stale_and_replaced_objectives() {
+    let k = MusterKey { view: 101, since: 90, goal: 43 };
+    for age in 0..=5 {
+        assert_eq!(k.current(k, age), matches!(age, 2 | 3 | 4));
+    }
+    assert!(!k.current(MusterKey { view: 102, ..k }, 2));
+    assert!(!k.current(MusterKey { since: 91, ..k }, 2));
+    assert!(!k.current(MusterKey { goal: 44, ..k }, 2));
+}
+
 fn fits(left: i32, next: i32, pending: i32) -> bool {
     left >= next + pending + EXIT + MARGIN
 }

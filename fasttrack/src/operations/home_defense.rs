@@ -167,6 +167,51 @@ fn inside_threat(world: &WorldView, engaged: bool, near: i64, only_near: bool) -
     best
 }
 
+// Only the single-seat split schedule can defer. Preserve membership
+// across the intervening late tactics pass, which may reassign units.
+const DEFENDERS: [u8; 3] = [OP_HOME, OP_EMERGENCY, OP_FRONT];
+struct Deferred {
+    key: crate::breaker::MusterKey,
+    frame: i32,
+    members: [u16; crate::tactics::MAX_MEMBERS],
+    len: usize,
+}
+
+static mut PENDING: [Option<Deferred>; 3] = [const { None }; 3];
+
+fn muster_key(sq: &crate::tactics::Squad, world: &WorldView) -> crate::breaker::MusterKey {
+    crate::breaker::MusterKey { view: world.frame, since: sq.muster_since, goal: sq.goal }
+}
+
+fn defer(which: u8, sq: &crate::tactics::Squad, world: &WorldView, members: &[u16], frame: i32) {
+    if sq.mustered || !crate::breaker::active() { return; }
+    let Some(i) = DEFENDERS.iter().position(|&op| op == which) else { return };
+    let mut job = Deferred {
+        key: muster_key(sq, world), frame, members: [0; crate::tactics::MAX_MEMBERS], len: members.len(),
+    };
+    job.members[..job.len].copy_from_slice(members);
+    // SAFETY: one split seat, no borrow across callbacks.
+    unsafe { PENDING[i] = Some(job); }
+}
+
+/// Advance only the muster latch. Never replay orders or a stale destination.
+pub fn resume(ops: &mut Ops, world: &WorldView, frame: i32) {
+    for (i, which) in DEFENDERS.into_iter().enumerate() {
+        // SAFETY: single threaded, take ownership before any host calls.
+        let Some(job) = (unsafe { (&mut *(&raw mut PENDING))[i].take() }) else { continue };
+        let sq = &mut ops.ops[which as usize].squad;
+        if sq.mode != M_ENGAGE || sq.mustered || !job.key.current(muster_key(sq, world), frame - job.frame) {
+            continue;
+        }
+        if !crate::breaker::admit(100_000) {
+            // SAFETY: same single-seat slot, still in this invocation.
+            unsafe { PENDING[i] = Some(job); }
+            return;
+        }
+        muster_point(sq, world, &job.members[..job.len], job.frame);
+    }
+}
+
 pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &mut Exec, frame: i32, which: u8) {
     let members = ops.members(which, frame);
     let sq = &mut ops.ops[which as usize].squad;
@@ -203,7 +248,10 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                     let Some(muster) = crate::breaker::muster_if_ready(
                         crate::breaker::admit(75_000),
                         || muster_point(sq, world, members, frame),
-                    ) else { return };
+                    ) else {
+                        defer(which, sq, world, members, frame);
+                        return;
+                    };
                     for (n, &i) in members.iter().enumerate() {
                         if !crate::breaker::admit(75_000) {
                             return;
