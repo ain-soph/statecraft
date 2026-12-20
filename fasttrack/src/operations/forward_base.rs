@@ -22,11 +22,10 @@ use crate::perception::WorldView;
 use crate::production::{self, Prod};
 use crate::util::{F_MCV, F_YARD, Line, dist, dist2, toward, type_info};
 
-/// The yard's nearest cell this far outside the enemy defenses' reach.
-const MARGIN_MIN: i64 = 2;
-const MARGIN_MAX: i64 = 4;
-/// The yard's cells reach this far round the MCV's.
-const YARD_HALF: i64 = 2;
+#[path = "forward_range.rs"]
+mod forward_range;
+use forward_range::{MARGIN_MAX, MARGIN_MIN, YARD_HALF};
+
 /// Escort: at most this many armed ground units.
 const ESCORTS: usize = 6;
 /// Cannons placed from the forward yard.
@@ -191,21 +190,25 @@ fn site_cands(world: &WorldView, from: i64, zone: i64, out: &mut [i64; 48]) -> u
         return 0;
     }
     // The defenses and their reach, once (the cells below read them often).
-    let mut defs = [(0i64, 0i64); 48];
+    let mut defs = [(0i64, 0i64, 0i64); 48];
     let mut nd = 0;
     for b in world.enemy_buildings().iter().filter(|b| b.defense) {
         if nd < defs.len() {
-            defs[nd] = (b.cell, reach(b.ty));
+            defs[nd] = (crate::util::cx(b.cell), crate::util::cy(b.cell), reach(b.ty));
             nd += 1;
         }
     }
     let defs = &defs[..nd];
-    let marg = |c: i64| defs.iter().map(|&(d, r)| dist(d, c) - r).min().unwrap_or(99);
+
     let len = dist(base, from);
     let mut p0 = 0;
     for t in 0..=len {
         let p = toward(base, from, t);
-        if marg(p) - YARD_HALF >= MARGIN_MIN {
+        let (x, y) = (crate::util::cx(p), crate::util::cy(p));
+        if defs.iter().all(|&(a, b, r)| {
+            let near = r + YARD_HALF + MARGIN_MIN;
+            (a - x).pow(2) + (b - y).pow(2) >= near * near
+        }) {
             p0 = p;
             break;
         }
@@ -219,18 +222,14 @@ fn site_cands(world: &WorldView, from: i64, zone: i64, out: &mut [i64; 48]) -> u
         let mut dx = -12i64;
         while dx <= 12 {
             let q = crate::util::cell_at(crate::util::cx(p0) + dx, crate::util::cy(p0) + dy);
-            let ym = marg(q) - YARD_HALF;
-            // Nearest p0 in the band; past it, each cell of margin weighs
-            // as about 6 cells off.
-            let d = dx * dx + dy * dy + (ym - MARGIN_MAX).max(0) * 40;
+            let d2 = dx * dx + dy * dy;
             dx += 2;
-            if ym < MARGIN_MIN || ym > MARGIN_MAX + 4 {
+            let Some(extra) = forward_range::extra(defs, crate::util::cx(q), crate::util::cy(q)) else {
                 continue;
-            }
-            let mut k = c.len();
-            while k > 0 && d < c[k - 1].0 {
-                k -= 1;
-            }
+            };
+            let d = d2 + extra * 40;
+            // Insert after equal scores, preserving scan order at the cutoff.
+            let k = c.partition_point(|&(score, _)| score <= d);
             if k < c.len() {
                 c.copy_within(k..63, k + 1);
                 c[k] = (d, q);

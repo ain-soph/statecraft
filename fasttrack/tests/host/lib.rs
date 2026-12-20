@@ -67,3 +67,7 @@ pub mod intercept;
 
 #[path = "../../src/refusals.rs"]
 pub mod refusals;
+
+#[cfg(test)]
+#[path = "../../src/operations/forward_range.rs"]
+mod forward_range;
