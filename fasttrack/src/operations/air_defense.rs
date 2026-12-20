@@ -347,6 +347,9 @@ const ZERO_AA: Contribution = Contribution { ty: 0, kind: None, gun: 0, hits: 0,
 pub struct State {
     contributions: [Contribution; crate::perception::MAX_OWN],
     counted: usize,
+    own_groups: crate::shared_grid::OwnGroups<{ crate::perception::MAX_OWN }>,
+    held: [i64; MAX_M],
+    aa_home: (i64, i64),
     pub house: i64,
     m: [Member; MAX_M],
     n: usize,
@@ -441,6 +444,9 @@ impl State {
     const EMPTY: Self = Self {
         contributions: [ZERO_AA; crate::perception::MAX_OWN],
         counted: 0,
+        own_groups: crate::shared_grid::OwnGroups::EMPTY,
+        held: [0; MAX_M],
+        aa_home: (0, 0),
         house: 0,
         m: [MEMBER_EMPTY; MAX_M],
         n: 0,
@@ -779,8 +785,6 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
     // Mobile AA at home: our members (wherever they stand: they come
     // back) and every other unit that hits air within the base.
     let r = world.home_radius + 8;
-    let mut ships = [0i64; crate::perception::MAX_OWN];
-    let mut ships_n = 0;
     // Our members but the escort, by handle (sorted): one search an own
     // unit instead of a pass over the members.
     let mut held = [0i64; MAX_M];
@@ -796,17 +800,27 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
             held_n += 1;
         }
     }
+    // A base relocation or assignment change can alter eligibility
+    // without a unit moving. Otherwise touch only changed contributions.
+    let regroup = st.aa_home != (world.home, r) || st.held != held;
+    if regroup {
+        st.aa_home = (world.home, r);
+        st.held = held;
+    }
     let held = &held[..held_n];
     for i in 0..st.counted.max(world.own_len) {
+        let row = world.own_units().get(i).map(|u| crate::shared_grid::OwnInput {
+            handle: u.handle, ty: u.ty, cell: u.cell, gun: u.gun, hits: u.hits,
+            live: u.hp > 0, support: u.support, air: u.air,
+        });
+        if !st.own_groups.changed(i, row) && !regroup {
+            continue;
+        }
         let old = st.contributions[i];
         let new = if i < world.own_len {
             let u = &world.own[i];
             let kind = if u.ty == old.ty { old.kind } else { kind_of(u.ty) };
             let ship = kind.is_some_and(ship_kind);
-            if ship {
-                ships[ships_n] = u.cell;
-                ships_n += 1;
-            }
             let eligible = u.hp > 0 && (ship || (!u.support && (!u.air || kind == Some(TY_JJ))
                 && (dist2(u.cell, world.home) <= r * r || held.binary_search(&u.handle).is_ok())));
             if old.ty == u.ty && old.gun == u.gun && old.hits == u.hits && old.eligible == eligible {
@@ -820,17 +834,12 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
         } else {
             ZERO_AA
         };
-        if old.kind.is_some_and(ship_kind) {
-            st.ship_rate -= old.rate;
-        } else {
-            st.have -= old.rate;
-        }
-        if new.kind.is_some_and(ship_kind) {
-            st.ship_rate += new.rate;
-        } else {
-            st.have += new.rate;
-        }
-        st.aa_off += new.off - old.off;
+        let (mobile, naval, off) = st.own_groups.replace(i,
+            (old.kind.is_some_and(ship_kind), old.rate, old.off),
+            (new.kind.is_some_and(ship_kind), new.rate, new.off));
+        st.have += mobile;
+        st.ship_rate += naval;
+        st.aa_off += off;
         st.contributions[i] = new;
     }
     st.counted = world.own_len;
@@ -844,7 +853,7 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
             continue;
         }
         let by_yard = st.yard != 0 && dist2(g.target, st.yard) <= SHIP_CELLS * SHIP_CELLS;
-        let by_ship = ships[..ships_n].iter().any(|&c| dist2(c, g.target) <= SHIP_CELLS * SHIP_CELLS);
+        let by_ship = st.own_groups.ships().any(|i| dist2(world.own[i].cell, g.target) <= SHIP_CELLS * SHIP_CELLS);
         if by_yard || by_ship {
             near_need += g.hp * 1000 / KILL_FRAMES;
         }

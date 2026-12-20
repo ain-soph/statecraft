@@ -1250,3 +1250,200 @@ fn capped_dense_rotation_and_tag_successors() {
     assert_eq!(b.en.near_capped(0, 0, 0, 1, &mut cursor).next(), Some(467));
     assert_eq!(b.en.buckets.representative(0, 3), None);
 }
+
+// Own positions can be refreshed after the enemy grid is published.
+// Compare the live assessment inputs at consumption time. The ship set
+// refers to current source rows; it never stores stale positions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnInput {
+    pub handle: i64,
+    pub ty: i64,
+    pub cell: i64,
+    pub gun: u8,
+    pub hits: u8,
+    pub live: bool,
+    pub support: bool,
+    pub air: bool,
+}
+
+pub(crate) struct OwnGroups<const N: usize> {
+    rows: [Option<OwnInput>; N],
+    ships: [u64; 5],
+}
+
+impl<const N: usize> OwnGroups<N> {
+    pub const EMPTY: Self = Self {
+        rows: [None; N],
+        ships: [0; 5],
+    };
+
+    pub fn changed(&mut self, i: usize, row: Option<OwnInput>) -> bool {
+        if self.rows[i] == row {
+            return false;
+        }
+        self.rows[i] = row;
+        true
+    }
+
+    // Return deltas for mobile fire, ship fire and disabled weapons.
+    pub fn replace(
+        &mut self,
+        i: usize,
+        old: (bool, i64, i64),
+        new: (bool, i64, i64),
+    ) -> (i64, i64, i64) {
+        let ship = new.0;
+        const { assert!(N <= 320) };
+        let word = &mut self.ships[i / 64];
+        let bit = 1u64 << (i % 64);
+        if ship {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+        let naval = if ship { new.1 } else { 0 } - if old.0 { old.1 } else { 0 };
+        (new.1 - old.1 - naval, naval, new.2 - old.2)
+    }
+
+    pub fn ships(&self) -> Candidates {
+        let mut words = [0; 8];
+        words[..5].copy_from_slice(&self.ships);
+        Candidates { words, word: 0 }
+    }
+}
+
+// A bridge repair need not generate an event. Validate each queried
+// block once per frame and zone. Keep the successful sample across frames
+// only as a hint. A miss must still try every remaining sample.
+pub(crate) struct Passage<const N: usize> {
+    witness: [u8; N],
+    valid: [u64; 100],
+    pass: [u64; 100],
+    epoch: [(i32, i32); 100],
+}
+
+impl<const N: usize> Passage<N> {
+    pub const EMPTY: Self = Self {
+        witness: [0; N],
+        valid: [0; 100],
+        pass: [0; 100],
+        epoch: [(0, 0); 100],
+    };
+
+    #[inline]
+    pub fn check(
+        &mut self,
+        b: usize,
+        frame: i32,
+        zone: i32,
+        mut matches: impl FnMut(i64, i64) -> bool,
+    ) -> bool {
+        const { assert!(N <= 6400) };
+        if zone < 0 {
+            return true;
+        }
+        let word = b / 64;
+        if self.epoch[word] != (frame, zone) {
+            self.valid[word] = 0;
+            self.epoch[word] = (frame, zone);
+        }
+        let bit = 1u64 << (b % 64);
+        if self.valid[word] & bit == 0 {
+            let first = self.witness[b];
+            let mut sample = |k: u8| {
+                if k == 0 {
+                    matches(2, 2)
+                } else {
+                    matches(i64::from(k & 1) * 3, i64::from((k >> 1) & 1) * 3)
+                }
+            };
+            let found = if sample(first) {
+                Some(first)
+            } else {
+                [0, 4, 5, 6, 7]
+                    .into_iter()
+                    .find(|&k| k != first && sample(k))
+            };
+            if let Some(k) = found {
+                self.witness[b] = k;
+                self.pass[word] |= bit;
+            } else {
+                self.witness[b] = 0;
+                self.pass[word] &= !bit;
+            }
+            self.valid[word] |= bit;
+        }
+        self.pass[word] & bit != 0
+    }
+}
+
+#[test]
+fn own_groups_match_full_scan() {
+    let mut groups = OwnGroups::<320>::EMPTY;
+    let mut old = [(false, 0, 0); 320];
+    let mut total = (0, 0, 0);
+    for (frame, n) in [320, 320, 320, 64, 0, 200].into_iter().enumerate() {
+        let mut full = (0, 0, 0);
+        let mut ships = Vec::new();
+        let mut events = 0;
+        for i in 0..320 {
+            let ship = (i + usize::from(frame >= 2)) % 7 == 0;
+            let on = i % 3 != 0 || frame == 2;
+            let row = (i < n).then_some(OwnInput {
+                handle: i as i64 + 1,
+                ty: 1 + i64::from(ship),
+                cell: i as i64,
+                gun: u8::from(on),
+                hits: 2 * u8::from(on),
+                live: true,
+                support: false,
+                air: false,
+            });
+            let rate = if i < n && on { i as i64 + 1 } else { 0 };
+            let off = i64::from(i < n && !ship && !on);
+            if ship && i < n {
+                ships.push(i);
+                full.1 += rate;
+            } else {
+                full.0 += rate;
+            }
+            full.2 += off;
+            if groups.changed(i, row) {
+                events += 1;
+                let new = (ship && i < n, rate, off);
+                let delta = groups.replace(i, old[i], new);
+                total.0 += delta.0;
+                total.1 += delta.1;
+                total.2 += delta.2;
+                old[i] = new;
+            }
+        }
+        if frame == 1 {
+            assert_eq!(events, 0);
+        }
+        assert_eq!(total, full);
+        assert!(groups.ships().eq(ships));
+    }
+}
+
+#[test]
+fn passage_matches_live_samples() {
+    let mut cache = Passage::<6400>::EMPTY;
+    for (frame, zone, open) in [(1, 2, 0), (2, 2, 16), (3, 2, 0), (3, 3, 2), (4, 3, 1)] {
+        for b in [0, 1, 63, 64, 6399] {
+            let points = [(2, 2), (0, 0), (3, 0), (0, 3), (3, 3)];
+            let mask = if b == 1 { 0 } else { open };
+            let expected = (0..5).any(|i| mask & (1 << i) != 0);
+            let actual = cache.check(b, frame, zone, |x, y| {
+                let i = points.iter().position(|&p| p == (x, y)).unwrap();
+                mask & (1 << i) != 0
+            });
+            assert_eq!(actual, expected, "passage frame {frame} zone {zone}");
+            assert_eq!(
+                cache.check(b, frame, zone, |_, _| panic!("duplicate sample")),
+                expected
+            );
+        }
+    }
+    assert!(cache.check(0, 5, -1, |_, _| panic!("unknown zone")));
+}

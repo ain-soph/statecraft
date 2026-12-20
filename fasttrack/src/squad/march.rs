@@ -599,7 +599,7 @@ struct Search {
     passes: i32,
     g: [i32; NB],
     parent: [u16; NB],
-    /// Bit 0 seen (g valid), 1 closed, 2 zone read, 3 passable.
+    /// Bit 0 seen (g valid), 1 closed.
     flags: [u8; NB],
     heap: [(i32, u16); HEAP],
     heap_n: usize,
@@ -678,45 +678,19 @@ fn heap_pop(s: &mut Search) -> Option<(i32, u16)> {
     Some(top)
 }
 
-// Repairs have no event. Remember which sample passed per seat, but
-// validate it in each new search. A changed zone can invalidate a block
-// far from the bridge. Each byte stores the pass bit (8, as in flags)
-// and a witness (0 centre, 4..7 corner). Never trust a stale negative.
-static mut SAMPLES: [[u8; NB]; SEATS] = [[0; NB]; SEATS];
+// Per-seat samples are shared by searches within the same frame.
+use crate::shared_grid::Passage;
+static mut SAMPLES: [Passage<NB>; SEATS] = [const { Passage::EMPTY }; SEATS];
 
 #[inline(always)]
-fn passable(s: &mut Search, b: usize) -> bool {
-    if s.flags[b] & 4 == 0 {
-        let (x, y) = ((b % DW) as i64 * DB, (b / DW) as i64 * DB);
-        // SAFETY: one search at a time, no references escape.
-        let sample = unsafe { &mut (*(&raw mut SAMPLES))[s.seat.min(SEATS - 1)][b] };
-        let matches = |dx, dy| {
-            charge(COST_GET);
-            vera20k_sdk::get(Cell(cell_at(x + dx, y + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == s.zone
-        };
-        let mut pass = s.zone < 0;
-        if !pass {
-            let first = *sample & 7;
-            if first != 0 {
-                pass = matches(i64::from(first & 1) * 3, i64::from((first >> 1) & 1) * 3);
-            }
-            if !pass {
-                pass = matches(2, 2);
-                *sample = if pass { 8 } else { 0 };
-                if !pass {
-                    for k in 4u8..8 {
-                        if k != first && matches(i64::from(k & 1) * 3, i64::from((k >> 1) & 1) * 3) {
-                            *sample = 8 | k;
-                            pass = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        s.flags[b] |= if pass { 12 } else { 4 };
-    }
-    s.flags[b] & 8 != 0
+fn passable(s: &Search, b: usize) -> bool {
+    let (x, y) = ((b % DW) as i64 * DB, (b / DW) as i64 * DB);
+    // SAFETY: one search at a time, no references escape.
+    let samples = unsafe { &mut (*(&raw mut SAMPLES))[s.seat.min(SEATS - 1)] };
+    samples.check(b, s.last, s.zone, |dx, dy| {
+        charge(COST_GET);
+        vera20k_sdk::get(Cell(cell_at(x + dx, y + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == s.zone
+    })
 }
 
 fn octile(a: usize, b: usize) -> i32 {
@@ -746,8 +720,8 @@ pub fn route(s: usize, key: u32, d: &Danger, from: i64, to: i64, zone: i32, leg:
     let st = unsafe { &mut *(&raw mut SEARCH) };
     let (fb, tb) = (block(cx(from), cy(from)), block(cx(to), cy(to)));
     let mine = st.seat == s && st.key == key && st.from == fb && st.to == tb;
-    if !mine {
-        if st.active && !st.done && now - st.last < 300 {
+    if !mine || st.zone != zone {
+        if !mine && st.active && !st.done && now - st.last < 300 {
             return None;
         }
         st.seat = s;
@@ -764,7 +738,7 @@ pub fn route(s: usize, key: u32, d: &Danger, from: i64, to: i64, zone: i32, leg:
         st.flags.fill(0);
         st.heap_n = 0;
         st.g[fb] = 0;
-        st.flags[fb] = 1 | 4 | 8;
+        st.flags[fb] = 1;
         heap_push(st, octile(fb, tb), fb as u16);
         charge(COST_STEP * (NB / 16) as i64);
     }
