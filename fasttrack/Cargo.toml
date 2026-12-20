@@ -1,0 +1,59 @@
+[package]
+name = "statecraft"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "StateCraft AI: a vera20k rules.wasm that takes over domains of computer seats (skeleton: Forces)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# YuriPlanet/wasm-sdk f7ba08a (rust/vera20k-sdk, copied unchanged; ft/main
+# F2: RFC 0001 0.6.7, the SDK of vera20k main 0fea5e4bb6; p0/sc-port had
+# 7245c98). vendor/sdk/examples/ are still the old in-tree copies and are
+# not built.
+vera20k-sdk = { path = "vendor/sdk/rust/vera20k-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]
+
+# p0/sc-port: sc-port-1p.wasm = --features ore_one_page (ore_step reads one
+# find page a frame instead of 4, plus the T4 ore audit lines).
+[features]
+ore_one_page = []
+# p0/sc-port W1b: op-profiling markers (`Q <name>` log lines at section
+# boundaries; a probe engine prefixes each with the operations used so far).
+# Diagnostic builds only, never in sc-port.wasm / sc-port-1p.wasm.
+opsprof = []
+# ft/main F2: the play build (sc-fast-play.wasm, human play). The module log
+# carries the banter lines only (their text, nothing else): no SC1 lines
+# (engage_log.rs is replaced by the no-op engage_log_off.rs), no debug,
+# status or per-type lines (`Line::log` does nothing). Builds without it
+# (sc-fast-log.wasm) keep every line, for data collection.
+play = []
+# ft/t3-sw: headless superweapon smoke builds only, never shipped. At
+# scenario start the bot gives its own house 30,000 credits and
+# InstantProduction (RFC 0001 6j allows a bot these on its own house) and
+# builds its lab at once, so its superweapons stand within minutes.
+swtest = []
+# ft/t1-air: a `SC air pos` line per pass of each air strike (its jets'
+# legs, cells and anti-air fire), for the T1 smoke test only.
+airtrace = []
+# ft/j-place: J-10 smoke only, never shipped: from frame 300 the only yard
+# moves to a clear site 12 cells up-left (the move without its gate).
+jtest = []
+# ft/j-place: J-06 smoke only, never shipped: the shore step always picks
+# the creep over the yard's move.
+jshore = []
+# FASTTRACK D6: the model scoring layer's engine side: imports from
+# vera:sim@1.1 (the SDK's `sim-1-1`) and the `vera.models` section (model
+# "cand", optional). Needs an engine with RFC 0003 (local/u23-bind or
+# local/fasttrack); without a bound package the bot plays by its rules.
+infer = ["vera20k-sdk/sim-1-1"]
