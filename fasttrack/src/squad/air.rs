@@ -95,7 +95,6 @@ const RETARGETS: usize = 4;
 const PACE_UNKNOWN: i64 = 500;
 /// Detours tried on a strike's way in, in flight (the near pair).
 const IN_ARCS: usize = 2;
-const ARC_SIDES: usize = 2;
 /// Engine operations (`budget_left`) a target's sides need, from the
 /// airfield and in flight (the most seen on the Hard smoke with 8-9
 /// threats: ~50k, ~150k with chasers), a jet's way home, a target's log
@@ -1065,24 +1064,8 @@ fn evaluate(st: &mut State, j: &Jets, tg: &Tgt, from: Option<(i64, i64)>, chaser
         rows.r[d] = (inn, fire, out, gain, loss, ap.inn.kind, ap.out.kind);
         net[d] = gain - loss;
     }
-    // In flight: the detours on the way in, for the best `ARC_SIDES` sides
-    // only (each detour is two more lines to weigh).
-    if from.is_some() {
-        let sc2 = al::Scene { arcs: IN_ARCS, ..sc };
-        let mut order = [0usize, 1, 2, 3, 4, 5, 6, 7];
-        order.sort_unstable_by_key(|&d| core::cmp::Reverse(net[d]));
-        for &d in order.iter().take(ARC_SIDES) {
-            let Some(now) = aps[d] else { continue };
-            let mine = d == usize::from(prefer.0);
-            let Some(ap) = al::approach(&sc2, memo, from, at, d, if mine { prefer.1 } else { now.inn.kind }, if mine { keep } else { None }, out) else { continue };
-            let (inn, fire, out, gain, loss) = side(&ap);
-            if gain - loss > net[d] {
-                rows.r[d] = (inn, fire, out, gain, loss, ap.inn.kind, ap.out.kind);
-                net[d] = gain - loss;
-                aps[d] = Some(ap);
-            }
-        }
-    }
+    // Every in-flight direction already considered both detours. Running
+    // approach again with the winning leg preferred cannot improve it.
     let mut gap = 0;
     for d in 0..al::DIRS.len() {
         let Some(ap) = aps[d] else { continue };

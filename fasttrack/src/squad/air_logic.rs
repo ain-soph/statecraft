@@ -1391,6 +1391,31 @@ mod tests {
         assert!(approach(&sc, &mut memo, Some((150, 160)), tgt, 0, K_DIRECT, None, out).is_some());
     }
 
+    #[test]
+    fn preferring_the_winning_detour_does_not_change_any_side() {
+        let mut m = open_map();
+        m.add(Threat { x: 172, y: 160, reach: 10, rate: 1500, handle: 1, unit: false });
+        let home = (100, 160);
+        let f = solve(&m, tile_of(home.0, home.1).unwrap());
+        let fits: fn(i64, i64) -> bool = any;
+        let mut sc = scene(&m, &f, home, &fits);
+        sc.arcs = 2;
+        let mut memo = Memo::EMPTY;
+        memo.next();
+        let tgt = (200, 160);
+        let out = out_leg(&sc, &mut memo, tgt, 50, K_TREE);
+        let mut detours = 0;
+        for d in 0..8 {
+            let mut evaluate = |pref| approach(&sc, &mut memo, Some((140, 160)), tgt, d, pref, None, out).unwrap();
+            let first = evaluate(K_DIRECT);
+            let repeat = evaluate(first.inn.kind);
+            detours += usize::from(first.inn.kind != K_DIRECT);
+            assert_eq!((first.inn.kind, first.inn.lost, first.inn.cells, first.fire),
+                       (repeat.inn.kind, repeat.inn.lost, repeat.inn.cells, repeat.fire));
+        }
+        assert!(detours > 0);
+    }
+
     /// A chaser beside the straight way home (pace 600): the way that
     /// turns away from it loses less than the straight one; without the
     /// chase (pace 0) the straight one is clear.
