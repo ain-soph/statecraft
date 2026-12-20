@@ -683,13 +683,11 @@ use crate::shared_grid::Passage;
 static mut SAMPLES: [Passage<NB>; SEATS] = [const { Passage::EMPTY }; SEATS];
 
 #[inline(always)]
-fn passable(s: &Search, b: usize) -> bool {
+fn passable(samples: &mut Passage<NB>, zone: i32, b: usize) -> bool {
     let (x, y) = ((b % DW) as i64 * DB, (b / DW) as i64 * DB);
-    // SAFETY: one search at a time, no references escape.
-    let samples = unsafe { &mut (*(&raw mut SAMPLES))[s.seat.min(SEATS - 1)] };
-    samples.check(b, s.last, s.zone, |dx, dy| {
+    samples.check(b, |dx, dy| {
         charge(COST_GET);
-        vera20k_sdk::get(Cell(cell_at(x + dx, y + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == s.zone
+        vera20k_sdk::get(Cell(cell_at(x + dx, y + dy)), Prop::Zone_Crusher).unwrap_or(-1) as i32 == zone
     })
 }
 
@@ -744,6 +742,9 @@ pub fn route(s: usize, key: u32, d: &Danger, from: i64, to: i64, zone: i32, leg:
     }
     st.last = now;
     if !st.done {
+        // SAFETY: one search at a time, no references escape.
+        let samples = unsafe { &mut (*(&raw mut SAMPLES))[s.min(SEATS - 1)] };
+        samples.begin(now, zone);
         st.passes += 1;
         let mut steps = 0;
         let left = vera20k_sdk::budget_left();
@@ -776,7 +777,7 @@ pub fn route(s: usize, key: u32, d: &Danger, from: i64, to: i64, zone: i32, leg:
                     continue;
                 }
                 let n = (ny * DW as i64 + nx) as usize;
-                if st.flags[n] & 2 != 0 || (n != tb && !passable(st, n)) {
+                if st.flags[n] & 2 != 0 || (n != tb && !passable(samples, zone, n)) {
                     continue;
                 }
                 let (cxn, cyn) = block_xy(n);

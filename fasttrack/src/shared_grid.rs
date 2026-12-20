@@ -1347,63 +1347,54 @@ impl<const N: usize> OwnGroups<N> {
 // only as a hint. A miss must still try every remaining sample.
 pub(crate) struct Passage<const N: usize> {
     witness: [u8; N],
-    valid: [u64; 100],
-    pass: [u64; 100],
-    epoch: [(i32, i32); 100],
+    // Bit 2 means sampled and bit 3 means passable. Separate from the
+    // search frontier so a new frame can invalidate all reads at once.
+    status: [u8; N],
+    epoch: (i32, i32),
 }
 
 impl<const N: usize> Passage<N> {
     pub const EMPTY: Self = Self {
         witness: [0; N],
-        valid: [0; 100],
-        pass: [0; 100],
-        epoch: [(0, 0); 100],
+        status: [0; N],
+        epoch: (0, 0),
     };
 
-    #[inline]
-    pub fn check(
-        &mut self,
-        b: usize,
-        frame: i32,
-        zone: i32,
-        mut matches: impl FnMut(i64, i64) -> bool,
-    ) -> bool {
-        const { assert!(N <= 6400) };
-        if zone < 0 {
-            return true;
+    pub fn begin(&mut self, frame: i32, zone: i32) {
+        if self.epoch != (frame, zone) {
+            self.status.fill(0);
+            self.epoch = (frame, zone);
         }
-        let word = b / 64;
-        if self.epoch[word] != (frame, zone) {
-            self.valid[word] = 0;
-            self.epoch[word] = (frame, zone);
-        }
-        let bit = 1u64 << (b % 64);
-        if self.valid[word] & bit == 0 {
-            let first = self.witness[b];
-            let mut sample = |k: u8| {
-                if k == 0 {
-                    matches(2, 2)
-                } else {
-                    matches(i64::from(k & 1) * 3, i64::from((k >> 1) & 1) * 3)
+    }
+
+    #[inline(always)]
+    pub fn check(&mut self, b: usize, mut matches: impl FnMut(i64, i64) -> bool) -> bool {
+        if self.status[b] == 0 {
+            let mut pass = self.epoch.1 < 0;
+            if !pass {
+                let first = self.witness[b];
+                if first != 0 {
+                    pass = matches(i64::from(first & 1) * 3, i64::from((first >> 1) & 1) * 3);
                 }
-            };
-            let found = if sample(first) {
-                Some(first)
-            } else {
-                [0, 4, 5, 6, 7]
-                    .into_iter()
-                    .find(|&k| k != first && sample(k))
-            };
-            if let Some(k) = found {
-                self.witness[b] = k;
-                self.pass[word] |= bit;
-            } else {
-                self.witness[b] = 0;
-                self.pass[word] &= !bit;
+                if !pass {
+                    pass = matches(2, 2);
+                    self.witness[b] = 0;
+                    if !pass {
+                        for k in 4u8..8 {
+                            if k != first
+                                && matches(i64::from(k & 1) * 3, i64::from((k >> 1) & 1) * 3)
+                            {
+                                self.witness[b] = k;
+                                pass = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            self.valid[word] |= bit;
+            self.status[b] = if pass { 12 } else { 4 };
         }
-        self.pass[word] & bit != 0
+        self.status[b] & 8 != 0
     }
 }
 
@@ -1462,18 +1453,17 @@ fn passage_matches_live_samples() {
             let points = [(2, 2), (0, 0), (3, 0), (0, 3), (3, 3)];
             let mask = if b == 1 { 0 } else { open };
             let expected = (0..5).any(|i| mask & (1 << i) != 0);
-            let actual = cache.check(b, frame, zone, |x, y| {
+            cache.begin(frame, zone);
+            let actual = cache.check(b, |x, y| {
                 let i = points.iter().position(|&p| p == (x, y)).unwrap();
                 mask & (1 << i) != 0
             });
             assert_eq!(actual, expected, "passage frame {frame} zone {zone}");
-            assert_eq!(
-                cache.check(b, frame, zone, |_, _| panic!("duplicate sample")),
-                expected
-            );
+            assert_eq!(cache.check(b, |_, _| panic!("duplicate sample")), expected);
         }
     }
-    assert!(cache.check(0, 5, -1, |_, _| panic!("unknown zone")));
+    cache.begin(5, -1);
+    assert!(cache.check(0, |_, _| panic!("unknown zone")));
 }
 
 #[test]

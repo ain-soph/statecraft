@@ -811,10 +811,13 @@ impl Sensor for FullMap {
             charge(COST_ROW_PROP * (len * 5) as i64);
             // A gone unit's values come back 0 (the call still fills every row).
             let _ = get_many(&page[..len], &PROPS, &mut rows[..len * 5]);
-            for i in 0..len {
-                let u = &mut world.own[at + i];
+            // One aligned notification word per page, even when every
+            // unit moves. A pending scan may undo this live update.
+            const { assert!(PAGE == 64) };
+            let mut changed = 0u64;
+            let units = &mut world.own[at..at + len];
+            for (i, (u, r)) in units.iter_mut().zip(rows[..len * 5].chunks_exact(5)).enumerate() {
                 let before = (u.cell, u.hp > 0);
-                let r = &rows[i * 5..i * 5 + 5];
                 if on_map_cell(r[0]) {
                     u.cell = r[0];
                     u.hp = r[1] as i32;
@@ -825,11 +828,13 @@ impl Sensor for FullMap {
                     u.hp = 0;
                 }
                 if before != (u.cell, u.hp > 0) {
-                    pending_own(world.grid_seat).mark(at + i);
-                    // A prefetched snapshot may later undo this live update.
-                    if let Some(scan) = unsafe { &mut *(&raw mut SCAN) } {
-                        scan.own.mark(at + i);
-                    }
+                    changed |= 1 << i;
+                }
+            }
+            if changed != 0 {
+                pending_own(world.grid_seat).0[at / PAGE] |= changed;
+                if let Some(scan) = unsafe { &mut *(&raw mut SCAN) } {
+                    scan.own.0[at / PAGE] |= changed;
                 }
             }
             at += len;
