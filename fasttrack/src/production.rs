@@ -1181,6 +1181,19 @@ pub fn ask(prod: &mut Prod, ty: i64, count: i32, priority: i32, op: u8, frame: i
     }
 }
 
+/// Drops the asks `keep` refuses (their count set to 0, not trained);
+/// returns how many live ones went.
+pub fn retain_asks(prod: &mut Prod, keep: impl Fn(&Ask) -> bool) -> i32 {
+    let mut n = 0;
+    for a in prod.asks.iter_mut() {
+        if a.count > 0 && !keep(a) {
+            a.count = 0;
+            n += 1;
+        }
+    }
+    n
+}
+
 const FACTORY_PROPS: [[Prop; 4]; KINDS] = [
     [Prop::Factory_Building_Type, Prop::Factory_Building_Progress, Prop::Factory_Building_Ready, Prop::Factory_Building_Queued],
     [Prop::Factory_Defense_Type, Prop::Factory_Defense_Progress, Prop::Factory_Defense_Ready, Prop::Factory_Defense_Queued],

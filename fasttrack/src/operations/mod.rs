@@ -28,6 +28,7 @@ pub mod ivan;
 pub mod main_attack;
 pub mod mend;
 pub mod mother;
+pub mod post_logic;
 
 use crate::exec::{COST_STEP, Exec, charge};
 use crate::params::p;

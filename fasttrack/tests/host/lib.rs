@@ -26,3 +26,6 @@ pub mod xp_logic;
 pub mod sw_logic;
 #[path = "../../src/squad/air_logic.rs"]
 pub mod air_logic;
+
+#[path = "../../src/operations/post_logic.rs"]
+pub mod post_logic;
