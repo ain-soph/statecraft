@@ -78,3 +78,4 @@
 | `fasttrack/src/operations/forward_base.rs` | statecraft-draft `ce50636`:`src/operations/forward_base.rs` | 原样 |
 | `fasttrack/src/operations/forward_build.rs` | statecraft-draft `ce50636`:`src/operations/forward_build.rs` | 原样 |
 | `fasttrack/src/operations/harass.rs` | statecraft-draft `ce50636`:`src/operations/harass.rs` | 原样 |
+| `fasttrack/src/operations/home_defense.rs` | statecraft-draft `ce50636`:`src/operations/home_defense.rs` | 原样 |
