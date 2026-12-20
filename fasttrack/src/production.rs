@@ -1072,7 +1072,9 @@ pub struct Prod {
     /// think's frame).
     exp: ExpParts,
     late_frame: i32,
-    late_idle: bool,
+    // (published view, first unchecked unit). A new think can replace
+    // generation before it reaches allocate and resets this cursor.
+    late_idle: Option<(i32, usize)>,
     late_mcv: bool,
     late_yards: i32,
     late_me: i64,
@@ -1290,7 +1292,7 @@ impl Prod {
         expand_no_site_at: 0,
         exp: ExpParts::EMPTY,
         late_frame: 0,
-        late_idle: false,
+        late_idle: None,
         late_mcv: false,
         late_yards: 0,
         late_me: 0,
@@ -2265,7 +2267,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
 }
 
 pub fn late_pending(prod: &Prod) -> bool {
-    prod.late_idle || prod.late_mcv
+    prod.late_idle.is_some() || prod.late_mcv
 }
 
 #[cfg(not(feature = "play"))]
@@ -3118,13 +3120,13 @@ fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: u
     prod.late_yards = yards;
     prod.late_me = me.0;
     prod.late_mcv = split;
-    prod.late_idle = false;
+    prod.late_idle = None;
     if frame % 60 < p.think_frames.max(6) {
         prod.prof |= 1 << 4;
         if split {
-            prod.late_idle = true;
+            prod.late_idle = Some((world.frame, 0));
         } else {
-            harvest_idle(prod, world, exec, frame, s);
+            harvest_idle(prod, world, exec, frame, s, 0);
         }
         prod.sale_next = Some((world.frame, crate::commit::Cursor::EMPTY));
         drain(prod, world, me, s, now);
@@ -3730,9 +3732,8 @@ pub fn think_late(prod: &mut Prod, world: &WorldView, exec: &mut Exec, s: usize,
         return;
     }
     if part == 1 {
-        if prod.late_idle {
-            prod.late_idle = false;
-            harvest_idle(prod, world, exec, frame, s);
+        if let Some((view, start)) = prod.late_idle.take() && view == world.frame {
+            harvest_idle(prod, world, exec, frame, s, start);
             prof!("pt.hidle");
         }
     } else if prod.late_mcv {
@@ -4179,14 +4180,20 @@ pub fn slow_step(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32
     }
 }
 
-fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize) {
-    for u in world.own_units() {
+fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize, start: usize) {
+    // Resume at the first unsearched truck. Each safe_ore search
+    // scans nearby blocks and the refinery fields before returning.
+    for (i, u) in world.own_units().iter().enumerate().skip(start) {
         if !type_info(u.ty).has(F_HARVESTER) || u.moving || u.carried || u.hp <= 0 {
             continue;
         }
         // Sleep, Guard, AreaGuard, Stop: idle (Harvest is 10).
         if !matches!(u.mission, 0 | 5 | 11 | 13) {
             continue;
+        }
+        if !crate::breaker::admit(145_000) {
+            prod.late_idle = Some((world.frame, i));
+            return;
         }
         let at = safe_ore(prod, world, u.cell, frame, s, false);
         if at != 0 {
