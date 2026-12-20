@@ -124,9 +124,8 @@ impl Builder {
                     if self.units[i] == id
                         && b.en.flags[i] == f
                         && b.en.value[i] == i64::from(u.value)
-                        && b.en.position(i, x, y)
                     {
-                        b.retain_unit(i);
+                        b.move_unit(i, x, y);
                         continue;
                     }
                     b.remove_unit(i);
@@ -153,8 +152,8 @@ impl Builder {
                 );
                 let (x, y) = (cx(e.cell) as u16, cy(e.cell) as u16);
                 if j < b.bld.len {
-                    if self.buildings[j] == id && b.bld.position(j, x, y) {
-                        b.retain_building(j);
+                    if self.buildings[j] == id {
+                        b.move_building(j, x, y);
                         continue;
                     }
                     b.remove_building(j);
@@ -182,6 +181,7 @@ impl Builder {
         if self.at < n {
             return false;
         }
+        b.finish();
         b.seat = self.seat;
         b.epoch = self.epoch;
         self.seat = 0;

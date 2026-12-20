@@ -257,6 +257,11 @@ pub struct Rows<const N: usize> {
     pub speed: [u8; N],
     pub threat_rank: [u16; N],
     pub threats: u16,
+    // Prefix counts for threat and aircraft (buildings: ground defense).
+    // Only [0, ranked) is valid, including after an interrupted pass.
+    prefix: [(u16, u16); N],
+    ranked: usize,
+    keys: [u16; N],
 }
 
 impl<const N: usize> Rows<N> {
@@ -272,22 +277,41 @@ impl<const N: usize> Rows<N> {
         speed: [0; N],
         threat_rank: [0; N],
         threats: 0,
+        prefix: [(0, 0); N],
+        ranked: 0,
+        keys: [0; N],
     };
     pub fn d2(&self, i: usize, x: i64, y: i64) -> i64 {
         (i64::from(self.x[i]) - x).pow(2) + (i64::from(self.y[i]) - y).pow(2)
     }
     pub fn key(&self, i: usize) -> usize {
-        block(self.x[i].into(), self.y[i].into())
+        self.keys[i] as usize
     }
-    pub fn position(&mut self, i: usize, x: u16, y: u16) -> bool {
-        if (self.x[i], self.y[i]) != (x, y) {
-            if self.key(i) != block(x.into(), y.into()) {
-                return false;
-            }
-            self.x[i] = x;
-            self.y[i] = y;
+
+    fn counts(&self, end: usize) -> (u16, u16) {
+        if end == 0 {
+            (0, 0)
+        } else {
+            self.prefix[end - 1]
         }
-        true
+    }
+
+    // Return the old and new bucket only when the links actually moved.
+    fn relocate(&mut self, i: usize, x: u16, y: u16) -> Option<(usize, usize)> {
+        if (self.x[i], self.y[i]) == (x, y) {
+            return None;
+        }
+        self.x[i] = x;
+        self.y[i] = y;
+        let old = self.key(i);
+        let new = block(x.into(), y.into());
+        if old == new {
+            return None;
+        }
+        self.buckets.remove(old, i);
+        self.buckets.insert(new, i);
+        self.keys[i] = new as u16;
+        Some((old, new))
     }
 
     pub fn record(
@@ -299,7 +323,6 @@ impl<const N: usize> Rows<N> {
         value: i64,
         range10: i32,
         speed: u8,
-        threat: bool,
     ) -> usize {
         self.len = self.len.max(i + 1);
         self.x[i] = x;
@@ -310,9 +333,8 @@ impl<const N: usize> Rows<N> {
         let reach = (i64::from(range10) + 9) / 10;
         self.reach5[i] = if range10 > 0 { reach as i32 } else { 5 };
         self.reach6[i] = if range10 > 0 { reach as i32 } else { 6 };
-        self.threats += u16::from(threat);
-        self.threat_rank[i] = if threat { self.threats } else { 0 };
-        let k = self.key(i);
+        let k = block(x.into(), y.into());
+        self.keys[i] = k as u16;
         self.buckets.insert(k, i);
         k
     }
@@ -349,14 +371,22 @@ impl Buf {
         weighted: [0; 320],
         grid_set: [0; 25],
     };
-    // Prefix counters follow the page cursor. Spatial state survives
-    // interrupted passes, including rows already appended or removed.
     pub fn begin(&mut self) {
         self.seat = 0;
-        self.air_n = 0;
-        self.en.threats = 0;
-        self.bld.threats = 0;
-        self.defs = 0;
+    }
+
+    pub fn finish(&mut self) {
+        debug_assert_eq!(self.en.ranked, self.en.len);
+        debug_assert_eq!(self.bld.ranked, self.bld.len);
+        let (threats, air) = self.en.counts(self.en.len);
+        self.en.threats = threats;
+        self.air_n = air as usize;
+        (self.bld.threats, self.defs) = self.bld.counts(self.bld.len);
+    }
+
+    fn contribute(&mut self, k: usize) {
+        self.contributors[k] += 1;
+        self.grid_set[k / 64] |= 1 << (k % 64);
     }
 
     fn withdraw(&mut self, k: usize) {
@@ -367,6 +397,7 @@ impl Buf {
     }
 
     pub fn remove_unit(&mut self, i: usize) {
+        self.en.ranked = self.en.ranked.min(self.en.len);
         let k = self.en.key(i);
         self.en.buckets.remove(k, i);
         if self.en.flags[i] & ARMED != 0 {
@@ -377,6 +408,7 @@ impl Buf {
     }
 
     pub fn remove_building(&mut self, i: usize) {
+        self.bld.ranked = self.bld.ranked.min(self.bld.len);
         let k = self.bld.key(i);
         self.bld.buckets.remove(k, i);
         if self.bld.flags[i] & DEFENSE != 0 {
@@ -385,31 +417,72 @@ impl Buf {
         }
     }
 
-    pub fn retain_unit(&mut self, i: usize) {
-        let f = self.en.flags[i];
-        if f & (ARMED | 1) == ARMED | 1 {
-            self.en.threats += 1;
-            if self.en.threat_rank[i] != self.en.threats {
-                self.en.threat_rank[i] = self.en.threats;
+    pub fn move_unit(&mut self, i: usize, x: u16, y: u16) {
+        if let Some((old, new)) = self.en.relocate(i, x, y) {
+            if self.en.flags[i] & ARMED != 0 {
+                let value = self.en.value[i];
+                let speed = value * i64::from(self.en.speed[i].max(1));
+                self.withdraw(old);
+                self.contribute(new);
+                self.grid[old][0] -= value;
+                self.grid[old][2] -= speed;
+                self.grid[new][0] += value;
+                self.grid[new][2] += speed;
             }
         }
-        if f & AIR != 0 {
-            if self.air_idx[self.air_n] != i as u16 {
-                self.air_idx[self.air_n] = i as u16;
-            }
-            self.air_n += 1;
+        if i >= self.en.ranked {
+            self.rank_unit(i);
         }
     }
 
-    pub fn retain_building(&mut self, i: usize) {
-        if self.bld.flags[i] & DEFENSE != 0 {
-            self.bld.threats += 1;
-            self.bld.threat_rank[i] = self.bld.threats;
-            if self.bld.flags[i] & 1 != 0 {
-                self.defs += 1;
-                self.def_rank[i] = self.defs;
+    pub fn move_building(&mut self, i: usize, x: u16, y: u16) {
+        if let Some((old, new)) = self.bld.relocate(i, x, y) {
+            if self.bld.flags[i] & DEFENSE != 0 {
+                self.withdraw(old);
+                self.contribute(new);
+                self.grid[old][1] -= self.weighted[i];
+                self.grid[new][1] += self.weighted[i];
             }
         }
+        if i >= self.bld.ranked {
+            self.rank_building(i);
+        }
+    }
+
+    fn rank_unit(&mut self, i: usize) {
+        let (mut threats, mut air) = self.en.counts(i);
+        let flags = self.en.flags[i];
+        self.en.threat_rank[i] = if flags & (ARMED | 1) == ARMED | 1 {
+            threats += 1;
+            threats
+        } else {
+            0
+        };
+        if flags & AIR != 0 {
+            self.air_idx[air as usize] = i as u16;
+            air += 1;
+        }
+        self.en.prefix[i] = (threats, air);
+        self.en.ranked = i + 1;
+    }
+
+    fn rank_building(&mut self, i: usize) {
+        let (mut threats, mut defs) = self.bld.counts(i);
+        let flags = self.bld.flags[i];
+        self.bld.threat_rank[i] = if flags & DEFENSE != 0 {
+            threats += 1;
+            threats
+        } else {
+            0
+        };
+        self.def_rank[i] = if flags & (DEFENSE | 1) == DEFENSE | 1 {
+            defs += 1;
+            defs
+        } else {
+            0
+        };
+        self.bld.prefix[i] = (threats, defs);
+        self.bld.ranked = i + 1;
     }
 
     pub fn unit(
@@ -422,23 +495,13 @@ impl Buf {
         range10: i32,
         speed: u8,
     ) {
-        let k = self.en.record(
-            i,
-            x,
-            y,
-            flags,
-            value,
-            range10,
-            speed,
-            flags & (ARMED | 1) == ARMED | 1,
-        );
-        if flags & AIR != 0 {
-            self.air_idx[self.air_n] = i as u16;
-            self.air_n += 1;
+        let changed = (self.en.flags[i] ^ flags) & (ARMED | 1 | AIR) != 0;
+        let k = self.en.record(i, x, y, flags, value, range10, speed);
+        if changed || i >= self.en.ranked {
+            self.rank_unit(i);
         }
         if flags & ARMED != 0 {
-            self.contributors[k] += 1;
-            self.grid_set[k / 64] |= 1 << (k % 64);
+            self.contribute(k);
             self.grid[k][0] += value;
             self.grid[k][2] += value * i64::from(speed.max(1));
         }
@@ -459,16 +522,13 @@ impl Buf {
         let base = cost * hp / 100;
         self.def_nofire[i] = base;
         let raw = base * fire / 100;
-        let k = self.bld.record(i, x, y, flags, raw, range10, 0, defense);
-        self.def_rank[i] = if defense && flags & 1 != 0 {
-            self.defs += 1;
-            self.defs
-        } else {
-            0
-        };
+        let changed = (self.bld.flags[i] ^ flags) & (DEFENSE | 1) != 0;
+        let k = self.bld.record(i, x, y, flags, raw, range10, 0);
+        if changed || i >= self.bld.ranked {
+            self.rank_building(i);
+        }
         if defense {
-            self.contributors[k] += 1;
-            self.grid_set[k / 64] |= 1 << (k % 64);
+            self.contribute(k);
             self.weighted[i] = raw * weight / 100;
             self.grid[k][1] += self.weighted[i];
         }
@@ -566,6 +626,7 @@ fn brutal_and_global_ranks_match_source_scans() {
             );
         }
     }
+    b.finish();
     assert!(
         b.air_idx[..b.air_n]
             .iter()
@@ -762,8 +823,8 @@ fn interrupted_updates_match_rebuilt_buckets() {
                 expected[k][2] += 3 * i as i64;
                 occupied[k / 64] |= 1 << (k % 64);
             }
-            if i < b.en.len && b.en.flags[i] == f && b.en.position(i, x as u16, y as u16) {
-                b.retain_unit(i);
+            if i < b.en.len && b.en.flags[i] == f {
+                b.move_unit(i, x as u16, y as u16);
             } else {
                 if i < b.en.len {
                     b.remove_unit(i);
@@ -781,6 +842,7 @@ fn interrupted_updates_match_rebuilt_buckets() {
         if frame == 1 {
             continue;
         }
+        b.finish();
         assert_eq!(b.grid, expected);
         assert_eq!(b.grid_set, occupied);
         assert_eq!(&b.air_idx[..b.air_n], air);
@@ -793,6 +855,77 @@ fn interrupted_updates_match_rebuilt_buckets() {
             for r in [0, 9, 40] {
                 assert!(b.en.buckets.near(x, y, r).eq(reference.near(x, y, r)));
             }
+        }
+    }
+}
+
+#[test]
+fn building_events_match_rebuild() {
+    let mut b = Buf::EMPTY;
+    let mut reference = Reference::<320>::EMPTY;
+    let mut keys = [0; 320];
+    for (frame, n) in [320, 320, 320, 240, 0, 65].into_iter().enumerate() {
+        b.begin();
+        reference.clear();
+        while b.bld.len > n {
+            b.bld.len -= 1;
+            b.remove_building(b.bld.len);
+        }
+        let mut expected = [[0i64; 3]; CELLS];
+        let mut occupied = [0u64; 25];
+        let (mut threats, mut defs) = (0, 0);
+        for i in 0..n {
+            let x = (i * 11 + frame * 7) % 340;
+            let y = (i * 9) % 320;
+            let k = block(x as i64, y as i64);
+            keys[i] = k;
+            reference.count(k);
+            let captured = frame >= 2 && i % 7 == 0;
+            let flags = if captured || i % 3 == 0 {
+                DEFENSE | 1
+            } else if i % 3 == 1 {
+                DEFENSE
+            } else {
+                0
+            };
+            let fire = if captured { 137 } else { 100 };
+            let cost = i as i64 * 31;
+            let base = cost * 73 / 100;
+            let raw = base * fire / 100;
+            if i >= b.bld.len {
+                b.building(i, x as u16, y as u16, flags, cost, 73, fire, 51, 155);
+            } else if frame == 2 && captured {
+                b.remove_building(i);
+                b.building(i, x as u16, y as u16, flags, cost, 73, fire, 51, 155);
+            } else {
+                b.move_building(i, x as u16, y as u16);
+            }
+            if flags & DEFENSE != 0 {
+                occupied[k / 64] |= 1 << (k % 64);
+                expected[k][1] += raw * 155 / 100;
+                threats += 1;
+            }
+            defs += u16::from(flags & 1 != 0);
+            assert_eq!(b.bld.value[i], raw, "owner fire at {i}");
+            assert_eq!(b.def_nofire[i], base);
+            assert_eq!(
+                b.bld.threat_rank[i],
+                if flags & DEFENSE != 0 { threats } else { 0 }
+            );
+            assert_eq!(b.def_rank[i], if flags & 1 != 0 { defs } else { 0 });
+            assert_eq!(b.bld.d2(i, x as i64, y as i64), 0);
+        }
+        b.finish();
+        assert_eq!((b.bld.threats, b.defs), (threats, defs));
+        assert_eq!(b.grid, expected);
+        assert_eq!(b.grid_set, occupied);
+        reference.prefix(0, CELLS);
+        for i in (0..n).rev() {
+            reference.scatter(keys[i], i);
+        }
+        for k in 0..CELLS {
+            let (x, y) = ((k % SIDE * 8) as i64, (k / SIDE * 8) as i64);
+            assert!(b.bld.buckets.near(x, y, 0).eq(reference.near(x, y, 0)));
         }
     }
 }
