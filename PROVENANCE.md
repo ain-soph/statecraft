@@ -128,3 +128,4 @@
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/src/triggers.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/triggers.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/vendor/sdk/rust/vera20k-sdk/src/vars.rs` | statecraft-draft `ce50636`:`vendor/sdk/rust/vera20k-sdk/src/vars.rs` | YuriPlanet/wasm-sdk f7ba08a 经草稿适配 sim-1-1，保留该版本 |
 | `fasttrack/Cargo.toml` | statecraft-draft `ce50636`:`Cargo.toml` | 原样 |
+| `fasttrack/build-bots.sh` | statecraft-draft `ce50636`:`build-bots.sh` | 调整输出、检查路径并显式指定 wasm 目标 |
