@@ -475,9 +475,10 @@ fn tick() {
         }
         if split && (16..=23).contains(&phase) && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            if production::retry_types(&seat.prod) {
-                if crate::breaker::admit(180_000) {
-                    production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true);
+            if production::retry_think(&seat.prod) {
+                // Leave three more phases for Site, Plan and Allocate.
+                if phase <= 20 && gate!("prod", crate::breaker::admit(180_000)) {
+                    measured!("prod", production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true));
                 }
             } else if production::pending(&seat.prod) {
                 measured!("advance", production::advance(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true));
@@ -641,6 +642,7 @@ fn tick() {
             }
         } else if phase == 15 && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
+            production::release_think(&mut seat.prod);
             if gate!("prod", crate::breaker::admit(180_000)) {
                 measured!("prod", production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split));
             }

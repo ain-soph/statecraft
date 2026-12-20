@@ -178,24 +178,22 @@ mod tests {
 
 pub const WARM_ROWS: usize = 6;
 
-/// Only return a usable prefix after the last page. Retrying starts from
-/// zero, reusing cached classifications but never stale Buildable results.
+/// The caller supplies a fresh accumulator on every attempt. Do not expose
+/// it until Find reports its terminal page, even after a short or empty page.
 pub fn collect_types<T>(
-    rows: &mut [T],
+    mut draft: T,
     mut page: impl FnMut(&mut [i64], i64) -> Option<(usize, i64)>,
-    mut classify: impl FnMut(i64) -> Option<T>,
-) -> Option<usize> {
+    mut add: impl FnMut(&mut T, i64) -> Option<()>,
+) -> Option<T> {
     let mut buf = [0; 64];
     let mut after = 0;
-    let mut len = 0;
     loop {
         let (n, next) = page(&mut buf, after)?;
-        for &ty in &buf[..n] {
-            *rows.get_mut(len)? = classify(ty)?;
-            len += 1;
+        for &ty in buf.get(..n)? {
+            add(&mut draft, ty)?;
         }
         if next == 0 {
-            return Some(len);
+            return Some(draft);
         }
         if next == after {
             return None;
@@ -204,21 +202,58 @@ pub fn collect_types<T>(
     }
 }
 
+/// A denied entry or incomplete refresh retains the request. Claim it
+/// exactly once, before any money, spending or ready-queue side effects.
+pub fn claim_think(pending: &mut bool, ready: bool) -> bool {
+    ready && core::mem::take(pending)
+}
+
 #[test]
 fn cold_refresh_rechecks_membership_and_only_publishes_complete_pages() {
-    let mut rows = [0; 3];
-    let page = |buf: &mut [i64], _| {
-        buf[..3].copy_from_slice(&[1, 2, 3]);
-        Some((3, 0))
-    };
-    assert_eq!(collect_types(&mut rows, page, |ty| (ty != 2).then_some(ty)), None);
-    assert_eq!(collect_types(&mut rows[..2], page, Some), None);
-    assert_eq!(collect_types(&mut rows, |_, _| None, Some), None);
-    let len = collect_types(&mut rows, |buf, after| match after {
-        0 => Some((0, 7)),
-        7 => { buf[0] = 2; Some((1, 9)) }
-        9 => { buf[..2].copy_from_slice(&[3, 4]); Some((2, 0)) }
-        _ => unreachable!(),
-    }, Some).unwrap();
-    assert_eq!(&rows[..len], &[2, 3, 4]);
+    let mut pending = true;
+    let mut published = vec![99];
+    let mut charges = 0;
+    for attempt in 0..9 {
+        let draft = collect_types(Vec::new(), |buf, after| match after {
+            0 => Some((0, 7)),
+            7 => { buf[0] = attempt; Some((1, 9)) }
+            9 if attempt == 3 => None,
+            9 => { buf[..2].copy_from_slice(&[20, 21]); Some((2, 0)) }
+            _ => unreachable!(),
+        }, |v, ty| {
+            if ty == 21 && attempt < 7 { return None; }
+            v.push(ty);
+            Some(())
+        });
+        if claim_think(&mut pending, draft.is_some()) {
+            published = draft.unwrap();
+            charges += 1;
+        }
+        if attempt < 7 {
+            assert_eq!(published, [99]);
+            assert!(pending);
+        }
+    }
+    assert_eq!(published, [7, 20, 21]);
+    assert_eq!(charges, 1);
+}
+
+#[test]
+fn refresh_accepts_the_last_role_beyond_six_full_pages() {
+    for count in [0, 1, 383, 384, 385, 449, 1025] {
+        let result = collect_types((0, 0), |buf, after| {
+            let n = (count - after).min(64) as usize;
+            for (i, ty) in buf[..n].iter_mut().enumerate() {
+                *ty = after + i as i64 + 1;
+            }
+            let end = after + n as i64;
+            Some((n, if end == count { 0 } else { end }))
+        }, |(n, last), ty| {
+            assert_eq!(ty, *last + 1);
+            *n += 1;
+            *last = ty;
+            Some(())
+        });
+        assert_eq!(result, Some((count, count)));
+    }
 }

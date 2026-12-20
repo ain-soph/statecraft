@@ -901,7 +901,7 @@ pub struct Prod {
     pub hold: [i64; 2],
     next_types: i32,
     warm_after: Option<i64>,
-    retry_types: bool,
+    retry_think: bool,
     /// Per factory kind: type, progress, ready, queued.
     fq: [[i64; 4]; KINDS],
     cancel_after: [i32; KINDS],
@@ -1150,7 +1150,7 @@ impl Prod {
         hold: [0; 2],
         next_types: 0,
         warm_after: Some(0),
-        retry_types: false,
+        retry_think: false,
         fq: [[0; 4]; KINDS],
         cancel_after: [0; KINDS],
         heads: [slot::Head::EMPTY; KINDS],
@@ -1376,8 +1376,28 @@ pub fn warm_types(prod: &mut Prod, me: House, frame: i32) {
     }
 }
 
-pub fn retry_types(prod: &Prod) -> bool {
-    prod.retry_types
+pub fn release_think(prod: &mut Prod) {
+    prod.retry_think = true;
+}
+
+pub fn retry_think(prod: &Prod) -> bool {
+    prod.retry_think
+}
+
+// Scratch space is proportional to the policy's candidate and role
+// limits, independent of the number of Buildable pages.
+struct Buildable {
+    role_ty: [i64; B_ROLES],
+    role_cost: [i32; B_ROLES],
+    role_power: [i32; B_ROLES],
+    harv_ty: i64,
+    mcv_ty: i64,
+    cands: [UnitCand; CANDS],
+    cands_len: usize,
+    ask_only: [i64; 4],
+    ask_only_len: usize,
+    cheap: [i64; 2],
+    post_ok: [bool; 2],
 }
 
 /// The buildable types, per role the best (power: most power per credit;
@@ -1386,87 +1406,99 @@ pub fn retry_types(prod: &Prod) -> bool {
 fn refresh_types(prod: &mut Prod, me: House, world: &WorldView, split: bool) -> bool {
     let start = vera20k_sdk::budget_left();
     let mut find = Find::types(TypeRef::any(NameKind::TechnoType)).seen_by(me).where_prop(Prop::Buildable, Op::Eq, 1);
-    let mut rows = [Class::EMPTY; 6 * 64];
-    let Some(len) = slot::collect_types(&mut rows, |page, after| {
+    let draft = Buildable {
+        role_ty: [0; B_ROLES],
+        role_cost: [0; B_ROLES],
+        role_power: [0; B_ROLES],
+        harv_ty: 0,
+        mcv_ty: 0,
+        cands: [CAND_EMPTY; CANDS],
+        cands_len: 0,
+        ask_only: [0; 4],
+        ask_only_len: 0,
+        cheap: [0; 2],
+        post_ok: [false; 2],
+    };
+    let Some(draft) = slot::collect_types(draft, |page, after| {
         if split && start - vera20k_sdk::budget_left() >= 90_000 {
             return None;
         }
         let (n, next) = find.page(page, after).ok()?;
         charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
         Some((n, next))
-    }, |ty| {
+    }, |draft, raw| {
         if split && start - vera20k_sdk::budget_left() >= 90_000 {
             return None;
         }
-        Some(class(ty))
-    }) else { return false };
-    prod.cheap = [0; 2];
-    prod.role_ty = [0; B_ROLES];
-    prod.role_cost = [0; B_ROLES];
-    prod.role_power = [0; B_ROLES];
-    prod.harv_ty = 0;
-    prod.mcv_ty = 0;
-    prod.cands_len = 0;
-    prod.ask_only_len = 0;
-    prod.post_ok = [false; 2];
-    for &c in &rows[..len] {
-        let raw = c.ty;
+        let c = class(raw);
         if let Some(k) = crate::operations::bunker::post_kind(raw) {
-            prod.post_ok[k] = true;
+            draft.post_ok[k] = true;
         }
         if c.skip || c.cost <= 0 {
-            if c.skip && c.cost > 0 && prod.ask_only_len < 4 && ask_only(raw) {
-                prod.ask_only[prod.ask_only_len] = raw;
-                prod.ask_only_len += 1;
+            if c.skip && c.cost > 0 && draft.ask_only_len < 4 && ask_only(raw) {
+                draft.ask_only[draft.ask_only_len] = raw;
+                draft.ask_only_len += 1;
             }
-            continue;
+            return Some(());
         }
         if c.uroles & R_HARVESTER != 0 {
-            prod.harv_ty = raw;
-            continue;
+            draft.harv_ty = raw;
+            return Some(());
         }
         if c.mcv {
-            prod.mcv_ty = raw;
-            continue;
+            draft.mcv_ty = raw;
+            return Some(());
         }
         if c.kind == K_BUILDING || c.kind == K_DEFENSE {
             let r = c.role as usize;
             if r == 0 {
-                continue;
+                return Some(());
             }
             // ft/t3-sw: a superweapon type we have (or build) already
             // is not wanted again.
             if c.role == B_SUPER && super_owned(prod, world, raw) {
-                continue;
+                return Some(());
             }
             if matches!((c.kind, c.role), (K_BUILDING, B_POWER) | (K_DEFENSE, B_DEFENSE)) {
-                let old = prod.cheap[c.kind as usize];
+                let old = draft.cheap[c.kind as usize];
                 if old == 0 || c.cost < class(old).cost {
-                    prod.cheap[c.kind as usize] = raw;
+                    draft.cheap[c.kind as usize] = raw;
                 }
             }
-            let old = prod.role_ty[r];
+            let old = draft.role_ty[r];
             let better = old == 0
                 || match c.role {
-                    B_POWER => i64::from(c.power) * 1000 / i64::from(c.cost) > i64::from(prod.role_power[r]) * 1000 / i64::from(prod.role_cost[r].max(1)),
-                    B_DEFENSE | B_AA_DEFENSE => c.cost > prod.role_cost[r],
-                    _ => c.cost < prod.role_cost[r],
+                    B_POWER => i64::from(c.power) * 1000 / i64::from(c.cost) > i64::from(draft.role_power[r]) * 1000 / i64::from(draft.role_cost[r].max(1)),
+                    B_DEFENSE | B_AA_DEFENSE => c.cost > draft.role_cost[r],
+                    _ => c.cost < draft.role_cost[r],
                 };
             if better {
-                prod.role_ty[r] = raw;
-                prod.role_cost[r] = c.cost;
-                prod.role_power[r] = c.power;
+                draft.role_ty[r] = raw;
+                draft.role_cost[r] = c.cost;
+                draft.role_power[r] = c.power;
             }
-        } else if prod.cands_len < CANDS {
+        } else if draft.cands_len < CANDS {
             // This match's own record of the type takes over the prior.
             let eff = match world.types.rows[..world.types.len].iter().find(|row| row.ty == raw) {
                 Some(row) => blended_eff(c.eff, row.kill_value, row.lost_value, row.lost),
                 None => c.eff,
             };
-            prod.cands[prod.cands_len] = UnitCand { ty: raw, cost: c.cost, kind: c.kind, roles: c.uroles, eff };
-            prod.cands_len += 1;
+            draft.cands[draft.cands_len] = UnitCand { ty: raw, cost: c.cost, kind: c.kind, roles: c.uroles, eff };
+            draft.cands_len += 1;
         }
-    }
+        Some(())
+    }) else { return false };
+    prod.role_ty = draft.role_ty;
+    prod.role_cost = draft.role_cost;
+    prod.role_power = draft.role_power;
+    prod.harv_ty = draft.harv_ty;
+    prod.mcv_ty = draft.mcv_ty;
+    prod.cands = draft.cands;
+    prod.cands_len = draft.cands_len;
+    prod.ask_only = draft.ask_only;
+    prod.ask_only_len = draft.ask_only_len;
+    prod.cheap = draft.cheap;
+    prod.post_ok = draft.post_ok;
     // r6: the Allied lab unlocks the Ore Purifier.
     let mut buf = [0u8; 32];
     prod.lab_allied = prod.role_ty[B_LAB as usize] != 0 && type_name(prod.role_ty[B_LAB as usize], &mut buf) == "GATECH";
@@ -2162,12 +2194,12 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     // W1b: the think's `exec` work moved to `think_late`.
     prod.prof = 0;
     prod.prof_n = [0; 4];
-    prod.retry_types = false;
-    if frame >= prod.next_types {
-        if !refresh_types(prod, me, world, split) {
-            prod.retry_types = split;
-            return;
-        }
+    let due = frame >= prod.next_types;
+    let ready = !due || refresh_types(prod, me, world, split);
+    if !slot::claim_think(&mut prod.retry_think, ready) {
+        return;
+    }
+    if due {
         prod.prof |= 1 << 1;
         prod.next_types = frame + 150;
         prod.warm_after = Some(0);
