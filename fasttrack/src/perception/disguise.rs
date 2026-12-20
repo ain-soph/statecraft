@@ -1,0 +1,359 @@
+//! D lane item 8 (FASTTRACK §4a (2); user 12-19 via the vera20k sync,
+//! item 4): disguised enemies are seen the way a player sees them, with a
+//! delay: not at once, and not never.
+//!
+//! The full-map view would see through every disguise. `DisguiseType`
+//! tells whether an object is disguised now (vera20k `ext_modules/props`:
+//! 0 undisguised, a type for a spy, `Unsupported` for a Mirage shown as a
+//! tree). A disguised enemy stays out of the view (`hidden`) until
+//! something gave it away and the noticing delay passed. Delays follow the
+//! vera20k scheme (player rules, inbox.md item 8), each stretched by a
+//! fixed 0-50 % per unit (`jitter`):
+//! - it fired at us (a `Fire` event of its type whose target is ours) —
+//!   `DELAY_FIRE` after the shot;
+//! - it stood still, disguised, near our base — `DELAY_STILL` after it
+//!   stopped there;
+//! - one of our disguise detectors (`DetectDisguise=yes`: dogs, Psi
+//!   Commandos, Yuri, the psychic sensor...) has it in range —
+//!   `DELAY_DETECT`.
+//! Once seen through it stays known while it stays near our base or keeps
+//! firing, and `KNOWN_FRAMES` after. A known enemy still disguised is
+//! attacked the way a player does it: `ForceAttackCell` on its cell
+//! (`exec.rs` turns an `Attack` on it into that, `force_cell`); a hit
+//! drops a Mirage's disguise, and from then on it is an ordinary target.
+
+use vera20k_sdk::prelude::*;
+use vera20k_sdk::{Rules, Status, get, name_of};
+
+use super::WorldView;
+use crate::exec::{COST_GET, COST_STEP, charge};
+use crate::util::{Line, dist2};
+
+const DELAY_FIRE: i32 = 45;
+const DELAY_STILL: i32 = 120;
+const DELAY_DETECT: i32 = 30;
+/// Fixed per-unit stretch of a delay, 0..=`JITTER_PCT` %.
+const JITTER_PCT: i64 = 50;
+const KNOWN_FRAMES: i32 = 450;
+/// "Near our base": the home zone plus this.
+const NEAR_MARGIN: i64 = 12;
+/// Detector reach without `DetectDisguiseRange=` (cells).
+const DETECT_CELLS: i64 = 4;
+const TRACKED: usize = 32;
+const FIRES: usize = 16;
+pub const KEY_FIRE: i32 = 81;
+const LOG_MOST: i32 = 40;
+
+// ------------------------------------------------------------- Types
+
+const F_READ: u8 = 1;
+const F_DISGUISER: u8 = 2;
+const F_DETECTOR: u8 = 4;
+const TYPES: usize = 128;
+
+#[derive(Clone, Copy)]
+struct TypeFlags {
+    ty: i64,
+    flags: u8,
+    range: u8,
+}
+
+static mut TYPE_FLAGS: [TypeFlags; TYPES] = [TypeFlags { ty: 0, flags: 0, range: 0 }; TYPES];
+
+fn yes(name: &str, key: &str) -> bool {
+    let mut b = [0u8; 16];
+    Rules::get(name, key, &mut b).ok().and_then(|t| crate::logic::ini_bool(t.split(';').next().unwrap_or(""))) == Some(true)
+}
+
+fn flags(ty: i64) -> TypeFlags {
+    // SAFETY: single-threaded module; no reference is kept.
+    let table = unsafe { &mut *(&raw mut TYPE_FLAGS) };
+    let mut at = (ty as u64 as usize).wrapping_mul(31) % TYPES;
+    for _ in 0..TYPES {
+        let t = table[at];
+        if t.ty == ty {
+            return t;
+        }
+        if t.ty == 0 {
+            let mut nb = [0u8; 32];
+            let name = name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("");
+            charge(4 * COST_GET);
+            let mut f = F_READ;
+            if yes(name, "CanDisguise") || yes(name, "DisguiseWhenStill") {
+                f |= F_DISGUISER;
+            }
+            let mut range = 0;
+            if yes(name, "DetectDisguise") {
+                f |= F_DETECTOR;
+                let mut b = [0u8; 16];
+                range = Rules::get(name, "DetectDisguiseRange", &mut b)
+                    .ok()
+                    .and_then(|v| crate::params::parse_int(v.split(';').next().unwrap_or("")))
+                    .map_or(DETECT_CELLS as i32, |r| r.max(DETECT_CELLS as i32))
+                    .clamp(1, 60) as u8;
+            }
+            table[at] = TypeFlags { ty, flags: f, range };
+            return table[at];
+        }
+        at = (at + 1) % TYPES;
+    }
+    TypeFlags { ty, flags: F_READ, range: 0 }
+}
+
+// ------------------------------------------------------------- State
+
+#[derive(Clone, Copy)]
+struct Tracked {
+    handle: i64,
+    cell: i64,
+    /// When it is known (0: not yet given away), and until when.
+    known_at: i32,
+    known_until: i32,
+    seen: i32,
+    /// Since when it stands still, disguised, near our base (0: not).
+    still_since: i32,
+    /// Disguised at the last sense.
+    masked: bool,
+}
+
+const TRACKED_EMPTY: Tracked = Tracked { handle: 0, cell: 0, known_at: 0, known_until: 0, seen: 0, still_since: 0, masked: false };
+
+/// `d` stretched by the unit's fixed jitter (0..=50 %).
+fn jitter(h: i64, d: i32) -> i32 {
+    let j = ((h as u64).wrapping_mul(2654435761) >> 7) as i64 % (JITTER_PCT + 1);
+    (i64::from(d) * (100 + j) / 100) as i32
+}
+
+struct Viewer {
+    house: i64,
+    tracked: [Tracked; TRACKED],
+    detectors_frame: i32,
+    detectors: [(i64, i64); 24],
+    detectors_n: usize,
+    // Stats: hidden at the last sense, given away (by cause), targets.
+    hidden_now: i32,
+    hidden_frames: i64,
+    events: [i32; 4],
+    known: i32,
+    /// Attack orders sent as ForceAttackCell (`force_cell`).
+    forced: i32,
+    logged: i32,
+}
+
+const VIEWER_EMPTY: Viewer = Viewer {
+    house: 0,
+    tracked: [TRACKED_EMPTY; TRACKED],
+    detectors_frame: -1,
+    detectors: [(0, 0); 24],
+    detectors_n: 0,
+    hidden_now: 0,
+    hidden_frames: 0,
+    events: [0; 4],
+    known: 0,
+    forced: 0,
+    logged: 0,
+};
+
+static mut VIEWERS: [Viewer; 8] = [VIEWER_EMPTY; 8];
+/// Recent `Fire` events of disguisers (shooter, target, frame), a ring.
+static mut FIRED: [(i64, i64, i32); FIRES] = [(0, 0, 0); FIRES];
+static mut FIRED_AT: usize = 0;
+static mut BOUND: bool = false;
+
+fn viewer(house: i64) -> &'static mut Viewer {
+    // SAFETY: single-threaded module; no reference is kept across calls.
+    let vs = unsafe { &mut *(&raw mut VIEWERS) };
+    let k = vs.iter().position(|v| v.house == house).or_else(|| vs.iter().position(|v| v.house == 0)).unwrap_or(0);
+    vs[k].house = house;
+    &mut vs[k]
+}
+
+/// Scenario start: the `Fire` trigger on the disguiser types.
+pub fn start() {
+    // SAFETY: single-threaded module.
+    if unsafe { BOUND } {
+        return;
+    }
+    unsafe { BOUND = true };
+    for name in ["MGTK", "SPY"] {
+        if let Ok(t) = TypeRef::techno_type(name) {
+            let _ = Trigger::on(Event::FIRE).bind(t).enqueue(KEY_FIRE).done();
+        }
+    }
+}
+
+pub fn on_fire(r: &EventRecord) {
+    // SAFETY: single-threaded event delivery.
+    unsafe {
+        let at = FIRED_AT;
+        (*(&raw mut FIRED))[at] = (r.subject, r.other, r.frame as i32);
+        FIRED_AT = (at + 1) % FIRES;
+    }
+}
+
+/// The first shot of `h` at one of `me`'s objects since `since` (a target
+/// gone since counts).
+fn fired_since(h: i64, me: i64, since: i32) -> Option<i32> {
+    // SAFETY: single-threaded module.
+    let ring = unsafe { &*(&raw const FIRED) };
+    ring.iter()
+        .filter(|f| f.0 == h && f.2 >= since)
+        .filter(|f| {
+            charge(COST_GET);
+            get(Techno(f.1), Prop::Owner).map_or(true, |o| o == me)
+        })
+        .map(|f| f.2)
+        .min()
+}
+
+/// The cell to force-fire at instead of attacking `target`: a known enemy
+/// still disguised at the last sense (`exec.rs`).
+pub fn force_cell(me: i64, target: i64) -> Option<i64> {
+    // SAFETY: single-threaded module; no reference is kept.
+    let vs = unsafe { &mut *(&raw mut VIEWERS) };
+    let v = vs.iter_mut().find(|v| v.house == me)?;
+    let cell = v.tracked.iter().find(|t| t.handle == target && t.masked && t.known_at != 0).map(|t| t.cell)?;
+    v.forced += 1;
+    Some(cell)
+}
+
+/// Whether the disguise of `h` holds now (see module docs).
+fn disguised(h: i64) -> bool {
+    charge(COST_GET);
+    match get(Techno(h), Prop::DisguiseType) {
+        Ok(t) => t != 0,
+        Err(Status::Unsupported) => true,
+        Err(_) => false,
+    }
+}
+
+/// Our detectors' cells and reach (read once per sense).
+fn detectors(v: &mut Viewer, world: &WorldView) {
+    if v.detectors_frame == world.frame {
+        return;
+    }
+    v.detectors_frame = world.frame;
+    v.detectors_n = 0;
+    let units = world.own_units().iter().map(|u| (u.ty, u.cell));
+    let blds = world.own_bld[..world.own_bld_len].iter().map(|b| (b.ty, b.cell));
+    for (ty, cell) in units.chain(blds) {
+        let f = flags(ty);
+        if f.flags & F_DETECTOR != 0 && v.detectors_n < v.detectors.len() {
+            v.detectors[v.detectors_n] = (cell, i64::from(f.range));
+            v.detectors_n += 1;
+        }
+    }
+    charge(COST_STEP * 4 * (world.own_len + world.own_bld_len) as i64);
+}
+
+/// Perception, per enemy unit: whether to leave it out of the view now.
+/// Our own objects must be read already (the detectors).
+pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool {
+    if flags(ty).flags & F_DISGUISER == 0 {
+        return false;
+    }
+    let v = viewer(world.me);
+    let k = match v.tracked.iter().position(|t| t.handle == h) {
+        Some(k) => k,
+        None => {
+            // A free slot, else the one seen longest ago.
+            let k = v.tracked.iter().enumerate().min_by_key(|(_, t)| if t.handle == 0 { i32::MIN } else { t.seen }).map_or(0, |(k, _)| k);
+            v.tracked[k] = Tracked { handle: h, cell, ..TRACKED_EMPTY };
+            k
+        }
+    };
+    let prev = v.tracked[k];
+    let near = world.home != 0 && {
+        let r = world.home_radius + NEAR_MARGIN;
+        dist2(cell, world.home) <= r * r
+    };
+    let masked = disguised(h);
+    // Still, disguised, near our base: since when.
+    let still_since = if masked && near && prev.seen > 0 && prev.cell == cell {
+        if prev.still_since > 0 { prev.still_since } else { prev.seen }
+    } else {
+        0
+    };
+    // What gave it away since the last sense, and when it counts.
+    let mut cause = None;
+    if let Some(f) = fired_since(h, world.me, prev.seen.max(1)) {
+        cause = Some((0, f + jitter(h, DELAY_FIRE)));
+    }
+    if cause.is_none() && still_since > 0 {
+        cause = Some((1, still_since + jitter(h, DELAY_STILL)));
+    }
+    if cause.is_none() && masked {
+        detectors(v, world);
+        if v.detectors[..v.detectors_n].iter().any(|&(c, r)| dist2(c, cell) <= r * r) {
+            cause = Some((2, frame + jitter(h, DELAY_DETECT)));
+        }
+    }
+    // A known one near our base stays known.
+    if cause.is_none() && near && prev.known_at != 0 && frame <= prev.known_until {
+        cause = Some((3, prev.known_at));
+    }
+    let t = &mut v.tracked[k];
+    t.cell = cell;
+    t.seen = frame;
+    t.still_since = still_since;
+    t.masked = masked;
+    if let Some((why, at)) = cause {
+        let fresh = t.known_at == 0 || frame > t.known_until;
+        if fresh {
+            t.known_at = at;
+            v.events[why] += 1;
+        }
+        t.known_until = t.known_until.max(at.max(frame) + KNOWN_FRAMES);
+        if fresh && v.logged < LOG_MOST {
+            v.logged += 1;
+            let mut nb = [0u8; 32];
+            Line::new()
+                .text("SC disg f=")
+                .num(i64::from(frame))
+                .text(" ")
+                .text(name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("?"))
+                .kv("h", h)
+                .text(" ev=")
+                .text(["fire", "still", "detect", "near"][why])
+                .kv("masked", i64::from(masked))
+                .kv("known_at", i64::from(at))
+                .log();
+        }
+    }
+    let t = v.tracked[k];
+    let known = t.known_at != 0 && frame >= t.known_at && frame <= t.known_until;
+    let hide = masked && !known;
+    if hide {
+        v.hidden_now += 1;
+    } else if masked {
+        v.known += 1;
+    }
+    hide
+}
+
+/// Perception, before its enemy pass: this sense's counts start over.
+pub fn begin(house: i64, frame_step: i32) {
+    let v = viewer(house);
+    v.hidden_frames += i64::from(v.hidden_now) * i64::from(frame_step);
+    v.hidden_now = 0;
+}
+
+/// The status line.
+pub fn status(house: i64, s: usize, frame: i32) {
+    let v = viewer(house);
+    if v.events == [0; 4] && v.hidden_frames == 0 && v.hidden_now == 0 {
+        return;
+    }
+    Line::new()
+        .text("SC disg f=")
+        .num(i64::from(frame))
+        .kv("seat", s as i64)
+        .kv("hidden", i64::from(v.hidden_now))
+        .kv("hidden_fr", v.hidden_frames)
+        .kv("known_reads", i64::from(v.known))
+        .kv("ev_fire", i64::from(v.events[0]))
+        .kv("ev_still", i64::from(v.events[1]))
+        .kv("ev_detect", i64::from(v.events[2]))
+        .kv("forced", i64::from(v.forced))
+        .log();
+}
