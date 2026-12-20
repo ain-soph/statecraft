@@ -164,6 +164,10 @@ static mut BACK: WorldView = WorldView::EMPTY;
 #[derive(Default)]
 struct Scan {
     initial: bool,
+    units: Changes,
+    buildings: Changes,
+    own: Changes,
+    fire_changed: bool,
     initialized: bool,
     pages: crate::breaker::Pages,
     speed_sum: i64,
@@ -183,6 +187,18 @@ impl Scan {
         (!self.initial || crate::breaker::initial_slice_room(vera20k_sdk::budget_left()))
             && crate::breaker::urgent(cost)
     }
+}
+
+use crate::shared_grid::Changes;
+static mut OWN: [Changes; crate::MAX_SEATS] = [Changes([0; 8]); crate::MAX_SEATS];
+
+// One thread. No borrow spans a sensor or assessment call.
+fn pending_own(seat: usize) -> &'static mut Changes {
+    unsafe { &mut (*(&raw mut OWN))[seat - 1] }
+}
+
+pub(crate) fn take_own(seat: usize) -> Changes {
+    core::mem::take(pending_own(seat))
 }
 
 static mut SCAN: Option<Scan> = None;
@@ -208,6 +224,8 @@ impl FullMap {
             scan.pax_n = 0;
         }
         if !prefetch && Self::read_enemy(back, back.frame, scan) && crate::breaker::urgent(45_000) {
+            pending_own(back.grid_seat).merge(scan.own);
+            crate::grid_build::notify(scan.units, scan.buildings);
             *world = *back;
             *slot = None;
             return true;
@@ -279,6 +297,7 @@ impl FullMap {
             world.enemies_len = 0;
             for &raw in &houses[..n_houses] {
                 let human = get(House(raw), Prop::IsHuman).unwrap_or(0) != 0;
+                let old_fire = world.enemies[world.enemies_len].fire_pct;
                 world.enemies[world.enemies_len] = EnemyHouse {
                     handle: raw,
                     index: get(House(raw), Prop::Index).unwrap_or(-1),
@@ -288,6 +307,7 @@ impl FullMap {
                     base_value: 0,
                     army_value: 0,
                 };
+                scan.fire_changed |= old_fire != world.enemies[world.enemies_len].fire_pct;
                 world.enemies_len += 1;
                 charge(2 * COST_GET);
             }
@@ -394,6 +414,7 @@ impl FullMap {
                             scan.harv[scan.harv_n] = handle;
                             scan.harv_n += 1;
                         }
+                        let old = world.own[world.own_len];
                         world.own[world.own_len] = OwnUnit {
                             handle,
                             ty,
@@ -412,6 +433,18 @@ impl FullMap {
                             gun,
                             carried: r[8] != 0,
                         };
+                        let new = &world.own[world.own_len];
+                        if old.handle != new.handle
+                            || old.ty != new.ty
+                            || old.cell != new.cell
+                            || old.gun != new.gun
+                            || old.hits != new.hits
+                            || old.air != new.air
+                            || old.support != new.support
+                            || (old.hp > 0) != (new.hp > 0)
+                        {
+                            scan.own.mark(world.own_len);
+                        }
                         world.own_len += 1;
                         world.army_value += value;
                     }
@@ -428,6 +461,7 @@ impl FullMap {
                 }
                 let own = &mut world.own[..world.own_len];
                 gunners(&pax_buf()[..scan.pax_n], &ids[..own.len()], |k, hits, gun| {
+                    scan.own.mark(k);
                     if let Some(h) = hits {
                         own[k].hits = h;
                     }
@@ -510,6 +544,7 @@ impl FullMap {
                         let armed = info.has(F_ARMED);
                         if category == Category::Building as i64 {
                             if world.en_bld_len < MAX_EN_BLD {
+                                let old = world.en_bld[world.en_bld_len];
                                 world.en_bld[world.en_bld_len] = Building {
                                     handle,
                                     ty,
@@ -520,6 +555,18 @@ impl FullMap {
                                     defense: armed,
                                     owner: e as u8,
                                 };
+                                let new = &world.en_bld[world.en_bld_len];
+                                if old.handle != new.handle
+                                    || old.ty != new.ty
+                                    || old.cell != new.cell
+                                    || old.owner != new.owner
+                                    || old.hp != new.hp
+                                    || old.cost != new.cost
+                                    || old.defense != new.defense
+                                    || scan.fire_changed
+                                {
+                                    scan.buildings.mark(world.en_bld_len);
+                                }
                                 world.en_bld_len += 1;
                                 world.enemies[e].base_value += i64::from(info.cost);
                                 bx += cx(cell);
@@ -556,6 +603,7 @@ impl FullMap {
                             scan.pax_n += 1;
                         }
                         let air = category == Category::Aircraft as i64 || info.has(crate::util::F_FLIES);
+                        let old = world.en[world.en_len];
                         world.en[world.en_len] = EnemyUnit {
                             handle,
                             ty,
@@ -573,6 +621,19 @@ impl FullMap {
                             hits,
                             gun,
                         };
+                        let new = &world.en[world.en_len];
+                        if old.handle != new.handle
+                            || old.ty != new.ty
+                            || old.cell != new.cell
+                            || old.owner != new.owner
+                            || old.hits != new.hits
+                            || old.air != new.air
+                            || old.armed != new.armed
+                            || old.harvester != new.harvester
+                            || old.value != new.value
+                        {
+                            scan.units.mark(world.en_len);
+                        }
                         world.en_len += 1;
                         if combat {
                             if air && hp > 0 {
@@ -597,6 +658,7 @@ impl FullMap {
                 }
                 let en = &mut world.en[en_from..world.en_len];
                 gunners(&pax_buf()[..scan.pax_n], &ids[..n], |k, hits, gun| {
+                    scan.units.mark(en_from + k);
                     if let Some(h) = hits {
                         en[k].hits = h;
                     }
@@ -751,6 +813,7 @@ impl Sensor for FullMap {
             let _ = get_many(&page[..len], &PROPS, &mut rows[..len * 5]);
             for i in 0..len {
                 let u = &mut world.own[at + i];
+                let before = (u.cell, u.hp > 0);
                 let r = &rows[i * 5..i * 5 + 5];
                 if on_map_cell(r[0]) {
                     u.cell = r[0];
@@ -760,6 +823,13 @@ impl Sensor for FullMap {
                     u.carried = r[4] != 0;
                 } else {
                     u.hp = 0;
+                }
+                if before != (u.cell, u.hp > 0) {
+                    pending_own(world.grid_seat).mark(at + i);
+                    // A prefetched snapshot may later undo this live update.
+                    if let Some(scan) = unsafe { &mut *(&raw mut SCAN) } {
+                        scan.own.mark(at + i);
+                    }
                 }
             }
             at += len;

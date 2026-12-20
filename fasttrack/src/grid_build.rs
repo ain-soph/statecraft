@@ -39,6 +39,9 @@ fn target_tag(ty: i64) -> u16 {
 }
 
 struct Builder {
+    pending: [Changes; 2],
+    dirty: [Changes; 2],
+    weight: i32,
     buf: Buf,
     units: [(i64, i64, u8); 480],
     buildings: [(i64, i64, u8, i32, i32, i32, i32, bool); 320],
@@ -48,6 +51,9 @@ struct Builder {
     at: usize,
 }
 static mut STATE: RefCell<Builder> = RefCell::new(Builder {
+    pending: [Changes([0; 8]); 2],
+    dirty: [Changes([0; 8]); 2],
+    weight: 0,
     buf: Buf::EMPTY,
     units: [(0, 0, 0); 480],
     buildings: [(0, 0, 0, 0, 0, 0, 0, false); 320],
@@ -60,6 +66,12 @@ fn state() -> &'static RefCell<Builder> {
     // SAFETY: single-threaded wasm instance, all access through RefCell.
     unsafe { &*(&raw const STATE) }
 }
+pub fn notify(units: Changes, buildings: Changes) {
+    let mut s = state().borrow_mut();
+    s.pending[0].merge(units);
+    s.pending[1].merge(buildings);
+}
+
 pub fn reset() {
     crate::squad::reset_fixed();
     let mut s = state().borrow_mut();
@@ -80,6 +92,17 @@ pub fn run(w: &WorldView, seat: usize, start: bool) {
     }
     let mut s = state().borrow_mut();
     if start {
+        // After preemption some rows may predate the last notification.
+        let pending = core::mem::take(&mut s.pending);
+        s.dirty = if s.buf.seat == seat + 1 {
+            pending
+        } else {
+            [Changes([!0; 8]); 2]
+        };
+        if s.weight != p().defense_weight_pct {
+            s.dirty[1] = Changes([!0; 8]);
+            s.weight = p().defense_weight_pct;
+        }
         s.seat = seat + 1;
         s.epoch = w.frame + 1;
         s.buf.begin();
@@ -144,8 +167,23 @@ impl Builder {
             return false;
         }
         let n = w.en_len + w.en_bld_len;
-        let end = (self.at + 12).min(n);
-        while self.at < end {
+        // Each splice copies a suffix of several arrays. Bound even
+        // adversarial alternating insertions and deletions per page.
+        let mut shifted = false;
+        for _ in 0..12 {
+            if shifted {
+                break;
+            }
+            if self.at < w.en_len {
+                self.at = self.dirty[0].next(self.at, b.en.ranked.min(w.en_len));
+            }
+            if self.at >= w.en_len {
+                self.at = w.en_len
+                    + self.dirty[1].next(self.at - w.en_len, b.bld.ranked.min(w.en_bld_len));
+            }
+            if self.at == n {
+                break;
+            }
             let i = self.at;
             self.at += 1;
             let cold = if i < w.en_len {
@@ -159,10 +197,15 @@ impl Builder {
                 let len = b.en.len;
                 let mut inserted = false;
                 if i < len && self.units[i].0 != u.handle {
-                    if len == w.en_len + 1 && self.units[i + 1].0 == u.handle {
+                    if i + 1 < len && self.units[i + 1].0 == u.handle {
+                        shifted = true;
                         b.shift_unit(i, false);
                         self.units.copy_within(i + 1..len, i);
-                    } else if len + 1 == w.en_len && self.units[i].0 == w.en[i + 1].handle {
+                    } else if len < self.units.len()
+                        && i + 1 < w.en_len
+                        && self.units[i].0 == w.en[i + 1].handle
+                    {
+                        shifted = true;
                         b.shift_unit(i, true);
                         self.units.copy_within(i..len, i + 1);
                         inserted = true;
@@ -203,12 +246,15 @@ impl Builder {
                 let len = b.bld.len;
                 let mut inserted = false;
                 if j < len && self.buildings[j].0 != e.handle {
-                    if len == w.en_bld_len + 1 && self.buildings[j + 1].0 == e.handle {
+                    if j + 1 < len && self.buildings[j + 1].0 == e.handle {
+                        shifted = true;
                         b.shift_building(j, false);
                         self.buildings.copy_within(j + 1..len, j);
-                    } else if len + 1 == w.en_bld_len
+                    } else if len < self.buildings.len()
+                        && j + 1 < w.en_bld_len
                         && self.buildings[j].0 == w.en_bld[j + 1].handle
                     {
+                        shifted = true;
                         b.shift_building(j, true);
                         self.buildings.copy_within(j..len, j + 1);
                         inserted = true;

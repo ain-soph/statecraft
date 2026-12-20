@@ -321,7 +321,7 @@ pub struct Rows<const N: usize> {
     // Prefix counts for threat and aircraft (buildings: ground defense).
     // Only [0, ranked) is valid, including after an interrupted pass.
     prefix: [(u16, u16); N],
-    ranked: usize,
+    pub(crate) ranked: usize,
     keys: [u16; N],
 }
 
@@ -1252,38 +1252,42 @@ fn capped_dense_rotation_and_tag_successors() {
 }
 
 // Own positions can be refreshed after the enemy grid is published.
-// Compare the live assessment inputs at consumption time. The ship set
-// refers to current source rows; it never stores stale positions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnInput {
-    pub handle: i64,
-    pub ty: i64,
-    pub cell: i64,
-    pub gun: u8,
-    pub hits: u8,
-    pub live: bool,
-    pub support: bool,
-    pub air: bool,
+// A dirty suffix also covers rows appended or retired since consumption.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Changes(pub [u64; 8]);
+
+impl Changes {
+    pub fn mark(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a |= b;
+        }
+    }
+
+    pub fn next(&self, mut i: usize, limit: usize) -> usize {
+        if i >= limit {
+            return i;
+        }
+        while i < limit {
+            let bits = self.0[i / 64] >> (i % 64);
+            if bits != 0 {
+                return limit.min(i + bits.trailing_zeros() as usize);
+            }
+            i = (i / 64 + 1) * 64;
+        }
+        limit
+    }
 }
 
 pub(crate) struct OwnGroups<const N: usize> {
-    rows: [Option<OwnInput>; N],
     ships: [u64; 5],
 }
 
 impl<const N: usize> OwnGroups<N> {
-    pub const EMPTY: Self = Self {
-        rows: [None; N],
-        ships: [0; 5],
-    };
-
-    pub fn changed(&mut self, i: usize, row: Option<OwnInput>) -> bool {
-        if self.rows[i] == row {
-            return false;
-        }
-        self.rows[i] = row;
-        true
-    }
+    pub const EMPTY: Self = Self { ships: [0; 5] };
 
     // Return deltas for mobile fire, ship fire and disabled weapons.
     pub fn replace(
@@ -1386,19 +1390,16 @@ fn own_groups_match_full_scan() {
         let mut full = (0, 0, 0);
         let mut ships = Vec::new();
         let mut events = 0;
+        let mut dirty = Changes::default();
+        if frame != 1 {
+            for i in 0..320 {
+                dirty.mark(i);
+            }
+        }
+        let mut next = dirty.next(0, 320);
         for i in 0..320 {
             let ship = (i + usize::from(frame >= 2)) % 7 == 0;
             let on = i % 3 != 0 || frame == 2;
-            let row = (i < n).then_some(OwnInput {
-                handle: i as i64 + 1,
-                ty: 1 + i64::from(ship),
-                cell: i as i64,
-                gun: u8::from(on),
-                hits: 2 * u8::from(on),
-                live: true,
-                support: false,
-                air: false,
-            });
             let rate = if i < n && on { i as i64 + 1 } else { 0 };
             let off = i64::from(i < n && !ship && !on);
             if ship && i < n {
@@ -1408,7 +1409,8 @@ fn own_groups_match_full_scan() {
                 full.0 += rate;
             }
             full.2 += off;
-            if groups.changed(i, row) {
+            if i == next {
+                next = dirty.next(i + 1, 320);
                 events += 1;
                 let new = (ship && i < n, rate, off);
                 let delta = groups.replace(i, old[i], new);
@@ -1446,4 +1448,23 @@ fn passage_matches_live_samples() {
         }
     }
     assert!(cache.check(0, 5, -1, |_, _| panic!("unknown zone")));
+}
+
+#[test]
+fn changes_skip_clean_runs_and_resume_at_unranked_suffix() {
+    let mut changes = Changes::default();
+    let mut later = Changes::default();
+    for i in [0, 63, 64, 319, 479] {
+        changes.mark(i);
+    }
+    later.mark(256);
+    changes.merge(later);
+    for start in 0..=480 {
+        for limit in [0, 1, 63, 64, 255, 320, 480] {
+            let expected = (start..limit)
+                .find(|i| [0, 63, 64, 256, 319, 479].contains(i))
+                .unwrap_or(start.max(limit));
+            assert_eq!(changes.next(start, limit), expected);
+        }
+    }
 }

@@ -808,14 +808,13 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
         st.held = held;
     }
     let held = &held[..held_n];
-    for i in 0..st.counted.max(world.own_len) {
-        let row = world.own_units().get(i).map(|u| crate::shared_grid::OwnInput {
-            handle: u.handle, ty: u.ty, cell: u.cell, gun: u.gun, hits: u.hits,
-            live: u.hp > 0, support: u.support, air: u.air,
-        });
-        if !st.own_groups.changed(i, row) && !regroup {
-            continue;
-        }
+    let dirty = crate::perception::full_map::take_own(world.grid_seat);
+    let stable = if regroup { 0 } else { st.counted.min(world.own_len) };
+    let mut at = 0;
+    loop {
+        let i = dirty.next(at, stable);
+        if i >= st.counted.max(world.own_len) { break; }
+        at = i + 1;
         let old = st.contributions[i];
         let new = if i < world.own_len {
             let u = &world.own[i];
