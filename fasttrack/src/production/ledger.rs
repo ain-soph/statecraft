@@ -3,6 +3,8 @@
 //! live units (including riders) when reporting their shortage.
 use super::prod_logic::{Ask, debit};
 
+const PUBLICATION_GRACE: i32 = 150;
+
 #[derive(Clone, Copy, Default)]
 pub struct Mark {
     pub seq: u32,
@@ -160,6 +162,12 @@ impl Ledger {
         let mut tied = false;
         for (i, m) in self.marks[..self.used].iter().enumerate() {
             if m.ty != b.ty || m.house != b.house || m.issued >= b.frame {
+                continue;
+            }
+            // A complete queue read bounds the birth time. The grace period
+            // lets an earlier callback reach publication, but a later birth
+            // can belong to a new order of the same type.
+            if m.gone && b.frame > m.deadline - PUBLICATION_GRACE {
                 continue;
             }
             if m.paused {
@@ -743,7 +751,7 @@ impl Ledger {
                 let m = &mut self.marks[i];
                 m.gone = true;
                 m.paused = false;
-                m.deadline = frame + 150;
+                m.deadline = frame + PUBLICATION_GRACE;
             }
             i += 1;
         }
@@ -1134,6 +1142,40 @@ mod tests {
         );
         assert_eq!(matched, 1);
         assert_eq!((b.used, b.marks[0].seq), (1, 2));
+    }
+
+    #[test]
+    fn paused_then_removed_head_cannot_claim_a_reorder() {
+        for producer in [0, 7] {
+            let mut book = Ledger::EMPTY;
+            book.refresh(10, 17, 1, 11, 2, 30, 0);
+            issue(&mut book, 1, 405);
+            book.observe(2, [11, 55, 0, 1], true, 0, 495);
+            book.observe(2, [0; 4], false, 0, 525);
+            issue(&mut book, 1, 525);
+            book.observe(2, [11, 100, 1, 1], false, 0, 585);
+            book.birth(12, producer, 616, 42);
+            let mut hits = Vec::new();
+            book.publish(630, inspect, |_, _| None, |_, m| hits.push(m.unwrap().seq));
+            assert_eq!(hits, [2]);
+            assert_eq!((book.used, book.marks[0].seq), (1, 1));
+            book.observe(2, [0; 4], false, 0, 675);
+            assert_eq!((book.used, book.asks()[0].count), (0, 1));
+        }
+    }
+
+    #[test]
+    fn delayed_publication_uses_birth_time_at_queue_disappearance() {
+        for (born, expected) in [(29, Some(1)), (30, Some(1)), (31, None)] {
+            let mut book = Ledger::EMPTY;
+            issue(&mut book, 0, 1);
+            book.observe(2, [11, 100, 1, 1], false, 0, 15);
+            book.observe(2, [0; 4], false, 0, 30);
+            book.birth(12, 0, born, 42);
+            let mut hits = Vec::new();
+            book.publish(60, inspect, |_, _| None, |_, m| hits.push(m.map(|m| m.seq)));
+            assert_eq!(hits, [expected]);
+        }
     }
 
     #[test]
