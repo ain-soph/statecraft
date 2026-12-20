@@ -28,6 +28,7 @@ pub struct Mark {
 pub struct Birth {
     pub h: i64,
     pub producer: i64,
+    pub producer_missing: bool,
     pub frame: i32,
     pub house: i64,
     pub ty: i64,
@@ -42,6 +43,7 @@ impl Birth {
     const EMPTY: Self = Self {
         h: 0,
         producer: 0,
+        producer_missing: false,
         frame: 0,
         house: 0,
         ty: 0,
@@ -253,6 +255,14 @@ impl Ledger {
             if b.frame > frame || b.ty == 0 || b.h == 0 {
                 continue;
             }
+            // A destroyed building can spawn infantry on its death frame.
+            // Keep its callback handle for diagnostics. It cannot establish
+            // completion of a category queue or fill a vat slot.
+            if b.producer_missing {
+                self.births[i].h = 0;
+                attach(Birth { attempts: 2, ..b }, None);
+                continue;
+            }
             if b.clone {
                 let mut possible = self.twins.iter().enumerate().filter(|(_, slot)| {
                     slot.is_some_and(|(f, m, vat)| {
@@ -297,6 +307,7 @@ impl Ledger {
                 let mut remaining = b.vats;
                 for c in &mut self.births[..n] {
                     if c.h != 0
+                        && !c.producer_missing
                         && c.frame == b.frame
                         && c.ty == b.ty
                         && c.house == b.house
@@ -779,6 +790,34 @@ mod tests {
         assert_eq!(b.asks()[0].count, 0);
         b.expire(1972);
         assert!(b.asks().is_empty());
+    }
+
+    #[test]
+    fn lost_producer_does_not_consume_the_surviving_queue() {
+        for same_publication in [false, true] {
+            let mut book = Ledger::EMPTY;
+            book.refresh(10, 17, 1, 11, 1, 30, 0);
+            issue(&mut book, 1, 1);
+            book.observe(2, [11, 40, 0, 0], false, 0, 15);
+            book.birth(12, 919, 28, 42);
+            let mut hits = Vec::new();
+            let mut publish = |book: &mut Ledger, frame| {
+                book.publish(frame, |b| {
+                    b.ty = 11;
+                    b.producer_missing = b.producer == 919;
+                    true
+                }, |_, _| None, |b, m| hits.push((b.h, b.producer, m.map(|m| m.seq))));
+            };
+            if !same_publication {
+                publish(&mut book, 30);
+                assert_eq!(book.used, 1);
+            }
+            book.birth(13, 0, 37, 42);
+            book.observe(2, [0; 4], false, 0, 45);
+            publish(&mut book, 60);
+            assert_eq!(hits, [(12, 919, None), (13, 0, Some(1))]);
+            assert_eq!(book.used, 0);
+        }
     }
 
     #[test]

@@ -339,10 +339,8 @@ impl Ops {
             b.ty = u.ty;
             b.cell = u.cell;
             b.house = world.me;
-            if b.producer != 0 && !world.own_bld[..world.own_bld_len].iter().any(|p| p.handle == b.producer) {
-                // Missing, lost or foreign producer is not exact evidence.
-                b.producer = 0;
-            }
+            b.producer_missing = b.producer != 0
+                && !world.own_bld[..world.own_bld_len].iter().any(|p| p.handle == b.producer);
             b.vats = [0; 4];
             for (j, vat) in world.own_bld[..world.own_bld_len].iter()
                 .filter(|p| bunker::is_vat(p.ty)).enumerate() {
