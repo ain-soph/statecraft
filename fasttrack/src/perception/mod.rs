@@ -12,6 +12,7 @@
 //! memory, estimates) fills the same view.
 
 pub mod disguise;
+mod mirage;
 pub mod full_map;
 
 use crate::util::{cx, cy, dist2, lanchester_pct};

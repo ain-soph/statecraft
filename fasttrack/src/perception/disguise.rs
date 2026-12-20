@@ -1,3 +1,6 @@
+//! Mirages use only movement and stationary shots. They never enter
+//! the legacy detector/force-cell table described below.
+//!
 //! D lane item 8 (FASTTRACK §4a (2); user 12-19 via the vera20k sync,
 //! item 4): disguised enemies are seen the way a player sees them, with a
 //! delay: not at once, and not never.
@@ -19,8 +22,7 @@
 //! Once seen through it stays known while it stays near our base or keeps
 //! firing, and `KNOWN_FRAMES` after. A known enemy still disguised is
 //! attacked the way a player does it: `ForceAttackCell` on its cell
-//! (`exec.rs` turns an `Attack` on it into that, `force_cell`); a hit
-//! drops a Mirage's disguise, and from then on it is an ordinary target.
+//! (`exec.rs` turns an `Attack` on it into that, `force_cell`).
 
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::{Rules, Status, get, name_of};
@@ -181,6 +183,10 @@ pub fn start() {
         return;
     }
     unsafe { BOUND = true };
+    unsafe {
+        MIRAGE = TypeRef::techno_type("MGTK").map_or(-1, |t| t.0);
+        RATE = super::mirage::fps(get(Global, Prop::GameSpeed).unwrap_or(0), crate::params::p().mirage_fps);
+    }
     for name in ["MGTK", "SPY"] {
         if let Ok(t) = TypeRef::techno_type(name) {
             let _ = Trigger::on(Event::FIRE).bind(t).enqueue(KEY_FIRE).done();
@@ -189,6 +195,16 @@ pub fn start() {
 }
 
 pub fn on_fire(r: &EventRecord) {
+    charge(2 * COST_GET);
+    if get(Techno(r.subject), Prop::Type).ok() == Some(unsafe { MIRAGE }) {
+        let now = r.frame as i32;
+        let t = watch(r.subject, now);
+        if get(Techno(r.subject), Prop::Moving).unwrap_or(0) == 0 {
+            t.clock.shot(now, unsafe { RATE });
+            trace(*t, now, "shot");
+        }
+        return;
+    }
     // SAFETY: single-threaded event delivery.
     unsafe {
         let at = FIRED_AT;
@@ -255,7 +271,19 @@ fn detectors(v: &mut Viewer, world: &WorldView) {
 /// Perception, per enemy unit: whether to leave it out of the view now.
 /// Our own objects must be read already (the detectors).
 #[inline(always)]
-pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool {
+pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32, moving: bool) -> bool {
+    if is_mirage(ty) {
+        let t = watch(h, frame);
+        observe(t, frame, moving);
+        let hidden = !t.clock.exposed(frame);
+        if !cfg!(feature = "play") && frame <= 1500 {
+            trace(*t, frame, "sense");
+        }
+        if hidden {
+            viewer(world.me).hidden_now += 1;
+        }
+        return hidden;
+    }
     // Avoid setting up disguise tracking for a known ordinary type.
     let at = (ty as usize).wrapping_mul(31) % TYPES;
     // SAFETY: single-threaded module. Copy before any cache mutation.
@@ -492,4 +520,98 @@ fn reveal_cands(s: usize, world: &WorldView, h: i64, ty: i64, cell: i64, frame: 
         .kv("bld_d", bld_d)
         .kv("reach_m", if margin == i64::MIN { -999 } else { margin })
         .log();
+}
+
+// Shared full-map observations. Fire is delivered once per module, even
+// when several seats read the same shooter on different frames.
+#[derive(Clone, Copy)]
+struct Watch {
+    handle: i64,
+    seen: i32,
+    moving: bool,
+    clock: super::mirage::Exposure,
+}
+
+const EMPTY: Watch = Watch { handle: 0, seen: 0, moving: false, clock: super::mirage::Exposure::EMPTY };
+static mut MIRAGE: i64 = -1;
+static mut RATE: i32 = 60;
+static mut WATCH: [Watch; super::MAX_EN] = [EMPTY; super::MAX_EN];
+static mut COUNT: usize = 0;
+static mut TRACES: usize = 0;
+
+pub fn is_mirage(ty: i64) -> bool {
+    ty == unsafe { MIRAGE }
+}
+
+fn watch(handle: i64, frame: i32) -> &'static mut Watch {
+    // SAFETY: single threaded; no borrow survives another lookup.
+    unsafe {
+        let all = &mut *(&raw mut WATCH);
+        let n = COUNT;
+        let k = all[..n].iter().position(|t| t.handle == handle).unwrap_or_else(|| {
+            let k = if n < all.len() {
+                COUNT += 1;
+                n
+            } else {
+                all.iter().enumerate().min_by_key(|(_, t)| t.seen).unwrap().0
+            };
+            all[k] = Watch { handle, ..EMPTY };
+            k
+        });
+        all[k].seen = frame;
+        &mut all[k]
+    }
+}
+
+fn trace(t: Watch, frame: i32, event: &str) {
+    if !cfg!(feature = "play") && unsafe { TRACES < 256 } {
+        unsafe { TRACES += 1 };
+        Line::new().text("SC mirage ").text(event).kv("f", frame.into()).kv("h", t.handle)
+            .kv("fps", unsafe { RATE }.into()).kv("move", t.clock.movement.into())
+            .kv("fire", t.clock.fire.into()).kv("open", t.clock.exposed(frame).into()).log();
+    }
+}
+
+fn observe(t: &mut Watch, frame: i32, moving: bool) {
+    if moving || t.moving {
+        t.clock.moved(frame, unsafe { RATE });
+    }
+    if moving != t.moving {
+        t.moving = moving;
+        trace(*t, frame, if moving { "move" } else { "stop" });
+    }
+}
+
+/// Observe stops between world snapshots. Bound host calls for mass armies.
+pub fn tick(frame: i32) {
+    // SAFETY: single-threaded callback; no references escape.
+    unsafe {
+        if frame <= 1 || frame % 30 == 0 {
+            charge(COST_GET);
+            RATE = super::mirage::fps(get(Global, Prop::GameSpeed).unwrap_or(0), crate::params::p().mirage_fps);
+        }
+        let n = COUNT;
+        let all = &mut *(&raw mut WATCH);
+        for i in 0..n.min(16) {
+            let t = &mut all[(frame as usize * 16 + i) % n];
+            if frame - t.seen <= 60 {
+                charge(COST_GET);
+                if let Ok(moving) = get(Techno(t.handle), Prop::Moving) {
+                    observe(t, frame, moving != 0);
+                }
+            }
+        }
+    }
+}
+
+/// Final guard for all attack lanes, including stale world snapshots.
+pub fn blocked(handle: i64, frame: i32) -> bool {
+    deadline(handle).is_some_and(|end| frame >= end || crate::params::p().mirage_attack == 0)
+}
+
+pub fn deadline(handle: i64) -> Option<i32> {
+    // SAFETY: transient shared lookup outside watch updates.
+    let tracks = unsafe { &(&*(&raw const WATCH))[..COUNT] };
+    tracks.iter().find(|t| t.handle == handle)
+        .map(|t| t.clock.movement.max(t.clock.fire))
 }

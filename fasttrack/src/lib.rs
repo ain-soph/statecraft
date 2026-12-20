@@ -363,6 +363,8 @@ fn tick() {
     #[cfg(not(feature = "play"))]
     lifecycle::step(frame);
     prof!("t0");
+    enter(L_PERCEPTION, frame);
+    perception::disguise::tick(frame);
     model::begin_frame(seats().len, frame); // FASTTRACK D6: before the D1 lines
     engage_log::begin_frame(seats().len, frame);
     if cfg!(feature = "mod_seats") && !seats().bot && frame <= 300 && frame % 15 == 0 {
@@ -419,6 +421,7 @@ fn tick() {
             breaker::reserve_load(phase, seat.world.own_len + seat.world.en_len);
         }
         let me = House(seat.house);
+        seat.exec.release_disguised(me, frame);
         // FASTTRACK L2: the decision log's mined income (log build only).
         #[cfg(not(feature = "play"))]
         if seat.prod.on {

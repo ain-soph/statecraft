@@ -48,3 +48,5 @@ pub mod shared_grid;
 pub mod loss_join;
 #[path = "../../src/production/slot.rs"]
 pub mod slot;
+#[path = "../../src/perception/mirage.rs"]
+pub mod mirage;

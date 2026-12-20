@@ -40,6 +40,10 @@ params! {
     // ---------------------------------------------------------- schedule
     /// Frames between two thinks of one seat (each layer runs once in it).
     think_frames: 30,
+    /// Network clock override when GameSpeed only reports the local slider.
+    mirage_fps: 0,
+    /// Scenario control arm suppresses all explicit attacks against Mirages.
+    mirage_attack: 1,
     /// Tactics run this often (twice per think by default).
     tactics_frames: 15,
     /// -1: draw the doctrine at scenario start; 0..3 fixes it

@@ -115,6 +115,7 @@ fn agl(obj: i64) -> i64 {
 pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     let st = state(s);
     let blds = &world.own_bld[..world.own_bld_len];
+    mirage_fire(world, exec, frame);
     if !blds.iter().any(|b| b.defense) {
         st.sent_len = 0;
         return;
@@ -137,7 +138,7 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
                 if i % 8 == 0 && !crate::breaker::urgent(60_000) {
                     return;
                 }
-                if e.air || e.category != Category::Vehicle as i8 || !e.armed || e.harvester {
+                if crate::perception::disguise::is_mirage(e.ty) || e.air || e.category != Category::Vehicle as i8 || !e.armed || e.harvester {
                     continue;
                 }
                 if i64::from(e.value) <= best.0 || used[..used_n].iter().any(|&t| t == -e.handle) {
@@ -304,4 +305,81 @@ pub fn status(s: usize, frame: i32) {
         .kv("dropped", i64::from(st.dropped))
         .kv("troopers", i64::from(st.troopers_seen))
         .log();
+}
+
+/// Shared ground-fire entry for mobile weapons and base defenses.
+/// Prism support towers stay free for the nearest main tower.
+fn mirage_fire(world: &WorldView, exec: &mut Exec, frame: i32) {
+    use crate::perception::disguise::{blocked, is_mirage};
+    use crate::squad::target::{shot, stats};
+    if crate::params::p().mirage_attack == 0 {
+        return;
+    }
+    let mut targets = [(0i64, 0i64); 16];
+    let mut count = 0;
+    let mut ty = 0;
+    for (i, e) in world.enemy_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(60_000) {
+            return;
+        }
+        if is_mirage(e.ty) && e.hp > 0 && !blocked(e.handle, frame) {
+            targets[count] = (e.handle, e.cell);
+            ty = e.ty;
+            count += 1;
+            if count == targets.len() {
+                break;
+            }
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let armor = stats(ty);
+    let pick = |ty, cell| {
+        let weapon = stats(ty);
+        let r = i64::from(weapon.range10);
+        if r <= 0 || shot(&weapon, &armor) == 0 && !weapon.mind_control {
+            return None;
+        }
+        charge(COST_STEP * count as i64);
+        targets[..count].iter().map(|&(h, c)| (dist2(cell, c), h))
+            .filter(|&(d, _)| d * 100 <= r * r).min()
+    };
+    let fire = |exec: &mut Exec, h, target| {
+        // Adopt an engine-acquired lock once too, so its expiry is tracked.
+        if exec.last_target(h) != target || target_of(h) != target {
+            exec.issue(h, Command::Attack, target, frame, false);
+        }
+    };
+    for (i, u) in world.own_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(60_000) {
+            return;
+        }
+        if !u.carried && !u.support && u.armed && u.hp > 0 && u.hits & crate::logic::HIT_GROUND != 0 {
+            if let Some((_, target)) = pick(u.ty, u.cell) {
+                fire(exec, u.handle, target);
+            }
+        }
+    }
+    let prism = prism_ty();
+    let mut main = None;
+    for (i, b) in world.own_bld[..world.own_bld_len].iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(60_000) {
+            return;
+        }
+        if !b.defense || b.hp <= 0 || type_info(b.ty).hits & crate::logic::HIT_GROUND == 0 {
+            continue;
+        }
+        if let Some((d, target)) = pick(b.ty, b.cell) {
+            if b.ty == prism {
+                let key = (d, b.handle, target);
+                main = Some(main.map_or(key, |old| key.min(old)));
+            } else {
+                fire(exec, b.handle, target);
+            }
+        }
+    }
+    if let Some((_, h, target)) = main {
+        fire(exec, h, target);
+    }
 }

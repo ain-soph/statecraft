@@ -539,7 +539,7 @@ impl FullMap {
                             vy = ((cy(cell) - cy(prev.cell)) * 100 / dt) as i32;
                         }
                         // ft/d-defense item 8: a disguise not seen through yet.
-                        if super::disguise::hidden(world, handle, ty, cell, frame) {
+                        if super::disguise::hidden(world, handle, ty, cell, frame, r[5] != 0) {
                             continue;
                         }
                         let (hits, gun) = row_hits(&info, category, handle);

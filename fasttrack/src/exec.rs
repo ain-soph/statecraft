@@ -165,6 +165,7 @@ pub struct Exec {
     // last_target, never to the next batch after a rejected command.
     staged: [Memo; MEMO],
     pub cursor: crate::commit::Cursor,
+    check_disguise: i32,
     buckets: [Bucket; BUCKETS],
     used: usize,
     /// Own units in transports this pass (r4): no orders but unloading.
@@ -203,6 +204,7 @@ impl Exec {
         memo: [MEMO_EMPTY; MEMO],
         staged: [MEMO_EMPTY; MEMO],
         cursor: crate::commit::Cursor::EMPTY,
+        check_disguise: 0,
         buckets: [BUCKET_EMPTY; BUCKETS],
         used: 0,
         carried: crate::logic::Carried::EMPTY,
@@ -252,6 +254,50 @@ impl Exec {
         if self.staged[at].handle != 0 { &self.staged[at] } else { &self.memo[at] }
     }
 
+    /// Only cancel a still-live lock matching our Attack. A new command
+    /// or an engine retarget must survive the old target's expiry.
+    pub fn release_disguised(&mut self, me: House, frame: i32) {
+        if self.check_disguise == 0 || frame < self.check_disguise {
+            return;
+        }
+        self.check_disguise = i32::MAX;
+        let mut stop = [Techno(NO_HANDLE); vera20k_sdk::ORDER_UNITS];
+        let mut n = 0;
+        charge(COST_STEP * MEMO as i64);
+        for m in &mut self.memo {
+            if m.command != Command::Attack as i32 + 1 {
+                continue;
+            }
+            let Some(end) = crate::perception::disguise::deadline(m.target) else { continue };
+            if frame < end {
+                self.check_disguise = self.check_disguise.min(end);
+                continue;
+            }
+            charge(COST_GET);
+            if get(Techno(m.handle), Prop::Target) == Ok(m.target) {
+                if !cfg!(feature = "play") {
+                    crate::util::Line::new().text("SC mirage release").kv("f", frame.into())
+                        .kv("unit", m.handle).kv("h", m.target).log();
+                }
+                stop[n] = Techno(m.handle);
+                n += 1;
+                if n == stop.len() {
+                    let _ = me.order(&Order::new(Command::Stop, 0, 0, &stop));
+                    charge(COST_ORDER + COST_STEP * n as i64);
+                    n = 0;
+                }
+            }
+            *m = MEMO_EMPTY;
+        }
+        if self.check_disguise == i32::MAX {
+            self.check_disguise = 0;
+        }
+        if n != 0 {
+            let _ = me.order(&Order::new(Command::Stop, 0, 0, &stop[..n]));
+            charge(COST_ORDER + COST_STEP * n as i64);
+        }
+    }
+
     fn memo_slot(&self, handle: i64, frame: i32) -> Option<usize> {
         let start = (handle as u64 as usize).wrapping_mul(2654435761) % MEMO;
         let stale = frame - 4 * p().reissue_frames.max(1);
@@ -272,7 +318,8 @@ impl Exec {
     /// Queues `command` at `target` for unit `handle`, unless it was given
     /// that same order within `reissue_frames` (or `force`).
     pub fn issue(&mut self, handle: i64, command: Command, target: i64, frame: i32, force: bool) {
-        if command == Command::Attack && self.banned(target, frame) {
+        if command == Command::Attack && (self.banned(target, frame)
+            || crate::perception::disguise::blocked(target, frame)) {
             meter().blocked_hit += 1;
             return;
         }
@@ -415,6 +462,18 @@ impl Exec {
             }
             let (target, mut n) = (b.target, b.len);
             if command == Command::Attack {
+                if let Some(end) = crate::perception::disguise::deadline(target) {
+                    if meter().frame >= end || p().mirage_attack == 0 {
+                        continue;
+                    }
+                    if self.check_disguise == 0 || end < self.check_disguise {
+                        self.check_disguise = end;
+                    }
+                    if !cfg!(feature = "play") {
+                        crate::util::Line::new().text("SC mirage attack").kv("f", meter().frame.into())
+                            .kv("h", target).kv("n", n as i64).log();
+                    }
+                }
                 n = self.guard_friendly(me, target, &mut units, n);
             }
             if command == Command::Enter {
@@ -428,9 +487,7 @@ impl Exec {
             if n == 0 {
                 continue;
             }
-            // ft/d-defense item 8: a known enemy still disguised is fired
-            // at by its cell, as a player must (a Mirage shown as a tree
-            // cannot be clicked).
+            // Non-Mirage disguisers retain the legacy force-fire rule.
             let (command, target) = match command {
                 Command::Attack => match crate::perception::disguise::force_cell(me.0, target) {
                     Some(cell) => (Command::ForceAttackCell, cell),
