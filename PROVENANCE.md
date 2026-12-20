@@ -70,3 +70,4 @@
 | `fasttrack/src/lib.rs` | statecraft-draft `ce50636`:`src/lib.rs` | 原样 |
 | `fasttrack/src/logic.rs` | statecraft-draft `ce50636`:`src/logic.rs` | 原样 |
 | `fasttrack/src/model.rs` | statecraft-draft `ce50636`:`src/model.rs` | 原样 |
+| `fasttrack/src/operations/air_defense.rs` | statecraft-draft `ce50636`:`src/operations/air_defense.rs` | 原样 |
