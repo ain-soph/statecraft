@@ -245,9 +245,12 @@ impl Ops {
                 return;
             };
             if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
-            if m.owner == OP_POST && !bunker::attach_birth(seat,b.h,b.ty,b.cell,world.own[e.idx as usize].zone) { return; }
-            if m.owner == OP_AA && !air_defense::attach_birth(seat, &world.own[e.idx as usize], world.frame) { return; }
-            e.attach(m.owner, m.plan_id, m.role, world.frame);
+            let u = &world.own[e.idx as usize];
+            e.publish_birth(m.owner, m.plan_id, m.role, world.frame, || match m.owner {
+                OP_POST => bunker::attach_birth(seat, b.h, b.ty, m.site, m.role, u.zone),
+                OP_AA => air_defense::attach_birth(seat, u, world.frame),
+                _ => true,
+            });
         });
         self.roster = next;
         self.len = n;

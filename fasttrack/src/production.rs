@@ -1294,10 +1294,10 @@ pub fn ask(prod: &mut Prod, ty: i64, count: i32, priority: i32, op: u8, frame: i
     prod.ledger.refresh(op, 0, 0, ty, count, priority, frame);
 }
 
-/// Drops requests refused by `keep`, preserving ordinary FIFO slots;
+/// Suppresses unsubmitted requests, keeping accepted assignments intact;
 /// returns how many live ones went.
-pub fn retain_asks(prod: &mut Prod, keep: impl Fn(&Ask) -> bool) -> i32 {
-    prod.ledger.retain(keep)
+pub fn stop_training(prod: &mut Prod, keep: impl Fn(&Ask) -> bool) -> i32 {
+    prod.ledger.stop_training(keep)
 }
 
 const FACTORY_PROPS: [[Prop; 4]; KINDS] = [

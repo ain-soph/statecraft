@@ -10,6 +10,7 @@ pub struct Mark {
     pub plan_id: u32,
     pub role: u8,
     pub owner: u8,
+    pub site: i64,
     pub house: i64,
     pub kind: u8,
     pub factory: i64,
@@ -86,6 +87,7 @@ impl Ledger {
             plan_id: 0,
             role: 0,
             owner: 0,
+            site: 0,
             house: 0,
             kind: 0,
             factory: 0,
@@ -239,6 +241,19 @@ impl Ledger {
         &self.rows[..self.len]
     }
 
+    /// Closing the training gate does not cancel work already accepted.
+    pub fn stop_training(&mut self, keep: impl Fn(&Ask) -> bool) -> i32 {
+        let mut n = 0;
+        for a in &mut self.rows[..self.len] {
+            if !keep(a) {
+                n += i32::from(a.count > 0);
+                a.count = 0;
+                a.missing = 0;
+            }
+        }
+        n
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&Ask) -> bool) -> i32 {
         let mut dropped = 0;
         let mut n = 0;
@@ -254,6 +269,7 @@ impl Ledger {
                         m.ask_id = 0;
                         m.plan_id = 0;
                         m.owner = 0;
+                        m.site = 0;
                         m.role = 0;
                     }
                 }
@@ -368,6 +384,7 @@ impl Ledger {
             m.plan_id = a.plan_id;
             m.role = a.role;
             m.owner = a.op;
+            m.site = a.site;
         }
         self.marks[self.used] = m;
         self.used += 1;
@@ -450,6 +467,20 @@ mod tests {
         b.cell = 100;
         b.clone = b.producer == 99;
         true
+    }
+
+    #[test]
+    fn closed_vats_keep_accepted_order_only() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 3, 30, 0);
+        let a = b.asks()[0];
+        issue(&mut b, a.id, 1);
+        assert_eq!(b.stop_training(|r| r.role != 2), 1);
+        assert!(!b.reserve(a.id, 11, 2));
+        assert_eq!((b.marks[0].site, b.marks[0].plan_id), (17, a.plan_id));
+        b.observe(2, [0; 4], false, 0, 3);
+        b.observe(2, [0; 4], false, 0, 153);
+        assert_eq!(b.asks()[0].count, 0);
     }
 
     #[test]

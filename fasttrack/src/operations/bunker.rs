@@ -30,16 +30,8 @@
 //! The crew belongs to that reactor like a battle bunker's; when the
 //! reactor falls the crew waits where it stood, and the next reactor built
 //! (anywhere: production places power plants) takes it over.
-//! Training for it is gated on the cloning vats (rules in `post_logic.rs`).
-//! Without our vats
-//! (`YACLON`; the retail type is `NACLON`) no initiate is reserved or
-//! trained for a reactor, but idle initiates we already have (free for the
-//! claim rule) are sent into standing reactors with open places; with the
-//! vats the open places are also asked for (half the initiates trained:
-//! each comes with a clone); when they fall the unconsumed asks are
-//! dropped, the crew already bound stays and idle initiates still go in.
-//! A waiting crew is taken over by the next reactor either way. The battle
-//! bunker is not affected.
+//! Standing reactors take idle initiates. Dedicated training requires
+//! working cloning vats. Closing the vats leaves accepted orders intact.
 //!
 //! Anti-spy dog posts (FASTTRACK §4a (8), DESIGN §6 row 26 draft, user
 //! 12-19: as drafted): against a side that can field spies, each key
@@ -247,6 +239,11 @@ fn fill_rank(ty: i64) -> Option<usize> {
 
 #[derive(Clone, Copy)]
 struct Post {
+    // Survives swap removal and the move from proposed to actual cell.
+    key: i64,
+    next_ask: i32,
+    last_missing: i32,
+    queued: bool,
     kind: u8,
     /// 0: none standing (a battle bunker's crew waits at `site`).
     bunker: i64,
@@ -264,7 +261,7 @@ struct Post {
     built: bool,
 }
 
-const POST_EMPTY: Post = Post { kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
+const POST_EMPTY: Post = Post { key: 0, next_ask: 0, last_missing: -1, queued: false, kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
 
 pub struct State {
     posts: [Post; MAX_POSTS],
@@ -279,7 +276,7 @@ pub struct State {
     centres: [i64; MAX_AREAS],
     surveyed: bool,
     next_tank: i32,
-    next_ask: i32,
+    serial: i64,
     logged: i32,
     /// cap4: the seat (D1 log), next candidate frame, candidate lines.
     seat: usize,
@@ -323,7 +320,7 @@ impl State {
         centres: [0; MAX_AREAS],
         surveyed: false,
         next_tank: 0,
-        next_ask: 0,
+        serial: 0,
         logged: 0,
         seat: 0,
         next_cand: 0,
@@ -482,7 +479,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
     // Closed: the reactor crews' unconsumed initiate asks go (an ask lives
     // 900 frames; a stale one would still be trained).
     if !cloning && t.initiate != 0 {
-        let dropped = production::retain_asks(prod, |a| post_logic::ask_stays(a.ty, a.op, t.initiate, OP_POST, false));
+        let dropped = production::stop_training(prod, |a| post_logic::ask_stays(a.ty, a.op, t.initiate, OP_POST, false));
         #[cfg(not(feature = "play"))]
         if dropped > 0 {
             st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" cancel").kv("asks", i64::from(dropped)));
@@ -506,6 +503,8 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
     if !crate::breaker::admit(100_000) {
         return;
     }
+    let queued = t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor;
+    for p in &mut st.posts[..st.n] { p.queued &= queued; }
     reconcile_reactors(st, frame);
     fill(st, ops, world, prod, frame);
     #[cfg(not(feature = "play"))]
@@ -575,6 +574,8 @@ fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
             None => continue,
         };
         st.posts[k].bunker = b.handle;
+        st.posts[k].queued = false;
+        st.posts[k].zone = zone_near(b.cell);
         st.posts[k].site = b.cell;
         st.posts[k].last_enter = 0;
         st.posts[k].bunker_cell = b.cell;
@@ -677,11 +678,7 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
         let h = ops.roster[k].handle;
         let bound = st.crew_has(h);
         let e = &mut ops.roster[k];
-        if bound && e.op != OP_POST {
-            if !e.transfer(OP_POST, world.frame, frame) { continue; }
-        } else if !bound && e.op == OP_POST {
-            e.finish(OP_POST, world.frame, frame);
-        }
+        e.rebind_post(bound, world.frame, frame);
     }
     charge(COST_STEP * (ops.len * 4) as i64);
 }
@@ -732,7 +729,7 @@ fn reconcile_reactors(st: &mut State, frame: i32) {
     while k > 0 {
         k -= 1;
         let p = st.posts[k];
-        if p.kind == REACTOR && post_logic::reactor_post_dead(p.bunker != 0, p.crew_n) {
+        if p.kind == REACTOR && !p.queued && post_logic::reactor_post_dead(p.bunker != 0, p.crew_n) {
             st.posts[k] = st.posts[st.n - 1];
             st.n -= 1;
         }
@@ -744,13 +741,19 @@ fn reconcile_reactors(st: &mut State, frame: i32) {
 /// full. Production is asked for what is missing.
 fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
     let t = tys();
-    let mut missing = [0i32; KINDS];
-    // A reactor in the building queue: its crew is asked for now (user:
-    // reserved when the reactor is decided), unless a crew waits already;
-    // only with our cloning vats.
-    if t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor {
-        let waiting = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0);
-        missing[REACTOR as usize] += post_logic::queued_reserve(t.rcap, st.cloning, waiting) as i32;
+    let waiting = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0);
+    if t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor && st.n < MAX_POSTS
+        && post_logic::queued_reserve(t.rcap, st.cloning, waiting) > 0 {
+        st.posts[st.n] = Post { kind: REACTOR, queued: true, site: world.home, ..POST_EMPTY };
+        st.n += 1;
+    }
+    // Invalidate only vanished sites. The site's key survives placement.
+    prod.ledger.retain(|a| a.op != OP_POST || st.posts[..st.n].iter().any(|p| p.key == a.site));
+    for p in &mut st.posts[..st.n] {
+        if p.key == 0 {
+            st.serial += 1;
+            p.key = st.serial;
+        }
     }
     for i in 0..st.n {
         let p = st.posts[i];
@@ -839,36 +842,19 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 st.log(&line);
             }
         }
-        if p.kind == TANK && have < want {
-            if let Some(factory) = local_factory(world, p.zone) {
-                request_tank(st, prod, factory, frame, t.fill[0]);
-            }
-        } else {
-            missing[p.kind as usize] += (want - have) as i32;
-        }
-    }
-    if frame >= st.next_ask && missing.iter().any(|&m| m > 0) {
-        st.next_ask = frame + ASK_EVERY;
-        if missing[BATTLE as usize] > 0 && t.conscript != 0 {
-            production::ask(prod, t.conscript, missing[BATTLE as usize], ASK_PRIORITY, OP_POST, frame);
-            st.asked += missing[BATTLE as usize];
-        }
-        if missing[DOG as usize] > 0 && st.dog_ty != 0 {
-            production::ask(prod, st.dog_ty, missing[DOG as usize], ASK_PRIORITY, OP_POST, frame);
-            st.asked += missing[DOG as usize];
-        }
-        if missing[REACTOR as usize] > 0 && t.initiate != 0 {
-            // None without the vats; with them each initiate trained comes
-            // with a clone.
-            let n = post_logic::crew_asks(REACTOR, missing[REACTOR as usize], st.cloning);
-            if n > 0 {
-                production::ask(prod, t.initiate, n, ASK_PRIORITY, OP_POST, frame);
-                st.asked += n;
-                #[cfg(not(feature = "play"))]
-                {
-                    let cloning = i64::from(st.cloning);
-                    st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("missing", i64::from(missing[REACTOR as usize])).kv("train", i64::from(n)).kv("cloning", cloning));
-                }
+        let ty = if p.kind == TANK { t.fill[0] } else { crew_ty };
+        let target = if p.queued { crew_n } else { want };
+        let missing = target.saturating_sub(have) as i32;
+        let n = post_logic::dedicated(p.kind, missing, st.cloning);
+        if ty != 0 && (frame >= p.next_ask || n != p.last_missing) {
+            prod.ledger.refresh(OP_POST, p.key, p.kind, ty, n, ASK_PRIORITY, frame);
+            st.asked += n;
+            st.posts[i].next_ask = frame + ASK_EVERY;
+            st.posts[i].last_missing = n;
+            #[cfg(not(feature = "play"))]
+            if p.kind == REACTOR && n > 0 {
+                let cloning = i64::from(st.cloning);
+                st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("missing", i64::from(missing)).kv("train", i64::from(n)).kv("cloning", cloning));
             }
         }
     }
@@ -1077,9 +1063,7 @@ fn decide(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, fra
             let mut post = Post { kind: TANK, zone, site: at, crew_n: 1, ..POST_EMPTY };
             fill_cands(st.seat, ops, world, &post, true, ty, frame);
             let e = &mut ops.roster[i];
-            e.op = OP_POST;
-            e.loan_from = 0;
-            e.joined = frame;
+            if !e.transfer(OP_POST, world.frame, frame) { continue; }
             post.crew[0] = e.handle;
             st.posts[st.n] = post;
             st.n += 1;
@@ -1402,25 +1386,18 @@ pub(super) fn is_vat(ty: i64) -> bool {
 }
 
 /// Register before the next bind_crews pass, including a waiting crew.
-pub(super) fn attach_birth(s: usize, h: i64, ty: i64, cell: i64, zone: i32) -> bool {
+pub(super) fn attach_birth(s: usize, h: i64, ty: i64, site: i64, role: u8, zone: i32) -> bool {
     let st = state(s);
-    if st.crew_has(h) { return true; }
-    let mut best = None;
-    for (i, p) in st.posts[..st.n].iter().enumerate() {
-        if zone >= 0 && p.zone >= 0 && zone != p.zone { continue; }
-        let cap = match p.kind {
-            TANK if p.bunker != 0 && fill_rank(ty).is_some() => 1,
-            DOG if ty == st.dog_ty => want_dogs(st),
-            BATTLE | REACTOR if crew_of(p.kind).0 == ty => crew_of(p.kind).1,
-            _ => continue,
-        };
-        if p.crew_n >= cap.min(MAX_CREW) { continue; }
-        let key = (dist2(cell, p.site), p.site, i);
-        if best.is_none_or(|k| key < k) { best = Some(key); }
-    }
-    let Some((_, _, i)) = best else { return false };
+    let Some(i) = st.posts[..st.n].iter().position(|p| p.key == site && p.kind == role) else { return false };
+    let p = &st.posts[i];
+    if zone >= 0 && p.zone >= 0 && zone != p.zone { return false; }
+    if st.crew_has(h) { return p.crew[..p.crew_n].contains(&h); }
+    let cap = match p.kind {
+        TANK if p.bunker != 0 && fill_rank(ty).is_some() => 1,
+        DOG if ty == st.dog_ty => want_dogs(st),
+        BATTLE | REACTOR if crew_of(p.kind).0 == ty => crew_of(p.kind).1,
+        _ => return false,
+    };
     let p = &mut st.posts[i];
-    p.crew[p.crew_n] = h;
-    p.crew_n += 1;
-    true
+    post_logic::register(&mut p.crew, &mut p.crew_n, cap, h)
 }

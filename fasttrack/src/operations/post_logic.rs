@@ -6,7 +6,7 @@
 //! costs half. The vats decide only whether initiates are trained for the
 //! reactors.
 //! - no vats: no initiate is reserved or trained for a reactor
-//!   ([`crew_asks`], [`queued_reserve`]); idle initiates already on the
+//!   ([`dedicated`], [`queued_reserve`]); idle initiates already on the
 //!   field (free for the claim rule) are still sent into standing reactors
 //!   with open places ([`crew_want`]);
 //! - vats up: besides those, every standing reactor's open places are
@@ -147,19 +147,20 @@ pub fn feat_flag(on: bool) -> i64 {
     if on { FLAG } else { 0 }
 }
 
-/// Crew a battle bunker or reactor post claims from the free units now:
-/// `cap` (its `MaxNumberOccupants=`), except a reactor post with no
-/// reactor `standing`, which keeps the `have` it holds (its crew waits for
-/// a rebuild; topped up only once a reactor stands for it). With or
-/// without the vats: whether the rest is trained is [`crew_asks`].
+pub fn register(crew: &mut [i64], used: &mut usize, cap: usize, h: i64) -> bool {
+    if *used >= cap.min(crew.len()) { return false; }
+    crew[*used] = h;
+    *used += 1;
+    true
+}
+
+/// Idle units can fill a standing reactor even without working vats.
 pub fn crew_want(kind: u8, cap: usize, have: usize, standing: bool) -> usize {
     if kind == REACTOR && !standing { have.min(cap) } else { cap }
 }
 
-/// Units asked from production for the `missing` crew left after the
-/// claims: none for a reactor without the cloning vats (only idle
-/// initiates go in), otherwise [`trainings`].
-pub fn crew_asks(kind: u8, missing: i32, cloning: bool) -> i32 {
+/// Keep the model's hypothetical plain cost independent of order permission.
+pub fn dedicated(kind: u8, missing: i32, cloning: bool) -> i32 {
     if kind == REACTOR && !cloning { 0 } else { trainings(kind, missing, cloning) }
 }
 
@@ -222,7 +223,7 @@ mod tests {
 
     /// A small model of bunker.rs `fill` for the transitions: each post
     /// claims spare (idle, free) units up to `crew_want`, the rest is asked
-    /// for (`crew_asks`); a reactor in the building queue reserves its crew.
+    /// for (`dedicated`); a reactor in the building queue reserves its crew.
     /// Returns the training asks per kind (battle, reactor).
     fn think(posts: &mut [(u8, usize)], spare: &mut [usize; 3], cloning: bool, queued_reactor: bool) -> (i32, i32) {
         let mut missing = [0i32; 3];
@@ -236,7 +237,7 @@ mod tests {
             }
             missing[*kind as usize] += (want - *have) as i32;
         }
-        (crew_asks(BATTLE, missing[1], cloning), crew_asks(REACTOR, missing[2], cloning))
+        (dedicated(BATTLE, missing[1], cloning), dedicated(REACTOR, missing[2], cloning))
     }
 
     #[test]
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(posts, [(REACTOR, 4), (REACTOR, 0)]);
         assert_eq!(spare[2], 0);
         assert_eq!(crew_want(REACTOR, CAP, 0, true), CAP, "open places are claimed");
-        assert_eq!(crew_asks(REACTOR, 6, false), 0, "and never asked for");
+        assert_eq!(dedicated(REACTOR, 6, false), 0, "and never asked for");
         assert_eq!(queued_reserve(CAP, false, false), 0);
         // More idle initiates later (trained for the army, now free): they
         // top up the rest, still nothing asked.
@@ -276,7 +277,7 @@ mod tests {
         let asks = think(&mut posts, &mut spare, true, false);
         assert_eq!(asks, (0, 0));
         assert!(posts.iter().all(|p| p.1 == CAP));
-        assert_eq!(crew_asks(REACTOR, 5, true), 3);
+        assert_eq!(dedicated(REACTOR, 5, true), 3);
     }
 
     #[test]
@@ -304,7 +305,7 @@ mod tests {
             assert_eq!(crew_want(BATTLE, CAP, 2, true), CAP);
             assert_eq!(crew_want(BATTLE, CAP, 2, false), CAP);
             assert_eq!(trainings(BATTLE, 7, cloning), 7);
-            assert_eq!(crew_asks(BATTLE, 7, cloning), 7);
+            assert_eq!(dedicated(BATTLE, 7, cloning), 7);
         }
     }
 
@@ -395,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn lost_vats_drop_pending_crew_asks() {
+    fn lost_vats_drop_pending_dedicated() {
         const INIT: i64 = 77;
         const E2: i64 = 78;
         const POST: u8 = 10;
@@ -439,9 +440,9 @@ mod tests {
     }
 
     /// Initiates a post list asks production for, no idle ones around
-    /// (`crew_asks` on the open places).
+    /// (`dedicated` on the open places).
     fn recruits(posts: &[(bool, usize)], cloning: bool) -> i32 {
-        posts.iter().map(|&(standing, have)| crew_asks(REACTOR, (crew_want(REACTOR, CAP, have, standing) - have) as i32, cloning)).sum()
+        posts.iter().map(|&(standing, have)| dedicated(REACTOR, (crew_want(REACTOR, CAP, have, standing) - have) as i32, cloning)).sum()
     }
 
     /// Reactors bunker.rs rebuilds for the waiting crews: `reactor_wanted`

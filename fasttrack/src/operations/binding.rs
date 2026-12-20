@@ -96,7 +96,29 @@ pub const ALARM: u8 = 1;
 pub const SERVICE: u8 = 2;
 
 impl Entry {
-    pub fn attach(&mut self, to: u8, plan: u32, role: u8, frame: i32) {
+    pub fn publish_birth(
+        &mut self,
+        to: u8,
+        plan: u32,
+        role: u8,
+        frame: i32,
+        register: impl FnOnce() -> bool,
+    ) {
+        if plan == 0 || !register() {
+            return;
+        }
+        self.attach(to, plan, role, frame);
+    }
+
+    pub fn rebind_post(&mut self, bound: bool, epoch: i32, frame: i32) {
+        if bound && self.op != OP_POST {
+            self.transfer(OP_POST, epoch, frame);
+        } else if !bound && self.op == OP_POST {
+            self.finish(OP_POST, epoch, frame);
+        }
+    }
+
+    fn attach(&mut self, to: u8, plan: u32, role: u8, frame: i32) {
         self.op = to;
         self.purpose = to;
         self.plan_id = plan;
@@ -189,6 +211,82 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raid_first_visible_snapshot() {
+        use crate::ledger::Ledger;
+        let mut book = Ledger::EMPTY;
+        book.refresh(OP_STEAL, 8, 2, 11, 1, 50, 0);
+        let ask = book.asks()[0];
+        assert!(book.reserve(ask.id, 11, 10));
+        book.commit(42, 3, 11, ask.id, 10);
+        book.birth(71, 99, 29, 42);
+        let mut e = Entry {
+            handle: 71,
+            ..ENTRY_EMPTY
+        };
+        book.publish(
+            30,
+            |b| {
+                b.ty = 11;
+                true
+            },
+            |_, _| None,
+            |b, mark| {
+                assert_eq!(b.h, e.handle);
+                let m = mark.unwrap();
+                e.publish_birth(m.owner, m.plan_id, m.role, 30, || true);
+            },
+        );
+        assert_eq!(
+            (e.op, e.joined, e.plan_id, e.role),
+            (OP_STEAL, 30, ask.plan_id, 2)
+        );
+        assert!(!e.transfer(OP_HOME, 30, 31));
+    }
+
+    #[test]
+    fn post_rebind_preserves_second_bunker_against_ivan() {
+        use crate::{
+            ledger::Ledger,
+            post_logic::{BATTLE, register},
+        };
+        let mut book = Ledger::EMPTY;
+        book.refresh(OP_POST, 10, BATTLE, 11, 1, 20, 0);
+        book.refresh(OP_POST, 20, BATTLE, 11, 1, 20, 0);
+        book.refresh(OP_IVAN, 0, 3, 11, 1, 5, 0);
+        let ask = book.asks()[1];
+        assert_ne!(book.asks()[0].plan_id, ask.plan_id);
+        book.commit(42, 2, 11, ask.id, 1);
+        book.retain(|a| a.site != 10);
+        book.birth(88, 9, 24, 42);
+        let mut e = Entry {
+            handle: 88,
+            ..ENTRY_EMPTY
+        };
+        let mut crew = [0; 5];
+        let mut used = 0;
+        book.publish(
+            30,
+            |b| {
+                b.ty = 11;
+                true
+            },
+            |_, _| None,
+            |b, mark| {
+                let m = mark.unwrap();
+                assert_eq!((m.site, m.role), (20, BATTLE));
+                e.publish_birth(m.owner, m.plan_id, m.role, 30, || {
+                    register(&mut crew, &mut used, 5, b.h)
+                });
+            },
+        );
+        assert_eq!(e.op, OP_POST);
+        e.rebind_post(crew[..used].contains(&88), 30, 36);
+        assert_eq!((e.op, e.plan_id), (OP_POST, ask.plan_id));
+        assert!(!e.transfer(OP_IVAN, 30, 36));
+        assert_eq!(book.asks()[1].count, 1);
+    }
 
     #[test]
     fn planned_fv_waits_and_only_owner_can_finish() {
