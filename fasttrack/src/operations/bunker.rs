@@ -1,0 +1,882 @@
+//! D lane items 5 and 3 (FASTTRACK §4a (3), inbox 12-19 sync item 5):
+//! bunkers and the units bound to them (operation `OP_POST`).
+//!
+//! Tank bunker (Yuri `NATBNK`, user 12-19):
+//! - Counted per ground area: an area is a `Zone_Crusher` zone (only
+//!   completely separate land counts as another area); each area gets
+//!   `area / AREA_PER_BUNKER` bunkers, 1..`MOST_PER_ZONE` (draft constant,
+//!   FASTTRACK §9b item 5).
+//! - Filled with a Gatling tank; a Rhino or Prism tank only when we hold
+//!   such a tank of another side (they are only fill types, never asked
+//!   for); never a Lasher.
+//! - Never empty: a bunker is only wanted while a spare filler stands at
+//!   home; a bunker whose tank died takes the next filler from any
+//!   operation but a launched attack, and asks production for a Gatling
+//!   tank when there is none. Its tank is never taken out (attack,
+//!   emergency, repair).
+//!
+//! Battle bunker (Soviet `NABNKR`, user 12-19 verbatim in inbox.md item
+//! 5): built together with its full crew of conscripts (the crew's cost
+//! counts in the decision, and the crew is asked for at once). The crew
+//! belongs to that bunker: no attack, rescue or unload takes it. When the
+//! bunker falls, the crew waits where it stood for a new one (asked again
+//! at the same site); a short crew is topped up.
+//!
+//! Bio reactor (Yuri `YAPOWR`, user 12-19 verbatim in inbox.md item 6:
+//! "尤里造反应炉应该和战斗堡垒类似，造的时候就预定上对应满员的尤里新兵"):
+//! production builds it as a power plant; when one is in the building
+//! queue its full crew of initiates (`MaxNumberOccupants`, 5) is asked for
+//! at once, and every standing reactor gets its crew (+100 power each).
+//! The crew belongs to that reactor like a battle bunker's; when the
+//! reactor falls the crew waits where it stood, and the next reactor built
+//! (anywhere: production places power plants) takes it over.
+//!
+//! Anti-spy dog posts (FASTTRACK §4a (8), DESIGN §6 row 26 draft, user
+//! 12-19: as drafted): against a side that can field spies, each key
+//! building (yard, barracks, war factory, refinery, battle lab) gets one
+//! dog standing `DOG_CELLS` beyond it, away from the base centre; once an
+//! enemy spy has been seen, a second dog on the other side. The dogs are
+//! bound like crews (never taken); a dead dog is asked for again; when the
+//! building falls its dogs go back to the pool.
+//!
+//! The tank bunker's link is not cargo: `PassengerCount` reads 0 for it
+//! (vera20k `ext_modules/props.rs`: cargo plus garrison occupants). Its
+//! fill is read as the tank standing on the bunker, still; the battle
+//! bunker's crew as its `PassengerCount`.
+
+use vera20k_sdk::get;
+use vera20k_sdk::prelude::*;
+use vera20k_sdk::Rules;
+
+use super::{OP_ATTACK, OP_EMERGENCY, OP_HOME, OP_POOL, OP_POST, OP_RESERVE, Ops};
+use crate::exec::{COST_GET, COST_STEP, Exec, charge};
+use crate::perception::WorldView;
+use crate::production::{self, Prod};
+use crate::util::{Line, cell_at, cx, cy, dist, dist2, toward};
+
+pub const TANK: u8 = 0;
+pub const BATTLE: u8 = 1;
+pub const REACTOR: u8 = 2;
+pub const DOG: u8 = 3;
+const KINDS: usize = 4;
+const KIND_NAMES: [&str; KINDS] = ["tank", "battle", "reactor", "dog"];
+/// A dog stands this far beyond its building.
+const DOG_CELLS: i64 = 3;
+/// Dog posts from this frame (none before the first spy could come).
+const DOG_FROM: i32 = 1800;
+/// Key building types (a spy's targets) and our dog types.
+const KEY_NAMES: [&str; 10] = ["GACNST", "NACNST", "GAPILE", "NAHAND", "GAWEAP", "NAWEAP", "GAREFN", "NAREFN", "GATECH", "NATECH"];
+const ALLIED_NAMES: [&str; 2] = ["GACNST", "GAPILE"];
+
+/// Cells of an area per bunker of that area (draft), and the most.
+const AREA_PER_BUNKER: i64 = 2000;
+const MOST_PER_ZONE: i64 = 4;
+/// Area survey: `Zone_Crusher` sampled every `SURVEY_STEP` cells over
+/// +-`SURVEY_HALF` around home, `SURVEY_PER_PASS` samples a think.
+const SURVEY_HALF: i64 = 64;
+const SURVEY_STEP: i64 = 4;
+const SURVEY_PER_PASS: i32 = 160;
+const MAX_POSTS: usize = 20;
+const MAX_CREW: usize = 6;
+const MAX_ZONES: usize = 16;
+/// Enter orders to a unit not in yet, at most this often.
+const ENTER_EVERY: i32 = 90;
+/// A wanted bunker holds the defense queue this long.
+const BUILD_WAIT: i32 = 2400;
+/// Defense-queue bid of a wanted bunker; unit asks over the army's bid.
+const BUILD_PRIORITY: i32 = 70;
+const ASK_PRIORITY: i32 = 60;
+const ASK_EVERY: i32 = 450;
+/// No bunker before this frame; a rebuilt battle bunker within this many
+/// cells of its old site takes the waiting crew.
+const MIN_FRAME: i32 = 1800;
+const SITE_CELLS: i64 = 8;
+/// No rebuild while an armed enemy stands this close to the site.
+const REBUILD_CLEAR: i64 = 10;
+const LOG_MOST: i32 = 60;
+
+// ------------------------------------------------------------- Types
+
+struct Types {
+    ready: bool,
+    bunker: [i64; 2],
+    /// Fill ranks: Gatling, then Rhino, then Prism tank.
+    fill: [i64; 3],
+    conscript: i64,
+    /// Battle bunker `MaxNumberOccupants=`.
+    cap: usize,
+    /// Tank bunker `Foundation=` (width, height).
+    foot: (i64, i64),
+    /// Bio reactor, its crew type and `MaxNumberOccupants=`.
+    reactor: i64,
+    initiate: i64,
+    rcap: usize,
+    key: [i64; 10],
+    allied: [i64; 2],
+    /// Dog of our barracks' side: Allied `ADOG`, Soviet `DOG`.
+    dogs: [i64; 2],
+    barracks: [i64; 2],
+    spy: i64,
+}
+
+static mut TY: Types = Types { ready: false, bunker: [0; 2], fill: [0; 3], conscript: 0, cap: 0, foot: (2, 2), reactor: 0, initiate: 0, rcap: 0, key: [0; 10], allied: [0; 2], dogs: [0; 2], barracks: [0; 2], spy: 0 };
+
+fn tys() -> &'static Types {
+    // SAFETY: single-threaded module; written once.
+    let t = unsafe { &mut *(&raw mut TY) };
+    if !t.ready {
+        t.ready = true;
+        let id = |n: &str| TypeRef::techno_type(n).map_or(0, |t| t.0);
+        t.bunker = [id("NATBNK"), id("NABNKR")];
+        t.fill = [id("YTNK"), id("HTNK"), id("SREF")];
+        t.conscript = id("E2");
+        let mut buf = [0u8; 16];
+        let occupants = |name: &str, buf: &mut [u8; 16]| {
+            Rules::get(name, "MaxNumberOccupants", buf)
+                .ok()
+                .and_then(|v| crate::params::parse_int(v.split(';').next().unwrap_or("")))
+                .unwrap_or(5)
+                .clamp(1, MAX_CREW as i32) as usize
+        };
+        t.cap = occupants("NABNKR", &mut buf);
+        t.reactor = id("YAPOWR");
+        t.initiate = id("INIT");
+        t.rcap = occupants("YAPOWR", &mut buf);
+        for (k, n) in KEY_NAMES.iter().enumerate() {
+            t.key[k] = id(n);
+        }
+        t.allied = [id(ALLIED_NAMES[0]), id(ALLIED_NAMES[1])];
+        t.dogs = [id("ADOG"), id("DOG")];
+        t.barracks = [id("GAPILE"), id("NAHAND")];
+        t.spy = id("SPY");
+        if let Ok(v) = Rules::get("NATBNK", "Foundation", &mut buf) {
+            let mut it = v.split(|c| c == 'x' || c == 'X');
+            let w = it.next().and_then(|a| crate::params::parse_int(a.trim()));
+            let h = it.next().and_then(|a| crate::params::parse_int(a.trim()));
+            if let (Some(w), Some(h)) = (w, h) {
+                t.foot = (i64::from(w.clamp(1, 4)), i64::from(h.clamp(1, 4)));
+            }
+        }
+    }
+    t
+}
+
+/// A tank linked into a tank bunker stands on the bunker's own cells, still,
+/// in Mission Guard. Smoke (d-tbunk-1, d-tbunk-refill-3): a tank whose
+/// Enter failed (sent during build-up, or under fire) stood beside or even
+/// on the bunker's cells in AreaGuard, unlinked, and had passed the old
+/// +-1 cell read, so no new Enter was sent.
+fn on_foundation(cell: i64, bunker: i64) -> bool {
+    let (w, h) = tys().foot;
+    let (dx, dy) = (cx(cell) - cx(bunker), cy(cell) - cy(bunker));
+    (0..w).contains(&dx) && (0..h).contains(&dy)
+}
+
+/// Which bunker type `ty` is (production's buildable scan).
+pub fn post_kind(ty: i64) -> Option<usize> {
+    let t = tys();
+    t.bunker.iter().position(|&b| b != 0 && b == ty)
+}
+
+/// Which post kind a building of type `ty` is (bunkers and the reactor).
+fn kind_of(ty: i64) -> Option<u8> {
+    let t = tys();
+    if ty != 0 && ty == t.reactor && t.initiate != 0 {
+        return Some(REACTOR);
+    }
+    post_kind(ty).map(|k| k as u8)
+}
+
+/// A post's crew type and full crew (tank bunkers: none).
+fn crew_of(kind: u8) -> (i64, usize) {
+    let t = tys();
+    match kind {
+        BATTLE => (t.conscript, t.cap),
+        REACTOR => (t.initiate, t.rcap),
+        // The dog type and count are per post (`Post::dog`, `want_dogs`).
+        _ => (0, 0),
+    }
+}
+
+/// `n` cells past `to` on the line from `from` (`toward` stops at `to`).
+fn beyond(from: i64, to: i64, n: i64) -> i64 {
+    let (dx, dy) = (cx(to) - cx(from), cy(to) - cy(from));
+    let d = (dx * dx + dy * dy).isqrt().max(1);
+    cell_at(cx(to) + dx * n / d, cy(to) + dy * n / d)
+}
+
+fn fill_rank(ty: i64) -> Option<usize> {
+    tys().fill.iter().position(|&f| f != 0 && f == ty)
+}
+
+// ------------------------------------------------------------- State
+
+#[derive(Clone, Copy)]
+struct Post {
+    kind: u8,
+    /// 0: none standing (a battle bunker's crew waits at `site`).
+    bunker: i64,
+    site: i64,
+    zone: i32,
+    crew: [i64; MAX_CREW],
+    crew_n: usize,
+    /// Last read: units inside (battle: `PassengerCount`; tank: on it).
+    inside: i32,
+    last_enter: i32,
+    filled_once: bool,
+    /// The standing bunker's own cell, and whether its build-up is over.
+    bunker_cell: i64,
+    built: bool,
+}
+
+const POST_EMPTY: Post = Post { kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
+
+pub struct State {
+    posts: [Post; MAX_POSTS],
+    n: usize,
+    /// The bunker wanted from production: kind (255 none), anchor, since.
+    pending: u8,
+    pending_at: i64,
+    pending_since: i32,
+    zones: [(i32, i32); MAX_ZONES],
+    zones_n: usize,
+    survey_at: i32,
+    survey_center: i64,
+    surveyed: bool,
+    next_ask: i32,
+    logged: i32,
+    // Stats.
+    pub builds: [i32; KINDS],
+    pub lost: [i32; KINDS],
+    pub fills: i32,
+    pub refills: i32,
+    pub claims: i32,
+    pub enters: i32,
+    /// Frames a standing bunker had nobody inside, after its first fill.
+    pub empty_frames: i32,
+    pub asked: i32,
+    /// Dog posts: our dog type (0: none), an enemy spy seen, spies possible.
+    dog_ty: i64,
+    spy_seen: bool,
+    spies_possible: bool,
+}
+
+impl State {
+    const EMPTY: Self = Self {
+        posts: [POST_EMPTY; MAX_POSTS],
+        n: 0,
+        pending: 255,
+        pending_at: 0,
+        pending_since: 0,
+        zones: [(0, 0); MAX_ZONES],
+        zones_n: 0,
+        survey_at: 0,
+        survey_center: 0,
+        surveyed: false,
+        next_ask: 0,
+        logged: 0,
+        builds: [0; KINDS],
+        lost: [0; KINDS],
+        fills: 0,
+        refills: 0,
+        claims: 0,
+        enters: 0,
+        empty_frames: 0,
+        asked: 0,
+        dog_ty: 0,
+        spy_seen: false,
+        spies_possible: false,
+    };
+}
+
+const MAX_SEATS: usize = 8;
+static mut STATE: [State; MAX_SEATS] = [const { State::EMPTY }; MAX_SEATS];
+
+fn state(s: usize) -> &'static mut State {
+    // SAFETY: single-threaded module; no reference is kept across calls.
+    unsafe { &mut (*(&raw mut STATE))[s.min(MAX_SEATS - 1)] }
+}
+
+fn zone_at(cell: i64) -> i32 {
+    charge(COST_GET);
+    get(Cell(cell), Prop::Zone_Crusher).unwrap_or(-1) as i32
+}
+
+/// The zone around `cell` (a building's own cells may read none).
+fn zone_near(cell: i64) -> i32 {
+    for (dx, dy) in [(0, 0), (2, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2)] {
+        let z = zone_at(cell_at(cx(cell) + dx, cy(cell) + dy));
+        if z >= 0 {
+            return z;
+        }
+    }
+    -1
+}
+
+impl State {
+    /// One survey pass; true once the survey is complete.
+    fn survey(&mut self, home: i64) -> bool {
+        if self.surveyed {
+            return true;
+        }
+        if self.survey_center == 0 {
+            self.survey_center = home;
+        }
+        let w = 2 * SURVEY_HALF / SURVEY_STEP + 1;
+        let total = (w * w) as i32;
+        let (ox, oy) = (cx(self.survey_center) - SURVEY_HALF, cy(self.survey_center) - SURVEY_HALF);
+        let end = (self.survey_at + SURVEY_PER_PASS).min(total);
+        for i in self.survey_at..end {
+            let (x, y) = (ox + i64::from(i) % w * SURVEY_STEP, oy + i64::from(i) / w * SURVEY_STEP);
+            if x < 1 || y < 1 {
+                continue;
+            }
+            let z = zone_at(cell_at(x, y));
+            if z < 0 {
+                continue;
+            }
+            match self.zones[..self.zones_n].iter().position(|r| r.0 == z) {
+                Some(k) => self.zones[k].1 += 1,
+                None if self.zones_n < MAX_ZONES => {
+                    self.zones[self.zones_n] = (z, 1);
+                    self.zones_n += 1;
+                }
+                None => {}
+            }
+        }
+        self.survey_at = end;
+        self.surveyed = end >= total;
+        self.surveyed
+    }
+
+    fn area(&self, zone: i32) -> i64 {
+        self.zones[..self.zones_n].iter().find(|r| r.0 == zone).map_or(0, |r| i64::from(r.1) * SURVEY_STEP * SURVEY_STEP)
+    }
+
+    fn quota(&self, zone: i32) -> i64 {
+        (self.area(zone) / AREA_PER_BUNKER).clamp(1, MOST_PER_ZONE)
+    }
+
+    fn crew_has(&self, h: i64) -> bool {
+        self.posts[..self.n].iter().any(|p| p.crew[..p.crew_n].contains(&h))
+    }
+
+    fn log(&mut self, line: Line) {
+        if self.logged < LOG_MOST {
+            self.logged += 1;
+            line.log();
+        }
+    }
+}
+
+/// Whether a unit of operation `op` may be taken for a bunker.
+fn takeable(ops: &Ops, op: u8, any: bool) -> bool {
+    // ft/cap2: the shared rule (`claim::free`), plus this operation's
+    // explicit pre-emption when any unit will do: the emergency force and
+    // an attack gathering but not launched.
+    crate::operations::claim::free(ops, op)
+        || any && (op == OP_EMERGENCY || op == OP_ATTACK && !ops.ops[OP_ATTACK as usize].launched)
+}
+
+/// Operations phase, before the allocation (lib.rs): bunkers seen, units
+/// bound and re-bound, fills, crews, production's wanted bunker and asks.
+pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
+    if world.home == 0 {
+        return;
+    }
+    let t = tys();
+    if t.bunker == [0, 0] && t.reactor == 0 {
+        return;
+    }
+    // Its units are not lent, stolen or released (`OpState::engaged`).
+    ops.ops[OP_POST as usize].launched = true;
+    let st = state(s);
+    st.survey(world.home);
+    sync_posts(st, world, frame);
+    dog_posts(st, world, frame);
+    bind_crews(st, ops, world, frame);
+    fill(st, ops, world, prod, frame);
+    decide(st, ops, world, prod, frame);
+    // A reactor crew waiting (its reactor fell): production builds one.
+    prod.reactor_wanted = if st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0) { t.reactor } else { 0 };
+    prod.post_build = match st.pending {
+        255 => (0, 0, 0, 0),
+        k => (t.bunker[k as usize], st.pending_at, BUILD_PRIORITY, st.pending_since + BUILD_WAIT),
+    };
+}
+
+/// Bunkers that fell, and new ones (a battle bunker near a waiting crew's
+/// site takes that crew).
+fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
+    let t = tys();
+    let blds = &world.own_bld[..world.own_bld_len];
+    let mut k = 0;
+    while k < st.n {
+        let p = st.posts[k];
+        if p.bunker != 0 && !blds.iter().any(|b| b.handle == p.bunker) {
+            st.lost[p.kind as usize] += 1;
+            st.log(Line::new().text("SC post lost f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[p.kind as usize]).text(" at ").cell(p.site).kv("crew", p.crew_n as i64));
+            if p.kind == TANK || p.kind == DOG {
+                // The tank (the dogs) go back to the pool (`bind_crews`).
+                st.posts[k] = st.posts[st.n - 1];
+                st.n -= 1;
+                continue;
+            }
+            st.posts[k].bunker = 0;
+            st.posts[k].inside = 0;
+        }
+        k += 1;
+    }
+    let _ = t;
+    for b in blds {
+        let Some(kind) = kind_of(b.ty) else { continue };
+        if st.posts[..st.n].iter().any(|p| p.bunker == b.handle) {
+            continue;
+        }
+        // A new reactor takes the nearest waiting reactor crew, wherever
+        // it stood; a battle bunker one within `SITE_CELLS` of its site.
+        let at = st.posts[..st.n]
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == kind && p.bunker == 0 && (kind == REACTOR || dist2(p.site, b.cell) <= SITE_CELLS * SITE_CELLS))
+            .min_by_key(|(_, p)| dist2(p.site, b.cell))
+            .map(|(k, _)| k);
+        let k = match at {
+            Some(k) => k,
+            None if st.n < MAX_POSTS => {
+                st.posts[st.n] = Post { kind, site: b.cell, zone: zone_near(b.cell), ..POST_EMPTY };
+                st.n += 1;
+                st.n - 1
+            }
+            None => continue,
+        };
+        st.posts[k].bunker = b.handle;
+        st.posts[k].site = b.cell;
+        st.posts[k].last_enter = 0;
+        st.posts[k].bunker_cell = b.cell;
+        st.posts[k].built = false;
+        if st.pending == kind {
+            st.pending = 255;
+        }
+        let zone = st.posts[k].zone;
+        st.log(Line::new().text("SC post up f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[kind as usize]).text(" at ").cell(b.cell).kv("zone", i64::from(zone)).kv("crew", st.posts[k].crew_n as i64));
+    }
+}
+
+/// Dog posts at the key buildings (see module docs).
+fn dog_posts(st: &mut State, world: &WorldView, frame: i32) {
+    let t = tys();
+    if frame < DOG_FROM {
+        return;
+    }
+    if t.spy != 0 && !st.spy_seen && world.enemy_units().iter().any(|e| e.ty == t.spy) {
+        st.spy_seen = true;
+        st.log(Line::new().text("SC post spy f=").num(i64::from(frame)).text(" second dogs"));
+    }
+    if !st.spies_possible {
+        st.spies_possible = st.spy_seen || world.en_bld[..world.en_bld_len].iter().any(|b| b.ty != 0 && t.allied.contains(&b.ty));
+    }
+    charge(COST_STEP * (world.en_len + world.en_bld_len + world.own_bld_len) as i64 / 4);
+    if !st.spies_possible {
+        return;
+    }
+    let blds = &world.own_bld[..world.own_bld_len];
+    if st.dog_ty == 0 {
+        st.dog_ty = (0..2).find(|&k| t.dogs[k] != 0 && blds.iter().any(|b| b.ty == t.barracks[k])).map_or(0, |k| t.dogs[k]);
+        if st.dog_ty == 0 {
+            return;
+        }
+    }
+    let enemy = world.enemies[..world.enemies_len].iter().filter(|e| e.base != 0).min_by_key(|e| dist2(e.base, world.home)).map_or(0, |e| e.base);
+    for b in blds {
+        if b.ty == 0 || !t.key.contains(&b.ty) || st.posts[..st.n].iter().any(|p| p.kind == DOG && p.bunker == b.handle) {
+            continue;
+        }
+        if st.n >= MAX_POSTS {
+            break;
+        }
+        // Away from the base centre; the yard (at the centre) toward the
+        // enemy.
+        let from = if dist2(b.cell, world.home) <= 4 { if enemy != 0 { beyond(enemy, b.cell, 0) } else { b.cell } } else { world.home };
+        let site = if dist2(b.cell, world.home) <= 4 && enemy != 0 { toward(b.cell, enemy, DOG_CELLS + 1) } else { beyond(from, b.cell, DOG_CELLS) };
+        st.posts[st.n] = Post { kind: DOG, bunker: b.handle, bunker_cell: b.cell, site, zone: zone_near(b.cell), built: true, ..POST_EMPTY };
+        st.n += 1;
+        st.log(Line::new().text("SC post up f=").num(i64::from(frame)).text(" dog at ").cell(site).text(" for ").cell(b.cell));
+    }
+}
+
+/// Dogs a dog post wants: 1, 2 once a spy was seen.
+fn want_dogs(st: &State) -> usize {
+    if st.spy_seen { 2 } else { 1 }
+}
+
+/// Crews: dead members dropped, members bound to `OP_POST` (one that came
+/// out of a fallen bunker is a new roster entry), stale bindings freed.
+fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
+    let own = world.own_units();
+    for p in st.posts[..st.n].iter_mut() {
+        let mut j = 0;
+        while j < p.crew_n {
+            let h = p.crew[j];
+            let seen = own.iter().any(|u| u.handle == h && u.hp > 0);
+            // Inside a battle bunker it is off the map: ask the engine.
+            let alive = seen || (matches!(p.kind, BATTLE | REACTOR) && get(Techno(h), Prop::Health).map_or(false, |hp| hp > 0));
+            if !alive {
+                p.crew[j] = p.crew[p.crew_n - 1];
+                p.crew_n -= 1;
+                continue;
+            }
+            j += 1;
+        }
+        charge(COST_STEP * (p.crew_n * own.len()) as i64 / 8 + COST_GET * p.crew_n as i64);
+    }
+    for k in 0..ops.len {
+        let h = ops.roster[k].handle;
+        let bound = st.crew_has(h);
+        let e = &mut ops.roster[k];
+        if bound && e.op != OP_POST {
+            e.op = OP_POST;
+            e.loan_from = 0;
+            e.joined = frame;
+        } else if !bound && e.op == OP_POST {
+            e.op = OP_POOL;
+            e.joined = frame;
+        }
+    }
+    charge(COST_STEP * (ops.len * 4) as i64);
+}
+
+/// Tank bunkers without a tank take one; battle crews are claimed up to
+/// full. Production is asked for what is missing.
+fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
+    let t = tys();
+    let mut missing = [0i32; KINDS];
+    // A reactor in the building queue: its crew is asked for now (user:
+    // reserved when the reactor is decided), unless a crew waits already.
+    if t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor && !st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0) {
+        missing[REACTOR as usize] += t.rcap as i32;
+    }
+    for i in 0..st.n {
+        let p = st.posts[i];
+        let (crew_ty, crew_n) = if p.kind == DOG { (st.dog_ty, want_dogs(st)) } else { crew_of(p.kind) };
+        let (want, any) = match p.kind {
+            TANK if p.bunker != 0 => (1usize, true),
+            TANK => (0, false),
+            _ => (crew_n, false),
+        };
+        let mut have = p.crew_n;
+        while have < want {
+            // Nearest takeable unit of the best rank in the bunker's area.
+            let mut best = (usize::MAX, i64::MAX, usize::MAX);
+            for (k, e) in ops.roster[..ops.len].iter().enumerate() {
+                if !takeable(ops, e.op, any) || e.repair_until > frame {
+                    continue;
+                }
+                let u = &world.own[e.idx as usize];
+                if u.handle != e.handle || u.hp < 50 || u.carried || (p.zone >= 0 && u.zone >= 0 && u.zone != p.zone) {
+                    continue;
+                }
+                let rank = if p.kind == TANK {
+                    match fill_rank(u.ty) {
+                        Some(r) => r,
+                        None => continue,
+                    }
+                } else if u.ty == crew_ty {
+                    0
+                } else {
+                    continue;
+                };
+                let d = dist2(u.cell, p.site);
+                if (rank, d) < (best.0, best.1) {
+                    best = (rank, d, k);
+                }
+            }
+            charge(COST_STEP * ops.len as i64);
+            if best.2 == usize::MAX {
+                break;
+            }
+            let e = &mut ops.roster[best.2];
+            e.op = OP_POST;
+            e.loan_from = 0;
+            e.joined = frame;
+            let h = e.handle;
+            let post = &mut st.posts[i];
+            post.crew[post.crew_n] = h;
+            post.crew_n += 1;
+            have += 1;
+            st.claims += 1;
+            if p.kind == TANK {
+                if p.filled_once {
+                    st.refills += 1;
+                } else {
+                    st.fills += 1;
+                }
+                let ty = world.own[ops.roster[best.2].idx as usize].ty;
+                let mut buf = [0u8; 32];
+                let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?");
+                let mut line = Line::new().text("SC post fill f=").num(i64::from(frame)).text(" tank at ").cell(p.site).text(" ty=");
+                line = line.text(name).kv("refill", i64::from(p.filled_once));
+                st.log(line);
+            }
+        }
+        missing[p.kind as usize] += (want - have) as i32;
+    }
+    if frame >= st.next_ask && missing.iter().any(|&m| m > 0) {
+        st.next_ask = frame + ASK_EVERY;
+        if missing[TANK as usize] > 0 && t.fill[0] != 0 {
+            production::ask(prod, t.fill[0], missing[TANK as usize], ASK_PRIORITY, OP_POST, frame);
+            st.asked += missing[TANK as usize];
+        }
+        if missing[BATTLE as usize] > 0 && t.conscript != 0 {
+            production::ask(prod, t.conscript, missing[BATTLE as usize], ASK_PRIORITY, OP_POST, frame);
+            st.asked += missing[BATTLE as usize];
+        }
+        if missing[DOG as usize] > 0 && st.dog_ty != 0 {
+            production::ask(prod, st.dog_ty, missing[DOG as usize], ASK_PRIORITY, OP_POST, frame);
+            st.asked += missing[DOG as usize];
+        }
+        if missing[REACTOR as usize] > 0 && t.initiate != 0 {
+            production::ask(prod, t.initiate, missing[REACTOR as usize], ASK_PRIORITY, OP_POST, frame);
+            st.asked += missing[REACTOR as usize];
+        }
+    }
+}
+
+/// The next bunker, one at a time: a battle bunker whose crew waits for a
+/// new one, else a new bunker where the home area's quota allows (a tank
+/// bunker only with a spare filler at home; a battle bunker only with
+/// money for it and its full crew).
+fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32) {
+    let t = tys();
+    if st.pending != 255 {
+        if frame - st.pending_since > BUILD_WAIT {
+            st.pending = 255;
+        } else {
+            return;
+        }
+    }
+    if frame < MIN_FRAME || !st.surveyed {
+        return;
+    }
+    // Rebuild for a waiting crew, once no armed enemy stands near the site
+    // (smoke d-bbunk-lost sweep: rebuilt under the attackers' guns, a
+    // bunker fell again within 120-330 frames, three times a run).
+    if prod.post_ok[BATTLE as usize] {
+        let hot = |site: i64| world.en[..world.en_len].iter().any(|e| e.armed && !e.air && dist2(e.cell, site) <= REBUILD_CLEAR * REBUILD_CLEAR);
+        charge(COST_STEP * world.en_len as i64 / 4);
+        if let Some(p) = st.posts[..st.n].iter().find(|p| p.kind == BATTLE && p.bunker == 0 && !hot(p.site)) {
+            st.pending = BATTLE;
+            st.pending_at = p.site;
+            st.pending_since = frame;
+            return;
+        }
+    }
+    let zone = world.home_zone;
+    let quota = st.quota(zone);
+    let count = |st: &State, kind: u8| st.posts[..st.n].iter().filter(|p| p.kind == kind && (p.zone == zone || p.zone < 0)).count() as i64;
+    let (tanks, battles) = (count(st, TANK), count(st, BATTLE));
+    let enemy = world.enemies[..world.enemies_len].iter().filter(|e| e.base != 0).min_by_key(|e| dist2(e.base, world.home)).map_or(0, |e| e.base);
+    let anchor_for = |kind: u8, k: i64| -> i64 {
+        if enemy == 0 {
+            return world.home;
+        }
+        let front = toward(world.home, enemy, (world.home_radius * 2 / 3).clamp(5, 10) - i64::from(kind) * 2);
+        // Alternate sides across the front, 4 cells apart.
+        let (dx, dy) = (cx(enemy) - cx(world.home), cy(enemy) - cy(world.home));
+        let d = dist(enemy, world.home).max(1);
+        let side = 4 * ((k + 1) / 2) * if k % 2 == 0 { 1 } else { -1 };
+        cell_at(cx(front) - dy * side / d, cy(front) + dx * side / d)
+    };
+    if prod.post_ok[TANK as usize] && tanks < quota {
+        let spare = ops.roster[..ops.len].iter().any(|e| {
+            let u = &world.own[e.idx as usize];
+            matches!(e.op, OP_POOL | OP_HOME | OP_RESERVE) && u.handle == e.handle && fill_rank(u.ty).is_some() && u.zone == zone && !st.crew_has(u.handle)
+        });
+        if spare {
+            let k = tanks;
+            st.pending = TANK;
+            st.pending_at = anchor_for(TANK, k);
+            st.pending_since = frame;
+            st.builds[TANK as usize] += 1;
+            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k);
+            st.log(line);
+            return;
+        }
+    }
+    if prod.post_ok[BATTLE as usize] && frame >= crate::params::p().defense_frame && battles < quota && st.n < MAX_POSTS {
+        let crew_cost = i64::from(crate::util::type_info(t.conscript).cost) * t.cap as i64;
+        let cost = i64::from(crate::util::type_info(t.bunker[BATTLE as usize]).cost) + crew_cost;
+        if prod.money >= cost {
+            let k = battles;
+            let at = anchor_for(BATTLE, k);
+            // The site waits for its bunker; its crew is claimed and asked
+            // for from now (`fill`).
+            st.posts[st.n] = Post { kind: BATTLE, site: at, zone, ..POST_EMPTY };
+            st.n += 1;
+            st.pending = BATTLE;
+            st.pending_at = at;
+            st.pending_since = frame;
+            st.builds[BATTLE as usize] += 1;
+            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" battle at ").cell(at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("cost", cost);
+            st.log(line);
+        }
+    }
+}
+
+/// Tactics: units into their bunker, a crew without one at its site; the
+/// fill read back.
+pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
+    let st = state(s);
+    let tac = crate::params::p().tactics_frames.max(3);
+    let mut new_lines = [(0u8, 0i64, 0i32, 0i64); 4];
+    let mut nl = 0;
+    for p in st.posts[..st.n].iter_mut() {
+        if p.kind == DOG {
+            // Each dog to its spot (the second on the far side of the
+            // building), where it guards; a dog away chasing comes back.
+            let mut at = 0;
+            for (j, &h) in p.crew[..p.crew_n].iter().enumerate() {
+                let Some(u) = world.own_units().iter().find(|u| u.handle == h) else { continue };
+                let spot = if j == 0 { p.site } else { beyond(p.site, p.bunker_cell, DOG_CELLS) };
+                if dist2(u.cell, spot) <= 2 {
+                    at += 1;
+                } else if !u.moving && u.mission != Mission::Attack as i8 {
+                    exec.issue(h, Command::Move, spot, frame, false);
+                }
+            }
+            charge(COST_STEP * (p.crew_n * world.own_len) as i64 / 8);
+            p.inside = at;
+            continue;
+        }
+        let mut inside = 0;
+        let mut ordered = false;
+        for &h in &p.crew[..p.crew_n] {
+            let Some(u) = world.own_units().iter().find(|u| u.handle == h) else { continue };
+            if u.hp <= 0 || u.carried {
+                continue;
+            }
+            if p.bunker == 0 {
+                if !u.moving && dist2(u.cell, p.site) > 16 {
+                    exec.issue(h, Command::Move, p.site, frame, false);
+                }
+                continue;
+            }
+            if p.kind == TANK && on_foundation(u.cell, p.bunker_cell) && !u.moving && u.mission == Mission::Guard as i8 {
+                inside += 1;
+                continue;
+            }
+            // An Enter into a bunker still building up is dropped.
+            if !p.built {
+                charge(COST_GET);
+                p.built = get(Techno(p.bunker), Prop::Mission).map_or(false, |m| m != Mission::Construction as i64);
+                if !p.built {
+                    continue;
+                }
+            }
+            // A reactor takes one initiate at a time: ask again sooner.
+            if frame - p.last_enter >= if p.kind == REACTOR { ENTER_EVERY / 3 } else { ENTER_EVERY } {
+                // Infantry occupies a battle bunker as a garrison (Mission
+                // Capture, the player's occupy cursor); an Enter there is
+                // never carried out (smoke d-bbunk-1: 43 Enters, nobody in).
+                let cmd = if p.kind == BATTLE { Command::CaptureBuilding } else { Command::Enter };
+                exec.issue(h, cmd, p.bunker, frame, true);
+                ordered = true;
+            }
+        }
+        charge(COST_STEP * (p.crew_n * world.own_len) as i64 / 8);
+        if ordered {
+            p.last_enter = frame;
+            st.enters += 1;
+        }
+        if p.bunker != 0 {
+            charge(COST_GET);
+            let pc = get(Techno(p.bunker), Prop::PassengerCount).unwrap_or(0) as i32;
+            if p.kind != TANK {
+                inside = pc;
+            }
+            let full = p.kind != TANK && inside as usize >= crew_of(p.kind).1 && (p.inside as usize) < crew_of(p.kind).1;
+            if (inside > 0 && p.inside == 0 || full) && nl < new_lines.len() {
+                new_lines[nl] = (p.kind, p.site, inside, i64::from(pc));
+                nl += 1;
+            }
+            if inside > 0 {
+                p.filled_once = true;
+            } else if p.filled_once || p.crew_n > 0 {
+                st.empty_frames += tac;
+            }
+            p.inside = inside;
+        }
+    }
+    for &(kind, site, inside, pc) in &new_lines[..nl] {
+        let mut line = Line::new().text("SC post in f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[kind as usize]).text(" at ").cell(site).kv("inside", i64::from(inside)).kv("PassengerCount", pc);
+        if kind == REACTOR {
+            // The house's power output (each initiate inside: +100).
+            charge(2 * COST_GET);
+            line = line.kv("house_power", get(House(world.me), Prop::PowerOutput).unwrap_or(-1)).kv("drain", get(House(world.me), Prop::PowerDrain).unwrap_or(-1));
+        }
+        st.log(line);
+    }
+}
+
+/// The status line (every status cycle).
+pub fn status(s: usize, frame: i32) {
+    let st = state(s);
+    if st.n == 0 && st.builds == [0; KINDS] {
+        return;
+    }
+    let (mut tank, mut tank_in, mut bat, mut crew, mut bat_in) = (0, 0, 0, 0, 0);
+    let (mut rea, mut rcrew, mut rea_in) = (0, 0, 0);
+    let (mut dog_posts, mut dogs, mut dogs_at) = (0, 0, 0);
+    for p in &st.posts[..st.n] {
+        match p.kind {
+            TANK => {
+                tank += 1;
+                tank_in += i64::from(p.inside > 0);
+            }
+            BATTLE => {
+                bat += i64::from(p.bunker != 0);
+                crew += p.crew_n as i64;
+                bat_in += i64::from(p.inside);
+            }
+            DOG => {
+                dog_posts += 1;
+                dogs += p.crew_n as i64;
+                dogs_at += i64::from(p.inside);
+            }
+            _ => {
+                rea += i64::from(p.bunker != 0);
+                rcrew += p.crew_n as i64;
+                rea_in += i64::from(p.inside);
+            }
+        }
+    }
+    Line::new()
+        .text("SC post f=")
+        .num(i64::from(frame))
+        .kv("seat", s as i64)
+        .kv("tank", tank)
+        .kv("tank_in", tank_in)
+        .kv("bat", bat)
+        .kv("crew", crew)
+        .kv("bat_in", bat_in)
+        .kv("rea", rea)
+        .kv("rcrew", rcrew)
+        .kv("rea_in", rea_in)
+        .kv("dog_posts", dog_posts)
+        .kv("dogs", dogs)
+        .kv("dogs_at", dogs_at)
+        .kv("spy_seen", i64::from(st.spy_seen))
+        .kv("built_t", i64::from(st.builds[0]))
+        .kv("built_b", i64::from(st.builds[1]))
+        .kv("lost_t", i64::from(st.lost[0]))
+        .kv("lost_b", i64::from(st.lost[1]))
+        .kv("lost_r", i64::from(st.lost[2]))
+        .kv("fills", i64::from(st.fills))
+        .kv("refills", i64::from(st.refills))
+        .kv("claims", i64::from(st.claims))
+        .kv("enters", i64::from(st.enters))
+        .kv("empty_fr", i64::from(st.empty_frames))
+        .kv("asked", i64::from(st.asked))
+        .kv("zones", st.zones_n as i64)
+        .log();
+}

@@ -72,3 +72,4 @@
 | `fasttrack/src/model.rs` | statecraft-draft `ce50636`:`src/model.rs` | 原样 |
 | `fasttrack/src/operations/air_defense.rs` | statecraft-draft `ce50636`:`src/operations/air_defense.rs` | 原样 |
 | `fasttrack/src/operations/anticipate.rs` | statecraft-draft `ce50636`:`src/operations/anticipate.rs` | 原样 |
+| `fasttrack/src/operations/bunker.rs` | statecraft-draft `ce50636`:`src/operations/bunker.rs` | 原样 |
