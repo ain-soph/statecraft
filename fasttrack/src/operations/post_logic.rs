@@ -641,3 +641,132 @@ mod tests {
         assert_eq!((v.train_clone, v.cost_clone, v.train_plain, v.cost_plain), (3, 600, 5, 1000));
     }
 }
+
+/// Snapshot-local lookup. Keep the first occurrence, like iter().find().
+/// The caller supplies at most 320 units or 120 crew members.
+pub struct Handles<const N: usize>([(i64, u16); N]);
+
+impl<const N: usize> Handles<N> {
+    pub const EMPTY: Self = Self([(0, 0); N]);
+
+    fn slot(&self, h: i64) -> usize {
+        let mut i = h as usize % N;
+        while self.0[i].1 != 0 && self.0[i].0 != h {
+            i = (i + 1) % N;
+        }
+        i
+    }
+
+    pub fn add(&mut self, h: i64, i: usize) {
+        let k = self.slot(h);
+        if self.0[k].1 == 0 {
+            self.0[k] = (h, i as u16 + 1);
+        }
+    }
+
+    pub fn get(&self, h: i64) -> Option<usize> {
+        (self.0[self.slot(h)].1 as usize).checked_sub(1)
+    }
+}
+
+// MapIndex has 192 ranks. Two pages cover MAX_OWN in roster order.
+pub struct Spares {
+    pages: [crate::shared_grid::MapIndex; 2],
+    roster: [u16; 320],
+    len: usize,
+}
+
+type Pick = (bool, usize, i64, usize);
+const NONE: Pick = (true, usize::MAX, i64::MAX, usize::MAX);
+
+impl Spares {
+    pub const EMPTY: Self = Self {
+        pages: [crate::shared_grid::MapIndex::EMPTY; 2],
+        roster: [0; 320],
+        len: 0,
+    };
+
+    pub fn add(&mut self, k: usize, x: i64, y: i64) {
+        self.pages[self.len / 192].add(self.len % 192, x, y, 0);
+        self.roster[self.len] = k as u16;
+        self.len += 1;
+    }
+
+    /// Score each pair once. Only a full set of ordinary first-rank
+    /// picks inside the circle can rule out every more distant spare.
+    pub fn picks(&self, x: i64, y: i64, need: usize,
+        mut score: impl FnMut(usize) -> Option<(bool, usize, i64)>,
+    ) -> [Pick; 6] {
+        let mut best = [NONE; 6];
+        let mut seen = [0u64; 5];
+        let mut consider = |i: usize, best: &mut [Pick; 6]| {
+            let k = self.roster[i] as usize;
+            if let Some((aa, rank, d)) = score(k) {
+                let mut pick = (aa, rank, d, k);
+                for slot in &mut best[..need] {
+                    if pick < *slot {
+                        core::mem::swap(slot, &mut pick);
+                    }
+                }
+            }
+        };
+        for page in 0..self.len.div_ceil(192) {
+            for j in self.pages[page].near(x, y, 12) {
+                let i = page * 192 + j;
+                seen[i / 64] |= 1 << (i % 64);
+                consider(i, &mut best);
+            }
+        }
+        if best[need - 1] > (false, 0, 144, usize::MAX) {
+            for i in 0..self.len {
+                if seen[i / 64] & (1 << (i % 64)) == 0 {
+                    consider(i, &mut best);
+                }
+            }
+        }
+        best
+    }
+}
+
+#[test]
+fn grid_picks_match_full_sort_without_revisits() {
+    let mut index = Spares::EMPTY;
+    let mut handles = Handles::<512>::EMPTY;
+    for k in 0..320 {
+        handles.add((k % 300 * 512) as i64, k);
+        index.add(k, (k * 7 % 320) as i64, (k % 16) as i64);
+    }
+    assert_eq!(handles.get(512), Some(1));
+    assert_eq!(handles.get(320 * 512), None);
+    for x in [0i64, 7, 8, 15, 16, 319] {
+        for need in 1..=6 {
+            for mode in 0..3 {
+                let mut called = [false; 320];
+                let score = |k: usize| {
+                    let d = ((k * 7 % 320) as i64 - x).pow(2) + ((k % 16) as i64 - 8).pow(2);
+                    let rank = usize::from(mode == 1 && k != 195);
+                    (mode != 2 || k >= 317).then_some((k % 5 == 0, rank, d))
+                };
+                let got = index.picks(x, 8, need, |k| {
+                    assert!(!called[k]);
+                    called[k] = true;
+                    score(k)
+                });
+                let mut expected = [NONE; 320];
+                for (k, v) in expected.iter_mut().enumerate() {
+                    if let Some((a, r, d)) = score(k) { *v = (a, r, d, k); }
+                }
+                expected.sort_unstable();
+                assert_eq!(got[..need], expected[..need]);
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_bucket_beats_local_and_ties_keep_roster_order() {
+    let mut index = Spares::EMPTY;
+    for (k, x) in [8, 6, 3].into_iter().enumerate() { index.add(k, x, 7); }
+    let picks = index.picks(7, 7, 2, |k| Some((false, 0, [1, 1, 16][k])));
+    assert_eq!((picks[0].3, picks[1].3), (0, 1));
+}

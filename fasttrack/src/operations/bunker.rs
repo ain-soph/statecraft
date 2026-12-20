@@ -703,15 +703,24 @@ fn want_dogs(st: &State) -> usize {
     if st.spy_seen { 2 } else { 1 }
 }
 
-/// Crews: dead members dropped, members bound to `OP_POST` (one that came
-/// out of a fallen bunker is a new roster entry), stale bindings freed.
+fn crew_lookup(st: &State, world: &WorldView) -> post_logic::Handles<512> {
+    let mut units = post_logic::Handles::EMPTY;
+    if st.posts[..st.n].iter().any(|p| p.crew_n > 0) {
+        for (i, u) in world.own_units().iter().enumerate() { units.add(u.handle, i); }
+    }
+    units
+}
+
+/// Drop dead members and rebind survivors, including crew that returned
+/// to the roster after a building fell.
 fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, frame: i32) {
     let own = world.own_units();
+    let lookup = crew_lookup(st, world);
     for p in st.posts[..st.n].iter_mut() {
         let mut j = 0;
         while j < p.crew_n {
             let h = p.crew[j];
-            let seen = own.iter().any(|u| u.handle == h && u.hp > 0);
+            let seen = lookup.get(h).is_some_and(|i| own[i].hp > 0);
             // Inside a battle bunker it is off the map: ask the engine.
             let alive = seen || ops.detached.entries().iter().any(|e| e.handle == h && e.purpose == OP_POST)
                 || (matches!(p.kind, BATTLE | REACTOR) && get(Techno(h), Prop::Health).is_ok_and(|hp| hp > 0));
@@ -731,21 +740,38 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, fra
     }
     // Adopt an existing link before looking for spares. Repair persists
     // after installation. Guard on the foundation alone is ambiguous.
-    for p in &mut st.posts[..st.n] {
+    let mut sites = crate::shared_grid::MapIndex::EMPTY;
+    let mut pending = 0u32;
+    for (i, p) in st.posts[..st.n].iter().enumerate() {
         if p.kind != TANK || p.bunker == 0 || p.inside > 0 { continue; }
         charge(COST_GET);
         if get(Techno(p.bunker), Prop::Mission) != Ok(Mission::Repair as i64) { continue; }
         charge(COST_STEP * own.len() as i64);
-        if let Some(u) = own.iter().find(|u| !u.moving && u.mission == Mission::Guard as i8
-            && on_foundation(u.cell, p.bunker_cell) && fill_rank(u.ty).is_some()) {
-            p.crew[0] = u.handle;
-            p.crew_n = 1;
-            p.attempt = 0;
+        sites.add(i, cx(p.bunker_cell), cy(p.bunker_cell), 0);
+        pending |= 1 << i;
+    }
+    if pending != 0 {
+        let (w, h) = tys().foot;
+        for u in own {
+            if u.moving || u.mission != Mission::Guard as i8 || fill_rank(u.ty).is_none() { continue; }
+            for i in sites.near(cx(u.cell), cy(u.cell), w.max(h)) {
+                let p = &mut st.posts[i];
+                if pending & (1 << i) == 0 || !on_foundation(u.cell, p.bunker_cell) { continue; }
+                p.crew[0] = u.handle;
+                p.crew_n = 1;
+                p.attempt = 0;
+                pending &= !(1 << i);
+            }
+            if pending == 0 { break; }
         }
+    }
+    let mut posts = post_logic::Handles::<256>::EMPTY;
+    for (i, p) in st.posts[..st.n].iter().enumerate() {
+        for &h in &p.crew[..p.crew_n] { posts.add(h, i); }
     }
     for k in 0..ops.len {
         let h = ops.roster[k].handle;
-        let crew = st.posts[..st.n].iter().find(|p| p.crew[..p.crew_n].contains(&h));
+        let crew = posts.get(h).map(|i| &st.posts[i]);
         let e = &mut ops.roster[k];
         if let Some(p) = crew {
             if e.plan_id != 0 && e.purpose != OP_POST { continue; }
@@ -847,6 +873,9 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             p.key = st.serial;
         }
     }
+    if st.n == 0 { return; }
+    let mut spares = post_logic::Spares::EMPTY;
+    let mut indexed = false;
     for i in 0..st.n {
         let p = st.posts[i];
         let (crew_ty, crew_n) = if p.kind == DOG { (st.dog_ty, want_dogs(st)) } else { crew_of(p.kind) };
@@ -861,6 +890,23 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let reserved = if p.kind == REACTOR {
             prod.ledger.reserved(OP_POST, p.key, p.kind, crew_ty, frame, vats)
         } else { 0 };
+        let need = want.saturating_sub(reserved + have);
+        if need > 0 && !indexed {
+            indexed = true;
+            for (k, e) in ops.roster[..ops.len].iter().enumerate() {
+                let u = &world.own[e.idx as usize];
+                if u.handle != e.handle || u.hp < 50 || u.carried || e.repair_until > frame { continue; }
+                // During this pass transfers only remove candidates. A tank
+                // may also come from a gathering attack, emergency or AA.
+                let crew = u.ty == t.conscript || u.ty == t.initiate || u.ty == st.dog_ty;
+                let tank = t.fill.contains(&u.ty);
+                if (crew || tank) && (takeable(ops, e, tank)
+                    || tank && e.op == OP_AA && e.can_take(OP_POST, ops.now)) {
+                    spares.add(k, cx(u.cell), cy(u.cell));
+                }
+            }
+        }
+        let mut picks = None;
         while have < want.saturating_sub(reserved) {
             // After accepting a spare, let later reactors in this zone
             // fill their partial batches before breaking another full one.
@@ -877,41 +923,40 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 break;
             }
             // Nearest takeable unit of the best rank in the bunker's area.
-            let mut best = (true, usize::MAX, i64::MAX, usize::MAX);
-            for (k, e) in ops.roster[..ops.len].iter().enumerate() {
+            let choices = picks.get_or_insert_with(|| spares.picks(cx(p.site), cy(p.site), need, |k| {
+                let e = &ops.roster[k];
                 // A nearby mobile AA tank is a last resort for an existing
                 // vacancy. The AA planner drops members reassigned here.
                 let aa = p.kind == TANK && p.bunker != 0 && e.op == OP_AA;
-                if !(aa && e.can_take(OP_POST, ops.now) || takeable(ops, e, any)) || e.repair_until > frame {
-                    continue;
+                if !(aa && e.can_take(OP_POST, ops.now) || takeable(ops, e, any)) {
+                    return None;
                 }
                 // A reactor takes idle initiates only: not from a home
                 // guard (or any lender) that is fighting.
                 if p.kind == REACTOR && !post_logic::reactor_takes(true, ops.ops[e.op as usize].squad.mode) {
-                    continue;
+                    return None;
                 }
                 let u = &world.own[e.idx as usize];
-                if u.handle != e.handle || u.hp < 50 || u.carried || (p.zone >= 0 && u.zone >= 0 && u.zone != p.zone) {
-                    continue;
+                if p.zone >= 0 && u.zone >= 0 && u.zone != p.zone {
+                    return None;
                 }
                 let rank = if p.kind == TANK {
                     match fill_rank(u.ty) {
                         Some(r) => r,
-                        None => continue,
+                        None => return None,
                     }
                 } else if u.ty == crew_ty {
                     0
                 } else {
-                    continue;
+                    return None;
                 };
                 let d = dist2(u.cell, p.site);
                 if aa && (d > 12 * 12 || u.zone != p.zone || u.ty != t.fill[0]) {
-                    continue;
+                    return None;
                 }
-                if (aa, rank, d) < (best.0, best.1, best.2) {
-                    best = (aa, rank, d, k);
-                }
-            }
+                Some((aa, rank, d))
+            }));
+            let best = choices[have - p.crew_n];
             charge(COST_STEP * ops.len as i64);
             if best.3 == usize::MAX {
                 break;
@@ -993,19 +1038,22 @@ fn fill_cands(s: usize, ops: &Ops, world: &WorldView, p: &Post, any: bool, picke
     let t = tys();
     let types = [t.fill[0], t.fill[1], t.fill[2], t.lasher];
     let mut c = [crate::engage_log::Choice::new(Fam::Bunker, Act::Tank); 4];
-    for (i, &ty) in types.iter().enumerate() {
-        let (mut n, mut all, mut near) = (0i64, 0i64, i64::MAX);
-        for e in &ops.roster[..ops.len] {
-            let u = &world.own[e.idx as usize];
-            if u.handle != e.handle || u.ty != ty || ty == 0 {
-                continue;
-            }
-            all += 1;
-            if takeable(ops, &e, any) && !u.carried && (p.zone < 0 || u.zone < 0 || u.zone == p.zone) {
-                n += 1;
-                near = near.min(dist(u.cell, p.site));
+    let mut counts = [(0i64, 0i64, i64::MAX); 4];
+    for e in &ops.roster[..ops.len] {
+        let u = &world.own[e.idx as usize];
+        if u.handle != e.handle || u.ty == 0 { continue; }
+        for (i, &ty) in types.iter().enumerate() {
+            if u.ty != ty { continue; }
+            let (n, all, near) = &mut counts[i];
+            *all += 1;
+            if takeable(ops, e, any) && !u.carried && (p.zone < 0 || u.zone < 0 || u.zone == p.zone) {
+                *n += 1;
+                *near = (*near).min(dist(u.cell, p.site));
             }
         }
+    }
+    for (i, &ty) in types.iter().enumerate() {
+        let (n, all, near) = counts[i];
         let x = &mut c[i];
         x.n = n;
         x.net = n;
@@ -1115,7 +1163,7 @@ fn decide(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, fra
     // (smoke d-bbunk-lost sweep: rebuilt under the attackers' guns, a
     // bunker fell again within 120-330 frames, three times a run).
     if prod.post_ok[BATTLE as usize] {
-        let hot = |site: i64| world.en[..world.en_len].iter().any(|e| e.armed && !e.air && dist2(e.cell, site) <= REBUILD_CLEAR * REBUILD_CLEAR);
+        let hot = |site: i64| crate::grid_build::nearby(world, cx(site), cy(site), REBUILD_CLEAR).map(|i| &world.en[i]).any(|e| e.armed && !e.air && dist2(e.cell, site) <= REBUILD_CLEAR * REBUILD_CLEAR);
         charge(COST_STEP * world.en_len as i64 / 4);
         if let Some(p) = st.posts[..st.n].iter().find(|p| p.kind == BATTLE && p.bunker == 0 && !hot(p.site)) {
             st.pending = BATTLE;
@@ -1237,7 +1285,7 @@ fn count_cands(st: &mut State, world: &WorldView, kind: u8, zone: i32, quota: i6
         return;
     }
     use crate::botlog::{Act, Fam, Reject};
-    let en: i64 = world.en[..world.en_len].iter().filter(|e| e.armed && !e.air && dist2(e.cell, anchor) <= 30 * 30).map(|e| i64::from(e.value)).sum();
+    let en: i64 = crate::grid_build::nearby(world, cx(anchor), cy(anchor), 30).map(|i| &world.en[i]).filter(|e| e.armed && !e.air && dist2(e.cell, anchor) <= 30 * 30).map(|e| i64::from(e.value)).sum();
     charge(COST_STEP * world.en_len as i64 / 4);
     let area = st.area(zone);
     let mut c = [crate::engage_log::Choice::new(Fam::Bunker, Act::Hold); MOST_PER_ZONE as usize + 1];
@@ -1266,7 +1314,9 @@ fn count_cands(st: &mut State, world: &WorldView, kind: u8, zone: i32, quota: i6
 /// fill read back.
 pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     let st = state(s);
+    if st.n == 0 { return; }
     let tac = crate::params::p().tactics_frames.max(3);
+    let lookup = crew_lookup(st, world);
     let mut new_lines = [(0u8, 0i64, 0i32, 0i64); 4];
     let mut nl = 0;
     for p in st.posts[..st.n].iter_mut() {
@@ -1275,7 +1325,7 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
             // building), where it guards; a dog away chasing comes back.
             let mut at = 0;
             for (j, &h) in p.crew[..p.crew_n].iter().enumerate() {
-                let Some(u) = world.own_units().iter().find(|u| u.handle == h) else { continue };
+                let Some(u) = lookup.get(h).map(|i| &world.own[i]) else { continue };
                 let spot = if j == 0 { p.site } else { beyond(p.site, p.bunker_cell, DOG_CELLS) };
                 if dist2(u.cell, spot) <= 2 {
                     at += 1;
@@ -1290,7 +1340,7 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
         let mut inside = 0;
         let mut ordered = false;
         for &h in &p.crew[..p.crew_n] {
-            let Some(u) = world.own_units().iter().find(|u| u.handle == h) else { continue };
+            let Some(u) = lookup.get(h).map(|i| &world.own[i]) else { continue };
             if u.hp <= 0 || u.carried {
                 continue;
             }

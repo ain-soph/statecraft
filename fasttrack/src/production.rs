@@ -4181,6 +4181,7 @@ pub fn slow_step(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32
 }
 
 fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize, start: usize) {
+    let mut fields = None;
     // Resume at the first unsearched truck. Each safe_ore search
     // scans nearby blocks and the refinery fields before returning.
     for (i, u) in world.own_units().iter().enumerate().skip(start) {
@@ -4195,7 +4196,7 @@ fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32,
             prod.late_idle = Some((world.frame, i));
             return;
         }
-        let at = safe_ore(prod, world, u.cell, frame, s, false);
+        let at = safe_ore(prod, world, u.cell, frame, s, false, fields.get_or_insert_with(|| OreFields::new(world)));
         if at != 0 {
             exec.issue(u.handle, Command::Harvest, at, frame, false);
             prod.harvest_orders += 1;
@@ -4800,6 +4801,52 @@ fn mcv_log(prod: &Prod, u: &crate::perception::OwnUnit, what: &str, site: i64, y
 
 // ------------------------------------------------- r5: harvester safety
 
+/// Only the geometry is shared by idle trucks in this pass. Avoidance,
+/// route danger and score still depend on the individual search.
+struct OreFields {
+    refs: [i64; 16],
+    nr: usize,
+    grid: Option<core::cell::Ref<'static, crate::shared_grid::Buf>>,
+    cache: [Option<(i64, bool, i64, i64)>; 32],
+}
+
+impl OreFields {
+    fn new(world: &WorldView) -> Self {
+        let mut fields = Self {
+            refs: [0; 16], nr: 0, grid: crate::grid_build::get(world), cache: [None; 32],
+        };
+        for b in &world.own_bld[..world.own_bld_len] {
+            if class(b.ty).role == B_REFINERY {
+                fields.refs[fields.nr] = b.cell;
+                fields.nr += 1;
+                if fields.nr == fields.refs.len() { break; }
+            }
+        }
+        fields
+    }
+
+    fn field(&mut self, world: &WorldView, cell: i64, block: usize) -> (bool, i64, i64) {
+        let slot = &mut self.cache[block % 32];
+        if let Some((key, defended, trip, from)) = *slot && key == cell {
+            return (defended, trip, from);
+        }
+        let defended = if let Some(grid) = &self.grid {
+            grid.defense_near(cx(cell), cy(cell), 9)
+        } else {
+            world.enemy_buildings().iter().any(|e| e.defense && dist2(e.cell, cell) <= 81)
+        };
+        if defended {
+            *slot = Some((cell, true, 0, 0));
+            return (true, 0, 0);
+        }
+        let (d, from) = self.refs[..self.nr].iter()
+            .map(|&r| (dist2(r, cell), r)).min().unwrap_or((0, 0));
+        let trip = d.isqrt();
+        *slot = Some((cell, defended, trip, from));
+        (defended, trip, from)
+    }
+}
+
 /// Ore to send a harvester to: the nearest block of 200+ within 40 cells
 /// that is not avoided (a harvester was lost or chased there lately) and
 /// not under an enemy defense (squad danger map; r4 losses 3.9 -> 8.2).
@@ -4807,7 +4854,7 @@ fn mcv_log(prod: &Prod, u: &crate::perception::OwnUnit, what: &str, site: i64, y
 /// think only a recent one is used (r6-fix: building it there was the
 /// budget peak), and a harvester whose best ore needs one waits a think
 /// for the slow step to build it.
-fn safe_ore(prod: &mut Prod, world: &WorldView, from: i64, frame: i32, s: usize, may_build: bool) -> i64 {
+fn safe_ore(prod: &mut Prod, world: &WorldView, from: i64, frame: i32, s: usize, may_build: bool, fields: &mut OreFields) -> i64 {
     let p = p();
     prod.prof_n[1] += 1;
     let o = ore();
@@ -4845,14 +4892,6 @@ fn safe_ore(prod: &mut Prod, world: &WorldView, from: i64, frame: i32, s: usize,
     // the shortest trip wins: a refinery's field over ore far from every
     // refinery; remote ore (over `harv_remote` cells from a refinery) only
     // with a safe way there (danger map).
-    let mut refs = [0i64; 16];
-    let mut nr = 0;
-    for b in &world.own_bld[..world.own_bld_len] {
-        if class(b.ty).role == B_REFINERY && nr < refs.len() {
-            refs[nr] = b.cell;
-            nr += 1;
-        }
-    }
     let mut list = [0i64; 24];
     let mut n = 0;
     for &(dd, b) in &cands {
@@ -4867,18 +4906,13 @@ fn safe_ore(prod: &mut Prod, world: &WorldView, from: i64, frame: i32, s: usize,
     }
     let mut best = (i64::MAX, 0i64);
     let mut danger: Option<&crate::squad::logic::Danger> = None;
-    // W1c: the enemy defenses' cells once (was a pass over every enemy
-    // building per candidate; the same test).
-    let defs = EnemyDefs::of(world);
     for &c in &list[..n] {
         let b = ((cy(c) / OB) as usize).min(GRID - 1) * GRID + ((cx(c) / OB) as usize).min(GRID - 1);
-        let defended = defs.near(c, 9);
-        charge(COST_STEP * (world.en_bld_len + nr) as i64);
+        let (defended, trip, from_ref) = fields.field(world, c, b);
+        charge(COST_STEP * (world.en_bld_len + fields.nr) as i64);
         if !econ::ore_block_ok(defended, prod.ore_avoid[b], frame) {
             continue;
         }
-        let (trip2, from_ref) = refs[..nr].iter().map(|&r| (dist2(r, c), r)).min().unwrap_or((0, 0));
-        let trip = trip2.isqrt();
         let score = 2 * trip + dist2(c, from).isqrt();
         if score >= best.0 {
             continue;
@@ -5139,7 +5173,7 @@ fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: 
             let trip = refs[..nr].iter().map(|&r| dist2(r, u.cell)).min().unwrap_or(0).isqrt();
             let remote = trip > i64::from(p.harv_remote) && prod.ref_n > 0;
             if (avoided || defended || remote) && crate::breaker::admit(145_000) {
-                let at = safe_ore(prod, world, u.cell, frame, s, true);
+                let at = safe_ore(prod, world, u.cell, frame, s, true, &mut OreFields::new(world));
                 if at != 0 && dist2(at, u.cell) > 6 * 6 {
                     exec.issue(u.handle, Command::Harvest, at, frame, true);
                     prod.harv_steered += 1;
