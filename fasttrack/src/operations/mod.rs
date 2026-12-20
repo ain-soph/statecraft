@@ -179,8 +179,23 @@ impl Ops {
     /// order, so one merge pass), books the dead as losses of their
     /// operation, adds new combat units to the pool, and credits kills.
     pub fn sync(&mut self, world: &WorldView, ledger: &mut crate::production::ledger::Ledger, seat: usize) {
+        #[cfg(not(feature = "play"))]
+        prof!("earmark.sync.begin");
         self.now = world.frame;
+        #[cfg(not(feature = "play"))]
+        crate::earmark_log::context(seat, crate::frame(), self.now, self.ops[OP_ATTACK as usize].squad.mode);
+        self.detached.retain(|e| {
+            let live = ledger.member(e.plan_id, e.purpose, e.role, e.ty, world.frame);
+            #[cfg(not(feature = "play"))]
+            if !live { crate::earmark_log::member("drop",e,OP_POOL,3); }
+            live
+        });
         self.detached.publish(world.frame);
+        for e in &mut self.roster[..self.len] {
+            if e.plan_id != 0 && !ledger.member(e.plan_id, e.purpose, e.role, e.ty, world.frame) {
+                e.invalidate(world.frame);
+            }
+        }
         let mut restored = [false; MAX_OWN];
         let mut next = [ENTRY_EMPTY; MAX_OWN];
         let mut n = 0;
@@ -214,6 +229,13 @@ impl Ops {
                 }
             };
             if e.op == OP_PENDING { e.op = OP_POOL; }
+            if e.plan_id != 0 && e.ty != u.ty { e.invalidate(world.frame); }
+            if !found && !restored[i] && ledger.awaiting(u.handle, u.ty, world.frame) {
+                #[cfg(not(feature = "play"))]
+                crate::earmark_log::missing("no_event",u.handle,u.ty);
+                // A missing/overflowed event is never authority to consume a slot.
+                e.op = OP_PENDING;
+            }
             e.epoch = world.frame;
             e.return_due(world.frame, 0);
             if e.op == OP_EXIT && !forward_build::waiting_for_exit(world.me) {
@@ -246,6 +268,10 @@ impl Ops {
             b.ty = u.ty;
             b.cell = u.cell;
             b.house = world.me;
+            if b.producer != 0 && !world.own_bld[..world.own_bld_len].iter().any(|p| p.handle == b.producer) {
+                // Missing, lost or foreign producer is not exact evidence.
+                b.producer = 0;
+            }
             b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
                 (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
             true
@@ -254,6 +280,8 @@ impl Ops {
             let zone = bunker::zone_near(exit);
             (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
         }, |b, mark| {
+            #[cfg(not(feature = "play"))]
+            crate::earmark_log::birth(b,mark);
             let Some(idx) = world.own_units().iter().position(|u| u.handle == b.h) else { return };
             let u = &world.own[idx];
             let mut support = Entry { handle: b.h, ty: b.ty, ..ENTRY_EMPTY };
@@ -271,8 +299,27 @@ impl Ops {
                 OP_AA => air_defense::attach_birth(seat, u, world.frame),
                 _ => true,
             });
-            if u.support && e.plan_id != 0 { detached.store(*e); }
+            #[cfg(not(feature = "play"))]
+            if e.plan_id == m.plan_id {
+                e.seq = m.seq;
+                e.ask_id = m.ask_id;
+                crate::earmark_log::member("attach",e,e.op,0);
+            } else {
+                crate::earmark_log::order("deny", &m);
+            }
+            if u.support && e.plan_id != 0 && !detached.store(*e) {
+                #[cfg(not(feature = "play"))]
+                crate::earmark_log::member("drop",e,OP_POOL,4);
+            }
         });
+        #[cfg(not(feature = "play"))]
+        prof!("earmark.sync.end");
+        #[cfg(not(feature = "play"))]
+        for e in &next[..n] {
+            if e.plan_id != 0 && e.loan_reason == 0 && e.op != e.purpose {
+                crate::earmark_log::member("mismatch", e, e.op, 0);
+            }
+        }
         self.roster = next;
         self.len = n;
         charge(COST_STEP * 2 * (n + world.own_len) as i64);
@@ -307,10 +354,32 @@ impl Ops {
     fn missing(&mut self, k: usize, seat: usize) {
         let e = self.roster[k];
         if e.plan_id == 0 { self.book_loss(e, seat); }
-        else { self.detached.store(e); }
+        else if !self.detached.store(e) {
+            #[cfg(not(feature = "play"))]
+            crate::earmark_log::member("drop",&e,OP_POOL,4);
+        }
+    }
+
+    pub fn transferred(&mut self, seat: usize, h: i64) {
+        #[cfg(not(feature = "play"))]
+        if let Some(e) = self.detached.entries().iter().chain(&self.roster[..self.len]).find(|e| e.handle == h) {
+            crate::earmark_log::member("drop",e,OP_POOL,2);
+        }
+        self.detached.take(h);
+        if let Some(i) = self.roster[..self.len].iter().position(|e| e.handle == h) {
+            self.roster.copy_within(i+1..self.len, i);
+            self.len -= 1;
+        }
+        bunker::forget(seat, h);
+        air_defense::forget(seat, h);
     }
 
     pub fn killed_member(&mut self, h: i64, seat: usize) {
+        #[cfg(not(feature = "play"))]
+        if let Some(e) = self.detached.entries().iter().chain(&self.roster[..self.len]).find(|e| e.handle == h) {
+            crate::earmark_log::member("drop",e,OP_POOL,1);
+        }
+        bunker::forget(seat,h);
         if let Some(e) = self.detached.take(h) {
             self.book_loss(e, seat);
         } else if let Some(e) = self.roster[..self.len].iter_mut().find(|e| e.handle == h) {

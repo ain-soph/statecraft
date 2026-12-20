@@ -7,12 +7,14 @@ pub const BIRTH: i32 = 101;
 #[cfg(feature = "play")]
 pub fn install() {
     let Ok(birth) = Trigger::on(Event::BIRTH).enqueue(BIRTH).done() else { return };
+    let Ok(transfer) = Trigger::on(Event::HOUSE_TRANSFERRED).enqueue(TRANSFER).done() else { return };
     let mut find = Find::types(TypeRef::any(NameKind::TechnoType));
     let mut page = [0; 64];
     let mut after = 0;
     while let Ok((n, next)) = find.page(&mut page, after) {
         for &ty in &page[..n] {
             let _ = birth.bind(TypeRef(ty));
+            let _ = transfer.bind(TypeRef(ty));
         }
         if next == 0 { break; }
         after = next;
@@ -23,7 +25,6 @@ pub fn install() {
 pub const KILLED: i32 = 104;
 #[cfg(not(feature = "play"))]
 pub const BOARD: i32 = 102;
-#[cfg(not(feature = "play"))]
 pub const TRANSFER: i32 = 103;
 #[cfg(not(feature = "play"))]
 const CAP: usize = 512;
@@ -102,6 +103,8 @@ pub fn birth(r: &EventRecord) {
     if r.subject == 0 {
         return;
     }
+    #[cfg(not(feature = "play"))]
+    prof!("earmark.event.begin");
     let obj = Techno(r.subject);
     let owner = get(obj, Prop::Owner).unwrap_or(0);
     let g = seats();
@@ -110,6 +113,8 @@ pub fn birth(r: &EventRecord) {
             seat.prod.ledger.birth(r.subject, r.other, r.frame, owner);
         }
     }
+    #[cfg(not(feature = "play"))]
+    prof!("earmark.event.end");
     #[cfg(not(feature = "play"))]
     if owner != 0 && g.list[..g.len].iter().any(|s| s.house == owner) {
         log_birth(r, obj, owner);
@@ -157,6 +162,22 @@ fn close(u: &mut Unit, frame: i32, reason: &str) {
         .kv("h", u.h)
         .log();
     *u = Unit::default();
+}
+
+pub fn transfer(r: &EventRecord) {
+    if r.subject == 0 { return; }
+    let g = seats();
+    for (s, seat) in g.list[..g.len].iter_mut().enumerate() {
+        seat.prod.ledger.forget_birth(r.subject);
+        if seat.house == r.house {
+            #[cfg(not(feature = "play"))]
+            crate::earmark_log::context(s, r.frame, seat.ops.now, seat.ops.ops[operations::OP_ATTACK as usize].squad.mode);
+            seat.ops.transferred(s, r.subject);
+            seat.prod.ledger.factory_lost(r.subject);
+        }
+    }
+    #[cfg(not(feature = "play"))]
+    depart(r);
 }
 
 #[cfg(not(feature = "play"))]

@@ -40,6 +40,8 @@ macro_rules! prof {
 mod banter;
 mod lifecycle;
 #[cfg(not(feature = "play"))]
+mod earmark_log;
+#[cfg(not(feature = "play"))]
 mod loss_join;
 const _: () = assert!(feat_logic::FAM_AT + botlog::Fam::VOCAB.words.len() <= feat_logic::LOCAL_LEN);
 // ft/j-place: the base (yard evasion, layout).
@@ -432,6 +434,8 @@ fn tick() {
             base::evade::fast(s, me, frame);
         }
         model::set_seat(s);
+        #[cfg(not(feature = "play"))]
+        earmark_log::context(s, frame, seat.ops.now, seat.ops.ops[operations::OP_ATTACK as usize].squad.mode);
         if split && seat.prod.on {
             production::drain(&mut seat.prod, &seat.world, me, s, frame);
         }
@@ -1201,6 +1205,8 @@ fn on_killed(r: &EventRecord) {
     let mut known = true;
     for (s, seat) in g.list[..g.len].iter_mut().enumerate() {
         if victim.is_none_or(|v| v.owner == seat.house) {
+            #[cfg(not(feature = "play"))]
+            earmark_log::context(s, r.frame, seat.ops.now, seat.ops.ops[operations::OP_ATTACK as usize].squad.mode);
             seat.ops.killed_member(r.subject, s);
         }
         known &= logic::account_kill(&mut seat.world.types, seat.house, victim, killer, cost);
@@ -1365,10 +1371,10 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
 macro_rules! handlers {
     ($($key:path => $handler:path,)*) => {
         #[cfg(feature = "play")]
-        vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, $($key => $handler,)*);
+        vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, lifecycle::TRANSFER => lifecycle::transfer, $($key => $handler,)*);
         #[cfg(not(feature = "play"))]
         vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, lifecycle::KILLED => lifecycle::killed,
-            lifecycle::BOARD => lifecycle::depart, lifecycle::TRANSFER => lifecycle::depart,
+            lifecycle::BOARD => lifecycle::depart, lifecycle::TRANSFER => lifecycle::transfer,
             $($key => $handler,)*);
     };
 }

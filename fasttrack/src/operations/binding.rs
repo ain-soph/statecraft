@@ -53,6 +53,10 @@ pub struct Entry {
     pub idx: u16,
     pub op: u8,
     pub purpose: u8,
+    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+    pub seq: u32,
+    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+    pub ask_id: u32,
     pub plan_id: u32,
     pub role: u8,
     /// The operation a borrowed unit returns to (0: not borrowed).
@@ -80,6 +84,10 @@ pub(super) const ENTRY_EMPTY: Entry = Entry {
     idx: 0,
     op: 0,
     purpose: 0,
+    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+    seq: 0,
+    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+    ask_id: 0,
     plan_id: 0,
     role: 0,
     loan_from: 0,
@@ -107,10 +115,29 @@ impl Entry {
         frame: i32,
         register: impl FnOnce() -> bool,
     ) {
-        if plan == 0 || !register() {
+        if plan == 0
+            || frame < self.epoch
+            || self.loan_reason != 0
+            || (self.plan_id != 0 && (self.plan_id, self.role, self.purpose) != (plan, role, to))
+            || !register()
+        {
             return;
         }
         self.attach(to, plan, role, frame);
+    }
+
+    pub fn invalidate(&mut self, frame: i32) {
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        crate::earmark_log::member("drop", self, OP_POOL, 0);
+        self.plan_id = 0;
+        self.purpose = OP_POOL;
+        self.role = 0;
+        self.op = OP_POOL;
+        self.loan_from = 0;
+        self.loan_reason = 0;
+        self.loan_until = 0;
+        self.origin = OP_POOL;
+        self.joined = frame;
     }
 
     pub fn rebind_post(&mut self, bound: bool, epoch: i32, frame: i32) {
@@ -139,7 +166,13 @@ impl Entry {
 
     pub fn transfer(&mut self, to: u8, epoch: i32, frame: i32) -> bool {
         if !self.can_take(to, epoch) || frame < epoch {
+            #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+            crate::earmark_log::member("deny", self, to, 0);
             return false;
+        }
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        if self.op != to {
+            crate::earmark_log::member("retask", self, to, 0);
         }
         self.op = to;
         self.joined = frame;
@@ -151,6 +184,8 @@ impl Entry {
         if self.op != owner || !self.can_take(owner, epoch) || frame < epoch {
             return false;
         }
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        crate::earmark_log::member("drop", self, OP_POOL, 0);
         self.plan_id = 0;
         self.purpose = OP_POOL;
         self.role = 0;
@@ -187,6 +222,8 @@ impl Entry {
             SERVICE => self.op,
             _ => return false,
         };
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        crate::earmark_log::member("loan", self, to, reason);
         self.loan_reason = reason;
         self.loan_until = until;
         self.loan_from = if self.op == OP_POOL { OP_HOME } else { self.op };
@@ -199,6 +236,8 @@ impl Entry {
         if self.loan_reason == 0 || (finished != self.loan_reason && frame < self.loan_until) {
             return false;
         }
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        crate::earmark_log::member("return", self, self.purpose, self.loan_reason);
         self.op = if self.plan_id != 0 {
             self.purpose
         } else {
@@ -252,6 +291,18 @@ impl<const N: usize> Detached<N> {
         Some(e)
     }
 
+    pub fn retain(&mut self, mut valid: impl FnMut(&Entry) -> bool) {
+        let mut i = 0;
+        while i < self.len {
+            if valid(&self.entries[i]) {
+                i += 1;
+            } else {
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+            }
+        }
+    }
+
     pub fn publish(&mut self, frame: i32) {
         for e in &mut self.entries[..self.len] {
             e.epoch = frame;
@@ -263,6 +314,32 @@ impl<const N: usize> Detached<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_clears_detached_and_active_loans_and_rejects_cross_plan() {
+        let mut book = crate::ledger::Ledger::EMPTY;
+        book.refresh(OP_PUSH, 10, 2, 44, 1, 30, 0);
+        let mut e = Entry {
+            handle: 81,
+            ty: 44,
+            ..ENTRY_EMPTY
+        };
+        e.publish_birth(OP_PUSH, 1, 2, 30, || true);
+        e.publish_birth(OP_PUSH, 2, 2, 31, || panic!("wrong site registered"));
+        assert_eq!(e.plan_id, 1);
+        assert!(e.borrow(ALARM, 180, 30, 32));
+        let mut d = Detached::<2>::EMPTY;
+        assert!(d.store(e));
+        assert!(book.member(1, OP_PUSH, 2, 44, 880));
+        book.expire(930);
+        assert_eq!(book.asks().len(), 1);
+        book.retain(|a| a.site != 10);
+        d.retain(|e| book.member(e.plan_id, e.purpose, e.role, e.ty, 940));
+        assert!(d.entries().is_empty());
+        e.invalidate(940);
+        assert!(!e.return_due(941, ALARM));
+        assert_eq!((e.op, e.plan_id, e.loan_from, e.role), (OP_POOL, 0, 0, 0));
+    }
 
     #[test]
     fn exit_task_releases_after_observation() {

@@ -499,7 +499,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
         }
         st.pending = 255;
     }
-    bind_crews(st, ops, world, frame);
+    bind_crews(st, ops, world, prod, frame);
     if !crate::breaker::admit(100_000) {
         return;
     }
@@ -637,7 +637,7 @@ fn want_dogs(st: &State) -> usize {
 
 /// Crews: dead members dropped, members bound to `OP_POST` (one that came
 /// out of a fallen bunker is a new roster entry), stale bindings freed.
-fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
+fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, frame: i32) {
     let own = world.own_units();
     for p in st.posts[..st.n].iter_mut() {
         let mut j = 0;
@@ -645,7 +645,8 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
             let h = p.crew[j];
             let seen = own.iter().any(|u| u.handle == h && u.hp > 0);
             // Inside a battle bunker it is off the map: ask the engine.
-            let alive = seen || (matches!(p.kind, BATTLE | REACTOR) && get(Techno(h), Prop::Health).map_or(false, |hp| hp > 0));
+            let alive = seen || ops.detached.entries().iter().any(|e| e.handle == h && e.purpose == OP_POST)
+                || (matches!(p.kind, BATTLE | REACTOR) && get(Techno(h), Prop::Health).is_ok_and(|hp| hp > 0));
             if !alive {
                 if p.kind == TANK {
                     p.attempt = 0;
@@ -676,9 +677,20 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
     }
     for k in 0..ops.len {
         let h = ops.roster[k].handle;
-        let bound = st.crew_has(h);
+        let crew = st.posts[..st.n].iter().find(|p| p.crew[..p.crew_n].contains(&h));
         let e = &mut ops.roster[k];
-        e.rebind_post(bound, world.frame, frame);
+        if let Some(p) = crew {
+            if e.plan_id != 0 && e.purpose != OP_POST { continue; }
+            if e.purpose == OP_POST && !prod.ledger.asks().iter().any(|a| a.plan_id == e.plan_id && a.site == p.key) {
+                // A reactor merge ends the old assignment before adopting the new site.
+                e.invalidate(frame);
+            }
+            if e.plan_id == 0 && let Some(a) = prod.ledger.asks().iter().find(|a|
+                a.op == OP_POST && a.site == p.key && a.role == p.kind && a.ty == e.ty) {
+                e.publish_birth(OP_POST,a.plan_id,p.kind,world.frame,||true);
+            }
+        }
+        e.rebind_post(crew.is_some(), world.frame, frame);
     }
     charge(COST_STEP * (ops.len * 4) as i64);
 }
@@ -1400,4 +1412,14 @@ pub(super) fn attach_birth(s: usize, h: i64, ty: i64, site: i64, role: u8, zone:
     };
     let p = &mut st.posts[i];
     post_logic::register(&mut p.crew, &mut p.crew_n, cap, h)
+}
+
+pub(super) fn forget(s: usize, h: i64) {
+    let st = state(s);
+    for p in &mut st.posts[..st.n] {
+        if let Some(i) = p.crew[..p.crew_n].iter().position(|&v| v == h) {
+            p.crew_n -= 1;
+            p.crew[i] = p.crew[p.crew_n];
+        }
+    }
 }

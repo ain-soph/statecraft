@@ -34,6 +34,8 @@ pub struct Birth {
     pub cell: i64,
     pub clone: bool,
     pub attempts: u8,
+    #[cfg(not(feature = "play"))]
+    pub visible: i32,
 }
 impl Birth {
     const EMPTY: Self = Self {
@@ -45,6 +47,8 @@ impl Birth {
         cell: 0,
         clone: false,
         attempts: 0,
+        #[cfg(not(feature = "play"))]
+        visible: -1,
     };
 }
 
@@ -77,6 +81,7 @@ impl Ledger {
             count: 0,
             priority: 0,
             op: 0,
+            member_until: 0,
             until: 0,
         }; 64],
         len: 0,
@@ -108,7 +113,10 @@ impl Ledger {
 
     pub fn birth(&mut self, h: i64, producer: i64, frame: i32, house: i64) {
         if h == 0
-            || (self.used == 0 && !self.twin.is_some_and(|(f, _)| f == frame))
+            || (self.used == 0
+                && !self
+                    .twin
+                    .is_some_and(|(f, _)| (0..=150).contains(&(frame - f))))
             || self.births[..self.nbirth].iter().any(|b| b.h == h)
         {
             return;
@@ -141,14 +149,33 @@ impl Ledger {
         let mut rank = i64::MAX;
         let mut tied = false;
         for (i, m) in self.marks[..self.used].iter().enumerate() {
-            if m.ty != b.ty || m.house != b.house || m.issued >= b.frame || m.paused {
+            if m.ty != b.ty || m.house != b.house || m.issued >= b.frame {
+                continue;
+            }
+            if m.paused {
+                if m.factory == 0 || b.producer == 0 || b.producer == m.factory {
+                    return None;
+                }
                 continue;
             }
             let score = if b.producer != 0 && m.factory == b.producer {
                 0
-            } else if m.factory == 0 {
+            } else if m.factory == 0 && b.producer != 0 {
+                // A real producer, but the category queue exposes no factory.
                 40
-            } else if b.producer != 0 {
+            } else if m.factory == 0 {
+                // No source or exit. Require an observed completed head and
+                // never skip an earlier same-type slot to resolve uncertainty.
+                if m.progress < 0
+                    || !(m.ready || m.gone)
+                    || self.twin.is_some_and(|(f, t)| {
+                        t.ty == b.ty && t.house == b.house && (0..=150).contains(&(b.frame - f))
+                    })
+                {
+                    continue;
+                }
+                41
+            } else if b.producer != 0 || m.exit == 0 {
                 continue;
             } else if let Some(d) = distance(m.exit, b.cell).filter(|&d| d <= 36) {
                 1 + d
@@ -176,8 +203,15 @@ impl Ledger {
         mut distance: impl FnMut(i64, i64) -> Option<i64>,
         mut attach: impl FnMut(Birth, Option<Mark>),
     ) {
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        if self.full != 0 {
+            crate::earmark_log::missing("overflow", 0, i64::from(self.full));
+            self.full = 0;
+        }
         let n = self.nbirth;
-        let previous = self.twin.take();
+        if self.twin.is_some_and(|(f, _)| frame - f > 150 && n == 0) {
+            self.twin = None;
+        }
         if n == 0 {
             return;
         }
@@ -193,10 +227,32 @@ impl Ledger {
             if !inspect(b) {
                 b.ty = 0;
             }
+            #[cfg(not(feature = "play"))]
+            if b.ty != 0 && b.visible < 0 {
+                b.visible = frame;
+            }
         }
         for i in 0..n {
             let b = self.births[i];
-            if b.frame > frame || b.ty == 0 || b.clone || b.h == 0 {
+            if b.frame > frame || b.ty == 0 || b.h == 0 {
+                continue;
+            }
+            if b.clone {
+                if let Some((_, m)) = self.twin.filter(|(f, m)| {
+                    (0..=150).contains(&(b.frame - *f))
+                        && m.ty == b.ty
+                        && m.house == b.house
+                        && !self.births[..n].iter().any(|other| {
+                            other.h != 0
+                                && !other.clone
+                                && other.ty == b.ty
+                                && other.frame == b.frame
+                        })
+                }) {
+                    self.twin = None;
+                    attach(b, Some(m));
+                    self.births[i].h = 0;
+                }
                 continue;
             }
             if !self.marks[..self.used]
@@ -210,6 +266,9 @@ impl Ledger {
             let m = self.primary(b, &mut distance);
             attach(b, m);
             if let Some(m) = m {
+                if m.plan_id != 0 {
+                    self.member(m.plan_id, m.owner, m.role, m.ty, frame);
+                }
                 self.births[i].h = 0;
                 if m.kind == 2 {
                     self.twin = Some((b.frame, m));
@@ -233,20 +292,15 @@ impl Ledger {
                 }
             }
         }
-        // Perception may have missed just the vat exit at the first publication.
-        let mut previous = previous;
         let mut keep = 0;
         for i in 0..n {
             let b = self.births[i];
             if b.clone && b.h != 0 && b.ty != 0 {
-                if let Some((_, m)) =
-                    previous.filter(|(f, m)| *f == b.frame && m.ty == b.ty && m.house == b.house)
-                {
-                    attach(b, Some(m));
-                    previous = None;
-                    continue;
-                }
                 attach(b, None);
+            }
+            #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+            if b.h != 0 && b.attempts >= 2 && b.ty == 0 {
+                crate::earmark_log::missing("unseen", b.h, 0);
             }
             if b.h != 0 && b.attempts < 2 {
                 self.births[keep] = b;
@@ -254,6 +308,42 @@ impl Ledger {
             }
         }
         self.nbirth = keep;
+    }
+
+    pub fn forget_birth(&mut self, h: i64) {
+        if let Some(i) = self.births[..self.nbirth].iter().position(|b| b.h == h) {
+            self.nbirth -= 1;
+            self.births[i] = self.births[self.nbirth];
+        }
+    }
+
+    pub fn factory_lost(&mut self, h: i64) {
+        for m in &mut self.marks[..self.used] {
+            if m.factory == h && !m.gone {
+                // No new producer is trusted until the queue has been reread.
+                m.paused = true;
+                m.exit = 0;
+            }
+        }
+    }
+
+    /// Preserve plan identity independently of the deadline for bidding.
+    pub fn member(&mut self, plan: u32, owner: u8, role: u8, ty: i64, frame: i32) -> bool {
+        let Some(a) = self.rows[..self.len]
+            .iter_mut()
+            .find(|a| (a.plan_id, a.op, a.role, a.ty) == (plan, owner, role, ty))
+        else {
+            return false;
+        };
+        a.member_until = frame + 150;
+        true
+    }
+
+    pub fn awaiting(&self, h: i64, ty: i64, frame: i32) -> bool {
+        self.marks[..self.used]
+            .iter()
+            .any(|m| m.ty == ty && m.plan_id != 0 && m.issued < frame)
+            && !self.births[..self.nbirth].iter().any(|b| b.h == h)
     }
 
     pub fn asks(&self) -> &[Ask] {
@@ -279,7 +369,10 @@ impl Ledger {
         let mut n = 0;
         for i in 0..self.len {
             let a = self.rows[i];
-            if a.until > frame || self.marks[..self.used].iter().any(|m| m.ask_id == a.id) {
+            if a.until > frame
+                || a.member_until > frame
+                || self.marks[..self.used].iter().any(|m| m.ask_id == a.id)
+            {
                 if n != i {
                     self.rows[n] = a;
                 }
@@ -299,8 +392,13 @@ impl Ledger {
                 n += 1;
             } else {
                 dropped += i32::from(a.count > 0);
+                if self.twin.is_some_and(|(_, m)| m.ask_id == a.id) {
+                    self.twin = None;
+                }
                 for m in &mut self.marks[..self.used] {
                     if m.ask_id == a.id {
+                        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+                        crate::earmark_log::order("cancel", m);
                         m.ask_id = 0;
                         m.plan_id = 0;
                         m.owner = 0;
@@ -333,6 +431,10 @@ impl Ledger {
             i
         } else {
             if self.len == self.rows.len() || missing <= 0 {
+                #[cfg(not(feature = "play"))]
+                if missing > 0 {
+                    self.full += 1;
+                }
                 return;
             }
             loop {
@@ -362,6 +464,7 @@ impl Ledger {
                 missing: 0,
                 priority,
                 op,
+                member_until: 0,
                 until: 0,
             };
             i
@@ -421,6 +524,8 @@ impl Ledger {
             m.owner = a.op;
             m.site = a.site;
         }
+        #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+        crate::earmark_log::order("issue", &m);
         self.marks[self.used] = m;
         self.used += 1;
     }
@@ -448,6 +553,8 @@ impl Ledger {
             if m.gone {
                 if frame >= m.deadline {
                     let old = self.remove(i);
+                    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+                    crate::earmark_log::order("expire", &old);
                     if let Some(a) = self.rows[..self.len]
                         .iter_mut()
                         .find(|a| a.id == old.ask_id && a.until > frame)
@@ -502,6 +609,100 @@ mod tests {
         b.cell = 100;
         b.clone = b.producer == 99;
         true
+    }
+
+    #[test]
+    fn nearest_exit_beats_fifo_but_missing_exit_has_no_distance() {
+        let mut b = Ledger::EMPTY;
+        issue(&mut b, 0, 1);
+        issue(&mut b, 0, 2);
+        b.marks[0].factory = 7;
+        b.marks[1].factory = 8;
+        b.marks[1].exit = 101;
+        b.birth(21, 0, 30, 42);
+        b.publish(
+            31,
+            inspect,
+            |exit, _| {
+                assert_ne!(exit, 0);
+                Some(1)
+            },
+            |_, m| assert_eq!(m.unwrap().seq, 2),
+        );
+        assert_eq!(b.marks[0].seq, 1);
+    }
+
+    #[test]
+    fn unknown_exit_needs_confirmation_and_overflow_never_consumes() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 1, 30, 0);
+        issue(&mut b, 1, 1);
+        b.birth(21, 0, 30, 42);
+        b.publish(31, inspect, |_, _| None, |_, m| assert!(m.is_none()));
+        assert_eq!(b.used, 1);
+        b.publish(
+            61,
+            inspect,
+            |_, _| None,
+            |e, m| assert!(m.is_none() && e.attempts == 2),
+        );
+        assert_eq!((b.used, b.nbirth), (1, 0));
+        for h in 1..=129 {
+            b.birth(h, 7, 65, 42);
+        }
+        assert_eq!(b.nbirth, 128);
+        assert!(b.awaiting(129, 11, 66));
+        b.forget_birth(1);
+        assert_eq!((b.nbirth, b.used), (127, 1));
+    }
+
+    #[test]
+    fn factory_transfer_rechecks_head_before_rebinding() {
+        let mut b = Ledger::EMPTY;
+        issue(&mut b, 0, 1);
+        issue(&mut b, 0, 2);
+        b.observe(2, [11, 30, 0, 1], false, 7, 10);
+        b.factory_lost(7);
+        b.birth(21, 7, 30, 42);
+        b.publish(31, inspect, |_, _| None, |_, m| assert!(m.is_none()));
+        assert_eq!(b.used, 2);
+        b.forget_birth(21);
+        b.observe(2, [11, 40, 0, 1], false, 8, 32);
+        b.birth(22, 8, 40, 42);
+        b.publish(
+            41,
+            inspect,
+            |_, _| None,
+            |_, m| assert_eq!(m.unwrap().seq, 1),
+        );
+        assert_eq!(b.used, 1);
+    }
+
+    #[test]
+    fn offset_vat_birth_cannot_take_following_order() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 1, 30, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 0, 2);
+        b.birth(21, 7, 28, 42);
+        b.publish(
+            30,
+            inspect,
+            |_, _| None,
+            |_, m| assert_eq!(m.unwrap().seq, 1),
+        );
+        b.birth(22, 99, 33, 42);
+        let mut clone = 0;
+        b.publish(
+            60,
+            inspect,
+            |_, _| None,
+            |e, m| {
+                assert!(e.clone);
+                clone = m.unwrap().seq;
+            },
+        );
+        assert_eq!((clone, b.used, b.marks[0].seq), (1, 1, 2));
     }
 
     #[test]
@@ -621,6 +822,8 @@ mod tests {
         issue(&mut b, 0, 2);
         b.marks[0].factory = 7;
         b.marks[1].factory = 8;
+        b.marks[0].exit = 98;
+        b.marks[1].exit = 102;
         b.birth(21, 0, 30, 42);
         b.publish(
             31,

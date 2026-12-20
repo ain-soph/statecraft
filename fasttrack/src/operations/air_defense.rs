@@ -1960,3 +1960,11 @@ fn icpt_features(st: &State, world: &WorldView, frame: i32, g: Group, point: i64
         .kv("cover_safe", i64::from(safe))
         .log();
 }
+
+pub(super) fn forget(s: usize, h: i64) {
+    let st = state(s);
+    if let Some(i) = st.m[..st.n].iter().position(|m| m.h == h) {
+        st.n -= 1;
+        st.m[i] = st.m[st.n];
+    }
+}

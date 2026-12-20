@@ -49,6 +49,7 @@ pub struct Ask {
     pub priority: i32,
     pub op: u8,
     pub until: i32,
+    pub member_until: i32,
 }
 
 /// A delayed submission may outlive its request slot. Zero denotes an
@@ -410,7 +411,7 @@ mod tests {
 
     #[test]
     fn same_type_priority_reversal() {
-        let low = Ask { id: 1, plan_id: 1, missing: 1, role: 0, site: 0, ty: 101, count: 1, priority: 10, op: 1, until: 900 };
+        let low = Ask { id: 1, plan_id: 1, missing: 1, role: 0, site: 0, ty: 101, count: 1, priority: 10, op: 1, member_until: 0, until: 900 };
         let mut asks = [low, Ask { id: 2, priority: 80, op: 2, ..low }];
         let winner = asks.iter().max_by_key(|a| a.priority).unwrap();
         let mut special = cand(1, i64::from(winner.priority), 100, true);
