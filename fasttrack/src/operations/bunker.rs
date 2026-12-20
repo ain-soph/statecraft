@@ -797,6 +797,20 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             prod.ledger.reserved(OP_POST, p.key, p.kind, crew_ty, frame, vats)
         } else { 0 };
         while have < want.saturating_sub(reserved) {
+            // After accepting a spare, let later reactors in this zone
+            // fill their partial batches before breaking another full one.
+            if p.kind == REACTOR && vats > 0 && have > p.crew_n
+                && post_logic::remainder(want, have, reserved, vats) == 0
+                && st.posts[i + 1..st.n].iter().any(|q| {
+                    if q.kind != REACTOR || q.bunker == 0 || q.zone != p.zone || q.crew_n >= crew_n {
+                        return false;
+                    }
+                    let incoming = prod.ledger.reserved(OP_POST, q.key, REACTOR, crew_ty, frame, vats);
+                    post_logic::remainder(crew_n, q.crew_n, incoming, vats) > 0
+                })
+            {
+                break;
+            }
             // Nearest takeable unit of the best rank in the bunker's area.
             let mut best = (true, usize::MAX, i64::MAX, usize::MAX);
             for (k, e) in ops.roster[..ops.len].iter().enumerate() {

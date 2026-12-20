@@ -159,6 +159,13 @@ pub fn crew_want(kind: u8, cap: usize, have: usize, standing: bool) -> usize {
     if kind == REACTOR && !standing { have.min(cap) } else { cap }
 }
 
+/// A spare can save a whole training order at a different reactor when
+/// this one has room for complete batches and the other has a remainder.
+/// Count only places that are not promised to units still in transit.
+pub fn remainder(cap: usize, crew: usize, reserved: usize, vats: usize) -> usize {
+    cap.saturating_sub(crew).saturating_sub(reserved) % (1 + vats)
+}
+
 /// Keep the model's hypothetical plain cost independent of order permission.
 pub fn dedicated(kind: u8, missing: i32, cloning: bool) -> i32 {
     if kind == REACTOR && !cloning { 0 } else { trainings(kind, missing, cloning) }
@@ -362,6 +369,15 @@ mod tests {
         let mut spare = [0, 0, units[..3].iter().filter(|u| reactor_takes(u.0, MODE_IDLE)).count()];
         assert_eq!(think(&mut posts, &mut spare, false, false), (0, 0));
         assert_eq!(posts, [(REACTOR, 5), (REACTOR, 2)]);
+    }
+
+    #[test]
+    fn idle_fill_respects_incoming_batches_and_late_clones() {
+        assert_eq!(remainder(5, 1, 2, 1), 0);
+        assert_eq!(remainder(5, 1, 1, 1), 1);
+        assert_eq!(remainder(5, 0, 3, 2), 2);
+        assert_eq!(remainder(5, 4, 3, 2), 0);
+        assert_eq!(remainder(5, 2, 0, 0), 0);
     }
 
     #[test]
