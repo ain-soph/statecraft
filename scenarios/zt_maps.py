@@ -10,7 +10,13 @@ def _retail(stem, starts):
     return {'name': stem, 'map': f'{L.MAPS}/{stem}/{stem}.map', 'starts': starts, 'stem': stem, 'retail': f'{stem}.MAP'}
 
 def _ladder(name):
-    for r in csv.DictReader(open(f'{L.LADDER}/maps.tsv'), delimiter='\t'):
+    with open(L.HOLDOUT) as f:
+        if not any(r['name'] == name and r['pool'] == 'dev' for r in
+                   csv.DictReader((line for line in f if not line.startswith('#')), delimiter='\t')):
+            raise KeyError(name)
+    with open(f'{L.LADDER}/maps.tsv') as f:
+        rows = list(csv.DictReader(f, delimiter='\t'))
+    for r in rows:
         if r['name'] == name:
             return {'name': name, 'map': os.path.join(L.LADDER, r['file']), 'starts': int(r['starts']),
                     'stem': os.path.basename(r['file'])[:-4]}
@@ -61,3 +67,39 @@ if __name__ == '__main__':
         if 'FAILED' not in res:
             res += ' / ' + probe_huts(m)
         print(m['name'], res, flush=True)
+
+
+def pool(*names):
+    by_name = {m['name']: m for m in CANDIDATES}
+    return [by_name[n] for n in names]
+
+
+ISLAND = pool('XTSUNAMI')
+COAST = pool('XMP01T4', 'XMP02T2', 'XMP27T8')
+# Hut and inclusive deck rectangle verified by repair followed by demolition.
+BRIDGES = {'XMP02T2': ((99, 96), (94, 90, 124, 101)),
+           'XMP04T8': ((160, 194), (155, 188, 185, 199))}
+
+
+def water_body(land, seed):
+    seen = set()
+    todo = [seed]
+    while todo:
+        x, y = c = todo.pop()
+        if c not in seen and land.get(c) == 'W':
+            seen.add(c)
+            todo.extend(((x-1, y), (x+1, y), (x, y-1), (x, y+1)))
+    return seen
+
+
+def harbors(info):
+    water = {c for c, t in info.land.items() if t == 'W'}
+    bodies = []
+    while water:
+        body = water_body(info.land, next(iter(water)))
+        water -= body
+        sites = sorted((x, y) for x, y in body if all(
+            (x+i, y+j) in body for i in range(4) for j in range(4)))
+        if sites:
+            bodies.append((len(body), sites))
+    return [sites for _, sites in sorted(bodies, reverse=True)]

@@ -13,6 +13,7 @@ from collections import Counter, defaultdict
 R = os.path.dirname(os.path.abspath(__file__))
 BOTLOG_DIR = os.path.dirname(os.getenv('SCN_BOTLOG') or os.path.join(os.path.dirname(__file__), '../eval/botlog.py'))
 sys.path.insert(0, BOTLOG_DIR)
+import asserts_zt
 import botlog  # noqa: E402
 import post_econ  # noqa: E402  (E/J lanes: extra terms, assertions, ab_metrics.tsv)
 
@@ -31,9 +32,12 @@ class Run:
         self.out, self.meta = out, meta
         self.runtxt = {}
         self.modules = []
+        self.empty_orders = {}
         for line in open(f'{out}/run.txt'):
             p = line.rstrip('\n').split('\t')
-            if p[0] == 'module':
+            if p[0] == 'units_zero_reason':
+                self.empty_orders[p[1]] = int(p[2])
+            elif p[0] == 'module':
                 self.modules.append(p[1:])
             elif len(p) >= 2:
                 self.runtxt.setdefault(p[0], p[1:])
@@ -127,6 +131,9 @@ def terms(run, seat, spec_terms):
             v = (e - o) / (e + o + 500)
         elif kind == 'yard_alive':
             v = yard_alive(run, seat)
+        # Economy uses role groups for alive. Tactical scenarios use TYPES:N.
+        elif kind in asserts_zt.TERMS and (kind != 'alive' or ':' in tag):
+            v = asserts_zt.TERMS[kind](run, seat, tag)
         elif kind in post_econ.TERMS:
             v = post_econ.TERMS[kind](run, seat, tag)
         else:
@@ -201,7 +208,8 @@ def a_concentrate(run, seat, p, ctx):
     for f in reversed(fs):
         hit = [(x, y) for i, (t, x, y, _, _) in run.pos[f].items() if i in ids]
         if hit:
-            tanks = run.alive_of(f, p['tag'])
+            tags = p['tag'] if isinstance(p['tag'], (list, tuple)) else [p['tag']]
+            tanks = [u for tag in tags for u in run.alive_of(f, tag)]
             if not tanks:
                 return 'na', None
             best = max(sum(1 for t in tanks if dist(t, d) <= p['r']) for d in hit)
@@ -263,6 +271,7 @@ ASSERTS = {'fam_used': a_fam_used, 'no_dither': a_no_dither, 'concentrate': a_co
 ASSERTS.update(post_econ.ASSERTS)
 import asserts_combat  # noqa: E402  (A/S/I/D/C/G/H lanes, families_combat.py)
 ASSERTS.update(asserts_combat.ASSERTS_COMBAT)
+ASSERTS.update(asserts_zt.ASSERTS)
 
 
 # ------------------------------------------------------------------------------------------------ one run
@@ -312,6 +321,9 @@ def post_run(scn):
                            decisions=len([1 for _ in open(f'{out}/decisions.jsonl')]))
     res = dict(meta={k: meta[k] for k in ('family', 'variant', 'arm', 'map', 'opp', 'side', 'eside', 'ticks')},
                out=out, exit=ex, frames=run.final - run.setup, stopped=len(stopped), invalid=bad, seats=seats)
+    if 'units_zero' in run.runtxt:
+        res['units_zero'] = int(run.runtxt['units_zero'][0])
+        res['units_zero_reason'] = run.empty_orders
     if meta.get('metrics'):
         res['metrics'] = post_econ.run_metrics(run, meta)
     json.dump(res, open(res_path, 'w'), indent=1, ensure_ascii=False)

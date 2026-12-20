@@ -1,4 +1,4 @@
-"""Assertions and reward terms of the ZTNBV/MKY lane families (families_zt.py, families_mky.py). post_scn.py merges
+"""Assertions and reward terms of the ZTNBV/MKY lane families (families_zt.py). post_scn.py merges
 ASSERTS into its own registry and TERMS into its term kinds (append-only hooks at the end of its tables).
 
 Every assertion is `(run, seat, params, ctx) -> (status, value)` with status pass / fail / na, as post_scn.ASSERTS.
@@ -159,6 +159,9 @@ def ev_frame(run, seat, spec):
             if (kind == 'deck_drop' and n < n0) or (kind == 'deck_rise' and n > n0):
                 return f - s0
         return None
+    if kind == 'deployed':
+        return next((f-s0 for f in e.frames if any(
+            r['mission'].endswith(':Deployed') for r in e.alive(f, spec[1]))), None)
     if kind == 'mission':
         ids = e.tag_ids(spec[1])
         for f in e.frames:
@@ -168,7 +171,7 @@ def ev_frame(run, seat, spec):
     if kind == 'near':
         tag, to, r = spec[1], spec[2], spec[3]
         for f in e.frames:
-            pts = [to] if isinstance(to, tuple) else [xy(x) for x in e.alive(f, to)]
+            pts = [to] if isinstance(to, (tuple, list)) else [xy(x) for x in e.alive(f, to)]
             if any(dist(xy(u), q) <= r for u in e.alive(f, tag) for q in pts):
                 return f - s0
         return None
@@ -328,8 +331,10 @@ def a_dist(run, seat, p, ctx):
         rel = f - run.setup
         if rel < p.get('after', 0) or rel > p.get('until', 1 << 30):
             continue
-        to = p['to']
-        if isinstance(to, str) and to.startswith('start'):
+        to = p.get('to')
+        if p.get('to_types'):
+            pts = [xy(r) for r in e.alive(f, owner=own(seat), types=p['to_types'])]
+        elif isinstance(to, str) and to.startswith('start'):
             pts = [run.starts.get(int(to[5:]))]
         elif isinstance(to, (tuple, list)) and len(to) == 2 and isinstance(to[0], int):
             pts = [tuple(to)]
@@ -514,14 +519,18 @@ def a_log_count(run, seat, p, ctx):
     return cmp(n, p), n
 
 
-def a_ops_entropy(run, seat, p, ctx):
-    """Entropy (bits) of the families this seat chose (SC1 cd sel=1 plus oo); pass when >= min bits or when at least
-    min_kinds distinct families were chosen."""
+def operation_counts(run, seat):
     c = Counter()
     for _, tag, kv, _ in ext(run).log(seat):
         if (tag == 'cd' and kv.get('sel') == '1') or tag == 'oo':
             if kv.get('fam') and not kv['fam'].startswith('prod_'):
                 c[kv['fam']] += 1
+    return c
+
+
+def a_ops_entropy(run, seat, p, ctx):
+    """Require both the minimum distinct families and the minimum entropy in bits."""
+    c = operation_counts(run, seat)
     if not c:
         return 'na', 0
     tot = sum(c.values())
@@ -645,6 +654,8 @@ def a_survive_at(run, seat, p, ctx):
     if not n:
         return 'na', None
     t = run.setup + f0 + p['frames']
+    if run.final < t:
+        return 'na', None
     lost = sum(1 for f in run.lost[p['tag']] if f <= t)
     v = round(100 * (n - lost) / n)
     return cmp(v, p), v
@@ -667,9 +678,9 @@ ASSERTS = {
     'blast_ff': a_blast_ff, 'in_blast': a_in_blast, 'deploy_clear': a_deploy_clear, 'dist': a_dist,
     'first_hit': a_first_hit, 'idle_share': a_idle_share, 'on_cells': a_on_cells, 'in_box_frames': a_in_box_frames,
     'spread_at_contact': a_spread_at_contact, 'layer_order': a_layer_order, 'in_range_share': a_in_range_share,
-    'loiter': a_loiter, 'log_count': a_log_count, 'ops_entropy': a_ops_entropy, 'no_fam': a_no_fam,
+    'loiter': a_loiter, 'zt_log_count': a_log_count, 'ops_entropy': a_ops_entropy, 'no_fam': a_no_fam,
     'cargo_types': a_cargo_types, 'empty_share': a_empty_share, 'birth_first': a_birth_first,
-    'spend_share': a_spend_share, 'hp_gain': a_hp_gain, 'profile': a_profile, 'money_gain': a_money_gain,
+    'spend_share': a_spend_share, 'zt_hp_gain': a_hp_gain, 'profile': a_profile, 'money_gain': a_money_gain,
     'deck_state': a_deck_state, 'survive_at': a_survive_at, 'count_alive': a_count_alive,
 }
 
@@ -724,3 +735,106 @@ def t_alive(run, seat, tag):
 
 
 TERMS = {'money': t_money, 'hp': t_hp, 'deck': t_deck, 'late': t_late, 'alive': t_alive}
+
+
+def a_rebomb(run, seat, p, ctx):
+    """Require a drop, recovery, and a second drop in this order."""
+    seq = ext(run).decks.get(p['span'], [])
+    if not seq:
+        return 'na', None
+    down = repaired = None
+    for (_, old), (frame, new) in zip(seq, seq[1:]):
+        if new < old:
+            if repaired is not None:
+                dt = frame - repaired
+                return cmp(dt, p), dt
+            down = frame
+        elif new > old and down is not None and repaired is None:
+            repaired = frame
+    return ('na' if repaired is None else 'fail'), None
+
+
+def a_fate_kept(run, seat, p, ctx):
+    e = ext(run)
+    observed = 0
+    for ev in run.events:
+        if ev['event'] != 'owner' or ev['tag'] != p['tag'] or ev['owner'] != own(seat):
+            continue
+        missions = [
+            r['mission']
+            for f, r in e.rows[ev['id']]
+            if f >= int(ev['frame']) and r['owner'] == own(seat) and r['state'] == 'alive' and outside(r)
+        ]
+        if missions and missions[0] == 'Enter':
+            observed += 1
+            if any(m != 'Enter' for m in missions):
+                return 'fail', ev['id']
+    return ('pass' if observed else 'na'), observed
+
+
+def a_exit(run, seat, p, ctx):
+    e = ext(run)
+    exits = [ev for ev in run.events if ev['event'] == 'exit' and ev['tag'] in tags_of(p, 'tag')]
+    if not exits:
+        return 'na', None
+    frames = [int(ev['frame']) for ev in exits]
+    if 'to' not in p:
+        v = max(frames) - min(frames)
+    else:
+        ds = []
+        for ev, f in zip(exits, frames):
+            if ',' not in ev['cell']:
+                continue
+            c = tuple(map(int, ev['cell'].split(',')))
+            prior = max((g for g in e.frames if g <= f), default=None)
+            ds.extend(dist(c, xy(r)) for r in e.alive(prior, p['to']))
+        v = round(min(ds), 1) if ds else None
+    return cmp(v, p), v
+
+
+def a_birth_water(run, seat, p, ctx):
+    from zt_maps import water_body
+
+    if p.get('placed'):
+        e = ext(run)
+        yards = e.alive(e.frames[0], p['placed'])
+        if not yards or not e.land():
+            return 'na', None
+        c = xy(yards[0])
+        return ('pass' if c in water_body(e.land(), tuple(p['seed'])) else 'fail'), c
+    for ev in run.events:
+        if ev['event'] == 'birth' and ev['owner'] == own(seat) and ev['type'] in ('GAYARD', 'NAYARD', 'YAYARD'):
+            if ',' not in ev['cell'] or not ext(run).land():
+                return 'na', None
+            c = tuple(map(int, ev['cell'].split(',')))
+            return ('pass' if c in water_body(ext(run).land(), tuple(p['seed'])) else 'fail'), c
+    return 'na', None
+
+
+def a_mode_flips(run, seat, p, ctx):
+    modes = [
+        kv['fam'] in ('defend', 'emerg')
+        for _, tag, kv, _ in ext(run).log(seat)
+        if tag == 'oo' and kv.get('fam') in ('main', 'push', 'harass', 'defend', 'emerg')
+    ]
+    n = sum(x != y for x, y in zip(modes, modes[1:]))
+    return (cmp(n, p) if modes else 'na'), n
+
+
+def a_event_first(run, seat, p, ctx):
+    for ev in run.events:
+        if ev['event'] == p['event'] and ev['tag'] in p['tags']:
+            return ('pass' if ev['tag'] == p['want'] else 'fail'), ev['tag']
+    return 'na', None
+
+
+ASSERTS.update(
+    rebomb=a_rebomb,
+    fate_kept=a_fate_kept,
+    exit_dist=a_exit,
+    exit_span=a_exit,
+    birth_water=a_birth_water,
+    mode_flips=a_mode_flips,
+    event_first=a_event_first,
+    profile_seat=lambda run, seat, p, ctx: a_profile(run, p['seat'], p, ctx),
+)

@@ -44,5 +44,5 @@ def probe(m):
 
 if __name__ == '__main__':
     with ThreadPoolExecutor(8) as ex:
-        for name, res in ex.map(probe, scnlib.POOL):
+        for name, res in ex.map(probe, scnlib.POOL + scnlib.NAVAL_POOL):
             print(f'{name}\t{res}')

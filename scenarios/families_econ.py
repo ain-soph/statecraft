@@ -186,7 +186,11 @@ def f_naval_parallel(rng, info, arm, bot):
     s = scene('E05 naval_parallel: ships and tanks in parallel (X-27)', info, rng, bot, side, eside, pos_b, pos_e,
               credits=rng.choice([8000, 12000]))
     bot_base(s, side, fr.D, ['power', 'power', 'ref', 'bar', 'fac', 'radar'])
-    w = info.snap(fr.D[0], fr.D[1], fr.D, water=True)
+    # Anchor the shipyard at the top left of a complete water square.
+    water = ((x, y) for (x, y), terrain in info.land.items() if terrain == 'W'
+             and all(info.land.get((x + dx, y + dy)) == 'W'
+                     for dx in range(4) for dy in range(4)))
+    w = min(water, key=lambda c: ((c[0] - fr.D[0]) ** 2 + (c[1] - fr.D[1]) ** 2, c))
     s.spawn(1, ROLES[side]['yard_naval'], w, tag='nyard', role='bld')
     enemy_yard(s, eside, fr.A)
     ew = info.snap(*fr.raw(fr.dist * 0.5), fr.D, water=True)

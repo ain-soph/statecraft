@@ -309,3 +309,6 @@ FAMILIES.update(ECON_FAMILIES)
 # A/S/I/D/C/G/H lanes + 4e.1 attack/defence rows: families_combat.py.
 from families_combat import FAMILIES_COMBAT  # noqa: E402
 FAMILIES.update(FAMILIES_COMBAT)
+
+from families_zt import FAMILIES_ZT  # noqa: E402
+FAMILIES.update(FAMILIES_ZT)

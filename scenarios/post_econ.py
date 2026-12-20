@@ -70,8 +70,8 @@ GROUPS = {
     'navalyard': {'GAYARD', 'NAYARD', 'YAYARD'},
     'depot': {'GADEPT', 'NADEPT'},
     'lab': {'GATECH', 'NATECH', 'YATECH'},
-    'radar': {'GAAIRC', 'NARADR', 'YAPSYT'},
-    'tech': {'GATECH', 'NATECH', 'YATECH', 'GAAIRC', 'NARADR', 'YAPSYT', 'NANRCT', 'NAMISL', 'GAWEAT', 'NAIRON',
+    'radar': {'GAAIRC', 'NARADR', 'NAPSIS'},
+    'tech': {'GATECH', 'NATECH', 'YATECH', 'GAAIRC', 'NARADR', 'NAPSIS', 'NANRCT', 'NAMISL', 'GAWEAT', 'NAIRON',
              'GACSPH', 'YAGNTC', 'YAPPET'},
     'key': {'GACNST', 'NACNST', 'YACNST', 'GAWEAP', 'NAWEAP', 'YAWEAP', 'GAREFN', 'NAREFN', 'YAREFN', 'GATECH',
             'NATECH', 'YATECH', 'NANRCT', 'GAPILE', 'NAHAND', 'YABRCK'},
@@ -370,17 +370,36 @@ def log_last(run, seat, rec, k):
     return v
 
 
+# artmd.ini Foundation for GROUPS['key']. Coordinates are the top-left tile.
+FOUNDATION = {
+    'GACNST': (4, 4), 'NACNST': (4, 4), 'YACNST': (4, 4), 'NANRCT': (4, 4),
+    'GAWEAP': (5, 3), 'NAWEAP': (5, 3), 'YAWEAP': (5, 3),
+    'GAREFN': (4, 3), 'NAREFN': (4, 3), 'YAREFN': (2, 2),
+    'GATECH': (3, 2), 'NATECH': (3, 3), 'YATECH': (3, 2),
+    'GAPILE': (3, 2), 'NAHAND': (2, 2), 'YABRCK': (2, 3),
+}
+
+
+def edge_gap(a, b):
+    ta, x, y = a
+    tb, u, v = b
+    w, h = FOUNDATION[ta]
+    r, s = FOUNDATION[tb]
+    return math.hypot(max(0, u - x - w, x - u - r), max(0, v - y - h, y - v - s))
+
+
 def min_gap(run, seat, ty):
     gaps = []
-    for (t, _, cell, i) in births(run, seat, ty, kind='building'):
-        f = max([s for s in run.samples if s <= t + run.setup + 60] or [run.samples[0]])
-        others = [(x, y) for (tt, x, y, j) in alive_at(run, f, seat, ty) if j != i]
-        if others and cell[0] is not None:
-            gaps.append(min(dist(cell, o) for o in others))
+    for t, name, cell, i in births(run, seat, ty, kind='building'):
+        if cell[0] is None:
+            continue
+        f = max([s for s in run.samples if s <= min(t + run.setup + 60, cut(run, seat))]
+                or [run.samples[0]])
+        gaps.extend(edge_gap((name, *cell), (tt, x, y))
+                    for tt, x, y, j in alive_at(run, f, seat, ty) if j != i)
     return round(min(gaps), 1) if gaps else None
 
 
-# ------------------------------------------------------------------------------------------------ assertions
 def a_first_pick(run, seat, p, ctx):
     """The first selected pick in fam (not save/hold) within `within` frames is one of `acts`."""
     ps = [x for x in picks(run, seat, p.get('fam', 'prod_bld')) if x[0] >= p.get('after', 0)]
@@ -480,16 +499,10 @@ def a_exit_clear(run, seat, p, ctx):
 def a_spread(run, seat, p, ctx):
     """New `types` buildings stand >= gap cells from every other alive `types` building."""
     ty = types_of(p.get('types', 'key'))
-    b = births(run, seat, ty, kind='building')
-    if not b:
-        return 'na', 0
-    worst = 99.0
-    for (t, _, cell, i) in b:
-        f = max([s for s in run.samples if s <= t + run.setup + 60] or [run.samples[0]])
-        others = [(x, y) for (tt, x, y, j) in alive_at(run, f, seat, ty) if j != i]
-        if others and cell[0] is not None:
-            worst = min(worst, min(dist(cell, o) for o in others))
-    return ('pass' if worst >= p['gap'] else 'fail'), round(worst, 1)
+    worst = min_gap(run, seat, ty)
+    if worst is None:
+        return 'na', None
+    return ('pass' if worst >= p['gap'] else 'fail'), worst
 
 
 def a_behind(run, seat, p, ctx):

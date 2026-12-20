@@ -38,14 +38,18 @@ def _pool():
     tsv = f'{LADDER}/maps.tsv'
     if os.path.exists(tsv):
         for r in csv.DictReader(open(tsv), delimiter='\t'):
-            if r['name'] in LADDER_DEV:
+            if r['name'] in LADDER_DEV + NAVAL_DEV:
                 assert hold.get(r['name']) == 'dev', f"{r['name']} is not a development map"
                 pool.append({'name': r['name'], 'map': os.path.join(LADDER, r['file']), 'starts': int(r['starts']),
                              'stem': os.path.basename(r['file'])[:-4]})
     return pool
 
 
-POOL = _pool()
+# Keep seeded ground scenarios stable. Naval scenarios select this pool explicitly.
+NAVAL_DEV = ['Tsunami (No Yuri)']
+_ALL = _pool()
+POOL = [m for m in _ALL if m['name'] not in NAVAL_DEV]
+NAVAL_POOL = [m for m in _ALL if m['name'] in NAVAL_DEV]
 
 
 def map_dir(m):
@@ -147,8 +151,8 @@ BASE = {'allied': dict(yard='GACNST', power='GAPOWR', ref='GAREFN', bar='GAPILE'
                        radar='GAAIRC', lab='GATECH'),
         'soviet': dict(yard='NACNST', power='NAPOWR', ref='NAREFN', bar='NAHAND', fac='NAWEAP', air='NARADR',
                        radar='NARADR', lab='NATECH'),
-        'yuri': dict(yard='YACNST', power='YAPOWR', ref='YAREFN', bar='YABRCK', fac='YAWEAP', air='YAPSYT',
-                     radar='YAPSYT', lab='YATECH')}
+        'yuri': dict(yard='YACNST', power='YAPOWR', ref='YAREFN', bar='YABRCK', fac='YAWEAP', air='NAPSIS',
+                     radar='NAPSIS', lab='YATECH')}
 TANKS = {'allied': ['MTNK', 'MTNK', 'SREF', 'TNKD'], 'soviet': ['HTNK', 'HTNK', 'APOC'], 'yuri': ['LTNK', 'YTNK']}
 MBT = {'allied': 'MTNK', 'soviet': 'HTNK', 'yuri': 'LTNK'}
 MOBILE_AA = {'allied': ['FV', 'FV', 'JUMPJET'], 'soviet': ['HTK'], 'yuri': ['YTNK']}
@@ -176,6 +180,13 @@ class Scene:
     def add(self, line):
         self.lines.append(line)
 
+    def seat(self, number, player, country, pos, team=None):
+        """Player is dummy, a native difficulty, or bot followed by its file."""
+        if team is not None and not 0 <= team <= 15:
+            raise ValueError('team must be in 0..15')
+        alliance = '' if team is None else f' team={team}'
+        self.add(f'seat {number} {player} {country}{alliance} pos={pos}')
+
     def spawn(self, seat, ty, cell, n=1, tag=None, role=None, hp=None, facing=None):
         opt = ''
         if n > 1:
@@ -191,7 +202,8 @@ class Scene:
             t['n'] += n
             if tag not in self.track:
                 self.track.append(tag)
-        self.add(f'spawn {seat} {ty} {cell[0]} {cell[1]}{opt}')
+        place = ' '.join(map(str, cell))  # x y or @tag dx dy
+        self.add(f'spawn {seat} {ty} {place}{opt}')
 
     def text(self, ticks, sample=60):
         out = self.lines + [f'ticks {ticks}', f'sample {sample}']

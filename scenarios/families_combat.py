@@ -81,12 +81,12 @@ def ld(s, line):
 
 
 def garrison(s, seat, tg, cell, inf, k, order=True):
-    """Put k infantry of `seat` into a neutral house: the engine's `load` panics on a Neutral carrier
-    (seat_of_house), so spawn them beside it (tag <tg>.in) and order Enter (dummy seats only: bot units cannot be
-    ordered; for a bot seat they just stand there)."""
-    s.spawn(seat, inf, off(cell, 2, 2), n=k, tag=f'{tg}.in', role='force')
+    """Spawn the player's infantry beside a civilian building. Scripted seats use CaptureBuilding (17)."""
+    # The engine can relocate a building. Anchor scripted troops at its actual footprint.
+    origin = (f'@{tg}', 0, 0) if order else off(cell, 2, 2)
+    s.spawn(seat, inf, origin, n=k, tag=f'{tg}.in', role='force')
     if order:
-        s.add(f'order {seat} {tg}.in enter {tg} at=1')
+        s.add(f'order {seat} {tg}.in capture {tg} at=1')
 
 
 def geo(rng, info):
@@ -1263,7 +1263,7 @@ def f_ungarrison(rng, info, arm, bot):
     g = fr.at(fr.dist * 0.4, rng.randint(-2, 2))
     s.spawn('Neutral', rng.choice(['CACITY01', 'CACITY02', 'CACITY03']), g, tag='garr', role='civ')
     s.spawn(2, L.INF[eside][0], off(g, 0, 3), n=rng.randint(4, 6), tag='occ', role='inf')
-    s.add(f'order 2 occ enter garr at=1')
+    s.add(f'order 2 occ capture garr at=1')
     long = 'V3' if side == 'soviet' else 'SREF'
     dme = fr.dist * 0.4 + rng.randint(16, 20)
     s.spawn(1, L.MBT[side], fr.at(dme, 0), n=rng.randint(4, 6), tag='grp', role='force')

@@ -71,6 +71,8 @@ def main():
     a = ap.parse_args()
     bot = a.bot or L.SCN_BOT
     fams = list(F.FAMILIES) if a.families == 'all' else a.families.split(',')
+    if a.families == 'ztnbv':
+        fams = list(F.FAMILIES_ZT)
     root = f'{a.root}/{a.batch}'
     if os.path.exists(f'{root}/jobs.tsv'):
         sys.exit(f'{root}/jobs.tsv exists: pick a new batch name')
@@ -84,7 +86,7 @@ def main():
         for v in range(a.first, a.first + a.variants):
             pick = random.Random(f'{fam}:{v}:map')
             # A family may name the maps it needs (`build.maps`: water, no water, no ore); default the whole pool.
-            m = pick.choice([x for x in L.POOL if x['name'] in getattr(build, 'maps', ())] or L.POOL)
+            m = pick.choice(getattr(build, 'pool', None) or [x for x in L.POOL if x['name'] in getattr(build, 'maps', ())] or L.POOL)
             info = infos.get(m['stem']) or infos.setdefault(m['stem'], L.MapInfo(m))
             _, spec0 = build(random.Random(f'{fam}:{v}'), info, 'base', frozen)
             arms = dict(F.COMMON_ARMS, **spec0['arms'])

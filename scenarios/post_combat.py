@@ -10,7 +10,7 @@ Writes in batches/<batch>/:
   combat_asserts.tsv  per family, arm and assertion: pass / fail / na counts and the values
   combat_runs.tsv     one row per run (stopped flag, reward, losses, metrics)
 """
-import argparse, json, os, statistics, sys
+import argparse, json, math, os, statistics, sys
 from collections import Counter, defaultdict
 
 R = os.path.dirname(os.path.abspath(__file__))
@@ -19,7 +19,9 @@ from asserts_combat import exchange_ratio
 import post_scn  # noqa: E402
 import families_combat  # noqa: E402
 
-FAMS = set(families_combat.FAMILIES_COMBAT)
+from families_zt import FAMILIES_ZT  # noqa: E402
+
+FAMS = set(families_combat.FAMILIES_COMBAT) | set(FAMILIES_ZT)
 
 
 def num(x):
@@ -51,6 +53,8 @@ def one(scn):
     ratio = exchange_ratio(own, en)
     row.update(reward=s1['reward'], own=own, enemy=en, xr=round(ratio, 2) if ratio is not None else None,
                success=s1['success'], t_obj=s1['t_obj'], asserts=s1['asserts'], ops=s1['ops'])
+    if meta['family'] == 'v08':
+        row['selected'] = post_scn.asserts_zt.operation_counts(run, 1)
     met = {}
     for name, kind, p in meta.get('cmetrics', []):
         try:
@@ -62,6 +66,25 @@ def one(scn):
     row['ab'] = meta.get('ab', [])
     row['entries'] = meta.get('entries', [])
     return row
+
+
+def variation_summary(root, valid):
+    """Pool operation counts across valid games of each arm, keeping profiles separate."""
+    groups = defaultdict(Counter)
+    for (fam, _, arm), row in valid.items():
+        if fam == 'v08':
+            groups[(fam, arm)].update(row['selected'])
+        elif fam == 'v03':
+            profile = row['asserts']['profile'][1]
+            if profile is not None:
+                groups[(fam, arm)][str(profile)] += 1
+    if groups:
+        with open(f'{root}/variation.tsv', 'w') as f:
+            f.write('family\tarm\tcounts\tentropy_bits\n')
+            for (fam, arm), counts in sorted(groups.items()):
+                n = sum(counts.values())
+                bits = round(sum(v/n * math.log2(n/v) for v in counts.values() if v), 3) if n else '-'
+                f.write(f'{fam}\t{arm}\t{json.dumps(counts, sort_keys=True)}\t{bits}\n')
 
 
 def main():
@@ -82,6 +105,7 @@ def main():
                     f"{r.get('reward')}\t{r.get('own')}\t{r.get('enemy')}\t{r.get('xr')}\t{r.get('success')}\t{r.get('t_obj')}\t"
                     f"{json.dumps(r.get('metrics', {}), ensure_ascii=False)}\n")
     by = {(r['family'], r['variant'], r['arm']): r for r in rows if r['ok'] and not r['stopped'] and not r['invalid']}
+    variation_summary(root, by)
     stops = Counter((r['family'], r['arm']) for r in rows if r.get('stopped'))
     pairs = {}
     for r in rows:
