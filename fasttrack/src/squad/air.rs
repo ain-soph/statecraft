@@ -885,18 +885,12 @@ fn repairing(handle: i64, hp: i32, frame: i32) -> bool {
     false
 }
 
-/// Every target the lane weighs: enemy buildings (half their cost),
-/// ground units (harvesters 3x), a lone mobile anti-air (`ISO_WORTH`x).
-fn each_target(st: &State, world: &WorldView, f: impl FnMut(Tgt)) {
-    let _ = target_page(st, world, 0, false, f);
-}
-
 pub fn planning(s: usize, world: &WorldView) -> bool {
     state(s).is_some_and(|st| st.rough_next.is_some_and(|(at, _)| at == world.frame))
 }
 
 // Cursor counts source rows, including targets rejected by the filter.
-fn target_page(st: &State, world: &WorldView, start: usize, paged: bool, mut f: impl FnMut(Tgt)) -> Option<usize> {
+fn target_page(st: &State, world: &WorldView, start: usize, paged: bool, only: Option<i64>, mut f: impl FnMut(Tgt)) -> Option<usize> {
     // cap3 item 4: what the owners can repair (money read once a call).
     let (rate_k, pct, rearm) = repair_rules();
     let mut money = [0i64; crate::perception::MAX_ENEMIES];
@@ -909,6 +903,9 @@ fn target_page(st: &State, world: &WorldView, start: usize, paged: bool, mut f: 
         if b.cost <= 0 {
             continue;
         }
+        // Keep the repair observation even on a single-target refresh.
+        let rep = repairing(b.handle, b.hp, world.frame);
+        if only.is_some_and(|h| h != b.handle) { continue; }
         let a = aa_info(b.ty);
         let thp = i64::from(a.strength.max(1)) * i64::from(b.hp.max(1)) / 100;
         let d = crate::util::dist(st.root_cell, b.cell);
@@ -918,28 +915,19 @@ fn target_page(st: &State, world: &WorldView, start: usize, paged: bool, mut f: 
             money: money.get(b.owner as usize).copied().unwrap_or(0),
             cost_k: i64::from(b.cost) * pct / i64::from(a.strength.max(1)),
         };
-        let rep = repairing(b.handle, b.hp, world.frame);
         f(Tgt { handle: b.handle, ty: b.ty, cell: b.cell, w: i64::from(b.cost) / 2, thp, building: true, iso: false, m, rep });
     }
     charge(COST_STEP * 40 * world.en_bld_len as i64);
     for (k, e) in world.enemy_units().iter().enumerate().skip(start.saturating_sub(world.en_bld_len)) {
         let i = world.en_bld_len + k;
         if paged && i % 8 == 0 && !spare(30_000) { return Some(i); }
-        if e.air || e.cloaked || e.value <= 0 {
-            continue;
-        }
+        if only.is_some_and(|h| h != e.handle) { continue; }
+        let Some(iso) = unit_target(st, e) else { continue };
         let info = type_info(e.ty);
         let a = aa_info(e.ty);
         let thp = i64::from(a.strength.max(1)) * i64::from(e.hp.max(1)) / 100;
         let cost = i64::from(info.cost);
-        let mut iso = false;
-        let w = if e.hits & HIT_AIR != 0 && anti_air(e.ty).is_some() {
-            // Mobile anti-air: a target only when it stands alone.
-            let Some(k) = st.map.threat_index(e.handle) else { continue };
-            if !al::isolated(&st.map, k, ISO_CELLS, ISO_MOST) {
-                continue;
-            }
-            iso = true;
+        let w = if iso {
             cost * ISO_WORTH
         } else if info.has(F_HARVESTER) {
             cost * 3
@@ -1401,7 +1389,7 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
         let start = st.rough_next.take().filter(|&(at, _)| same && at == world.frame).map_or(0, |(_, i)| i);
         let mut cands = if start == 0 { [CAND_EMPTY; LAUNCH_SIDES] } else { st.scan };
         let mut seen = 0;
-        let next = target_page(st, world, start, crate::breaker::dense(), |tg| {
+        let next = target_page(st, world, start, crate::breaker::dense(), None, |tg| {
             seen += 1;
             if st.strikes.iter().any(|k| k.on && k.target == tg.handle) {
                 return;
@@ -1750,7 +1738,7 @@ fn steer(st: &mut State, k: usize, world: &WorldView, frame: i32) {
     st.replans += 1;
     st.strikes[k].replans += 1;
     let tg = Tgt { handle: sk.target, ty: sk.tty, cell: tc, w: 0, thp: 0, building: sk.building, iso: sk.iso, m: al::MEND_NONE, rep: false };
-    let tg = target_now(st, world, &tg).unwrap_or(tg);
+    let tg = target_now(st, world, tg.handle).unwrap_or(tg);
     let mut rows = ROWS_EMPTY;
     let keep = al::Leg { kind: al::K_KEEP, via: a, lost: keep_lost, cells: keep_cells };
     let cont = measured!("evaluate", evaluate(st, &j, &tg, Some(lead), chasers, true, (sk.dir, al::K_KEEP, sk.kout), Some(keep), &mut rows));
@@ -1764,17 +1752,25 @@ fn steer(st: &mut State, k: usize, world: &WorldView, frame: i32) {
     // no longer pays.
     let mut near = [(i64::MAX, 0i64); RETARGETS];
     if go.is_none() {
-        each_target(st, world, |t| {
-            if t.handle == sk.target || st.strikes.iter().any(|x| x.on && x.target == t.handle) {
+        // Retargeting needs eligibility and distance only. Price a
+        // candidate when seek actually considers it on a later pass.
+        let mut consider = |handle, cell| {
+            if handle == sk.target || st.strikes.iter().any(|x| x.on && x.target == handle) {
                 return;
             }
-            let d = al::d2(lead, xy(t.cell));
+            let d = al::d2(lead, xy(cell));
             if let Some(m) = (0..RETARGETS).max_by_key(|&m| near[m].0)
                 && d < near[m].0
             {
-                near[m] = (d, t.handle);
+                near[m] = (d, handle);
             }
-        });
+        };
+        for b in world.enemy_buildings() {
+            if b.cost > 0 { consider(b.handle, b.cell); }
+        }
+        for e in world.enemy_units() {
+            if unit_target(st, e).is_some() { consider(e.handle, e.cell); }
+        }
         near.sort_unstable_by_key(|x| x.0);
     }
     let nseek = near.iter().filter(|x| x.0 != i64::MAX).count();
@@ -1872,13 +1868,7 @@ fn seek(st: &mut State, k: usize, j: &Jets, lead: (i64, i64), pts: &[(i64, i64)]
     let sk = st.strikes[k];
     let handle = sk.seek[usize::from(sk.seek_at)];
     st.strikes[k].seek_at += 1;
-    let mut found: Option<Tgt> = None;
-    each_target(st, world, |t| {
-        if t.handle == handle {
-            found = Some(t);
-        }
-    });
-    let Some(t) = found else { return };
+    let Some(t) = target_now(st, world, handle) else { return };
     if st.strikes.iter().any(|x| x.on && x.target == t.handle) {
         return;
     }
@@ -1933,14 +1923,19 @@ fn seek(st: &mut State, k: usize, j: &Jets, lead: (i64, i64), pts: &[(i64, i64)]
     set_way_in(st, k, &e.ap, loaded, frame);
 }
 
-/// `tg` as it is now (worth, health), if still a target.
-fn target_now(st: &State, world: &WorldView, tg: &Tgt) -> Option<Tgt> {
+/// None for an ineligible target, otherwise whether it is isolated AA.
+fn unit_target(st: &State, e: &crate::perception::EnemyUnit) -> Option<bool> {
+    if e.air || e.cloaked || e.value <= 0 { return None; }
+    if e.hits & HIT_AIR != 0 && anti_air(e.ty).is_some() {
+        let k = st.map.threat_index(e.handle)?;
+        return al::isolated(&st.map, k, ISO_CELLS, ISO_MOST).then_some(true);
+    }
+    Some(false)
+}
+
+fn target_now(st: &State, world: &WorldView, handle: i64) -> Option<Tgt> {
     let mut got = None;
-    each_target(st, world, |t| {
-        if t.handle == tg.handle {
-            got = Some(t);
-        }
-    });
+    let _ = target_page(st, world, 0, false, Some(handle), |t| got = Some(t));
     got
 }
 
