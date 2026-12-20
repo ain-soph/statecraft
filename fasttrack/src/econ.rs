@@ -1046,6 +1046,100 @@ pub fn yard_footprint_ok(land: &[i64], ore: &[i64], obstructed: &[i64], height: 
     true
 }
 
+/// Read the foundation first. Only otherwise deployable sites need
+/// the outer ring. Rows contain land, ore, obstruction, height and
+/// crusher zone, in that order.
+pub fn yard_site(
+    c: impl Fn(i64, i64) -> i64,
+    read: impl FnOnce(&[i64; 16], &mut [i64; 80]) -> bool,
+    heights: impl FnOnce(&[i64; 20], &mut [i64; 20]) -> bool,
+) -> bool {
+    let inner = [
+        c(1, 1),
+        c(2, 1),
+        c(3, 1),
+        c(4, 1),
+        c(1, 2),
+        c(2, 2),
+        c(3, 2),
+        c(4, 2),
+        c(1, 3),
+        c(2, 3),
+        c(3, 3),
+        c(4, 3),
+        c(1, 4),
+        c(2, 4),
+        c(3, 4),
+        c(4, 4),
+    ];
+    let mut a = [0; 80];
+    if !read(&inner, &mut a) {
+        return false;
+    }
+    for row in a.chunks_exact(5) {
+        if !matches!(row[0], 0 | 1 | 7) || row[1] != 0 || row[2] != 0 || row[3] != a[3] || row[4] != a[4] {
+            return false;
+        }
+    }
+    let ring = [
+        c(0, 0),
+        c(1, 0),
+        c(2, 0),
+        c(3, 0),
+        c(4, 0),
+        c(5, 0),
+        c(0, 1),
+        c(5, 1),
+        c(0, 2),
+        c(5, 2),
+        c(0, 3),
+        c(5, 3),
+        c(0, 4),
+        c(5, 4),
+        c(0, 5),
+        c(1, 5),
+        c(2, 5),
+        c(3, 5),
+        c(4, 5),
+        c(5, 5),
+    ];
+    let mut b = [0; 20];
+    heights(&ring, &mut b) && b.iter().all(|&h| h == a[3])
+}
+
+#[test]
+fn yard_site_matches_full_box() {
+    // Vary every property at every position, including the reference row.
+    for pos in 0..36 {
+        for prop in 0..5 {
+            for value in [-1, 0, 1, 2, 7] {
+                let mut cols = [[0; 36]; 5];
+                cols[prop][pos] = value;
+                let expected = yard_footprint_ok(&cols[0], &cols[1], &cols[2], &cols[3])
+                    && (1..5).all(|y| (1..5).all(|x| cols[4][6 * y + x] == cols[4][7]));
+                let got = yard_site(
+                    |x, y| 6 * y + x,
+                    |cells, out| {
+                        for (&idx, row) in cells.iter().zip(out.chunks_exact_mut(5)) {
+                            for j in 0..5 {
+                                row[j] = cols[j][idx as usize];
+                            }
+                        }
+                        true
+                    },
+                    |cells, out| {
+                        *out = cells.map(|i| cols[3][i as usize]);
+                        true
+                    },
+                );
+                assert_eq!(got, expected, "pos={pos} prop={prop} value={value}");
+            }
+        }
+    }
+    assert!(!yard_site(|_, _| 0, |_, _| false, |_, _| panic!()));
+    assert!(!yard_site(|_, _| 0, |_, _| true, |_, _| false));
+}
+
 /// A spare yard site's score (lower is better), VERA `spare_yard_site`:
 /// three a cell toward the enemy, one a cell from the base's middle, two
 /// against each cell from the nearest yard (up to 16), 8 by ore; none

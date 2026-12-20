@@ -4734,56 +4734,22 @@ fn footprint_site(prod: &Prod, anchor: i64, radius: i64, most: i32, skip: i32) -
 }
 
 fn footprint_ok_at(at: i64) -> bool {
-    const N: usize = (FOOT_BOX * FOOT_BOX) as usize;
-    let (x0, y0) = (cx(at) - 2, cy(at) - 2);
-    if x0 < 1 || y0 < 1 {
+    let (x, y) = (cx(at) - 2, cy(at) - 2);
+    if x < 1 || y < 1 {
         return false;
     }
-    // The foundation's 16 cells with all four readings, the ring's 20
-    // with their height only.
-    let mut inner = [0i64; 16];
-    let mut ring = [0i64; 20];
-    let (mut ni, mut nr) = (0, 0);
-    for i in 0..N {
-        let (x, y) = (i as i64 % FOOT_BOX, i as i64 / FOOT_BOX);
-        let c = crate::util::cell_at(x0 + x, y0 + y);
-        if (1..=4).contains(&x) && (1..=4).contains(&y) {
-            inner[ni] = c;
-            ni += 1;
-        } else {
-            ring[nr] = c;
-            nr += 1;
-        }
-    }
-    // ft/j-place: and the crusher zone. A tree is no land type, ore or
-    // obstruction, but its cell drops out of the zone around it
-    // (XMP08T2 74,58: 73,59 read zone 1, the rest 2; every deploy there
-    // failed).
     let props = [Prop::LandType.0, Prop::Ore.0, Prop::Obstructed.0, Prop::Height.0, Prop::Zone_Crusher.0];
-    let mut a = [0i64; 80];
-    let mut b = [0i64; 20];
-    charge(COST_GET * 21 + crate::exec::COST_ROW_PROP * 16);
-    if get_many(&inner, &props, &mut a).is_err() || get_many(&ring, &[Prop::Height.0], &mut b).is_err() {
-        return false;
-    }
-    if !crate::base::layout::one_zone((0..16).map(|i| a[i * 5 + 4])) {
-        return false;
-    }
-    let mut cols = [[0i64; N]; 4];
-    let (mut ni, mut nr) = (0, 0);
-    for i in 0..N {
-        let (x, y) = (i as i64 % FOOT_BOX, i as i64 / FOOT_BOX);
-        if (1..=4).contains(&x) && (1..=4).contains(&y) {
-            for (j, col) in cols.iter_mut().enumerate() {
-                col[i] = a[ni * 5 + j];
-            }
-            ni += 1;
-        } else {
-            cols[3][i] = b[nr];
-            nr += 1;
-        }
-    }
-    econ::yard_footprint_ok(&cols[0], &cols[1], &cols[2], &cols[3])
+    econ::yard_site(
+        |dx, dy| crate::util::cell_at(x + dx, y + dy),
+        |cells, out| {
+            charge(50 + 10 * out.len() as i64);
+            get_many(cells, &props, out).is_ok()
+        },
+        |cells, out| {
+            charge(50 + 10 * out.len() as i64);
+            get_many(cells, &[Prop::Height.0], out).is_ok()
+        },
+    )
 }
 
 /// The first `MCV_LOG_MOST` MCV decisions of a match: where it stands and
