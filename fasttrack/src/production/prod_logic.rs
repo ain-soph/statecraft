@@ -37,6 +37,29 @@
 //! it, else save, and nothing else ever (`rule_scores` keeps every other
 //! candidate below both).
 
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub id: u32,
+    pub ty: i64,
+    pub count: i32,
+    pub priority: i32,
+    pub op: u8,
+    pub until: i32,
+}
+
+/// A delayed submission may outlive its request slot. Zero denotes an
+/// ordinary order, even when its type also has an outstanding request.
+pub fn debit(asks: &mut [Ask], id: u32, ty: i64, frame: i32, accepted: bool) -> bool {
+    if !accepted || id == 0 {
+        return false;
+    }
+    let Some(a) = asks.iter_mut().find(|a| a.id == id && a.ty == ty && a.count > 0 && a.until > frame) else {
+        return false;
+    };
+    a.count -= 1;
+    true
+}
+
 /// Factory queues (building, defence, vehicle, infantry, aircraft, naval).
 pub const QUEUES: usize = 6;
 /// Candidates a queue lists at most (save aside).
@@ -71,6 +94,7 @@ pub enum Gate {
 pub struct QCand<A: Copy> {
     pub ty: i64,
     pub act: A,
+    pub ask_id: u32,
     /// The rule's own value of it (its bid priority when the rule wants
     /// it, a share of it for the classes, else 0).
     pub nominal: i64,
@@ -104,6 +128,7 @@ impl<A: Copy> QCand<A> {
         Self {
             ty,
             act,
+            ask_id: 0,
             nominal: 0,
             pick: false,
             cap: false,
@@ -377,6 +402,27 @@ mod tests {
         assert_eq!(primary_sequence(home, home), None);
         assert_eq!(primary_sequence(0, island), None);
         assert_eq!(primary_sequence(island, 0), None);
+    }
+
+    #[test]
+    fn same_type_priority_reversal() {
+        let low = Ask { id: 1, ty: 101, count: 1, priority: 10, op: 1, until: 900 };
+        let mut asks = [low, Ask { id: 2, priority: 80, op: 2, ..low }];
+        let winner = asks.iter().max_by_key(|a| a.priority).unwrap();
+        let mut special = cand(1, i64::from(winner.priority), 100, true);
+        special.ask_id = winner.id;
+        let mut qs = empty();
+        qs[2] = queue(&[cand(1, 30, 100, false), special]);
+        greedy_all(&mut qs, 500);
+        let c = qs[2].bought().unwrap();
+        assert!(!debit(&mut asks, c.ask_id, c.ty, 10, false));
+        assert!(debit(&mut asks, c.ask_id, c.ty, 10, true));
+        assert_eq!(asks.map(|a| a.count), [1, 0]);
+        allocate(&mut qs, 500, |i, _, ch| if i == 2 { 0 } else { ch.greedy });
+        let ordinary = qs[2].bought().unwrap();
+        assert!(!debit(&mut asks, ordinary.ask_id, ordinary.ty, 11, true));
+        asks[1] = Ask { id: 3, ..low };
+        assert!(!debit(&mut asks, 2, 101, 12, true));
     }
 
     type Q = Queue<u8>;

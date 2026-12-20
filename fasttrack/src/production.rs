@@ -790,14 +790,7 @@ fn ore_within(cell: i64, r: i64) -> i64 {
 
 // ------------------------------------------------------------ State
 
-#[derive(Clone, Copy)]
-pub struct Ask {
-    pub ty: i64,
-    pub count: i32,
-    pub priority: i32,
-    pub op: u8,
-    pub until: i32,
-}
+pub use prod_logic::Ask;
 
 const ASKS: usize = 8;
 const CANDS: usize = 48;
@@ -844,7 +837,7 @@ pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
 
 pub struct Prod {
     placements: [Placement; 2],
-    purchases: [(i64, i64, i64); 6],
+    purchases: [(i64, i64, u32); 6],
     purchase_next: crate::commit::Cursor,
     purchase_frame: i32,
     tech_count: i32,
@@ -917,6 +910,7 @@ pub struct Prod {
     pub money: i64,
     power_out: i64,
     power_drain: i64,
+    ask_serial: u32,
     asks: [Ask; ASKS],
     expand_site: i64,
     expand_since: i32,
@@ -1096,7 +1090,7 @@ impl Prod {
     }
 }
 
-const ASK_EMPTY: Ask = Ask { ty: 0, count: 0, priority: 0, op: 0, until: 0 };
+const ASK_EMPTY: Ask = Ask { id: 0, ty: 0, count: 0, priority: 0, op: 0, until: 0 };
 const CAND_EMPTY: UnitCand = UnitCand { ty: 0, cost: 0, kind: 0, roles: 0, eff: 0 };
 
 impl Prod {
@@ -1161,6 +1155,7 @@ impl Prod {
         money: 0,
         power_out: 0,
         power_drain: 0,
+        ask_serial: 0,
         asks: [ASK_EMPTY; ASKS],
         expand_site: 0,
         expand_since: 0,
@@ -1306,7 +1301,18 @@ pub fn ask(prod: &mut Prod, ty: i64, count: i32, priority: i32, op: u8, frame: i
         .position(|a| a.ty == ty && a.op == op)
         .or_else(|| prod.asks.iter().position(|a| a.count <= 0 || a.until <= frame));
     if let Some(i) = slot {
-        prod.asks[i] = Ask { ty, count, priority, op, until: frame + 900 };
+        let old = prod.asks[i];
+        let id = if old.ty == ty && old.op == op && old.count > 0 && old.until > frame {
+            old.id
+        } else {
+            loop {
+                prod.ask_serial = prod.ask_serial.wrapping_add(1).max(1);
+                if !prod.asks.iter().any(|a| a.id == prod.ask_serial) {
+                    break prod.ask_serial;
+                }
+            }
+        };
+        prod.asks[i] = Ask { id, ty, count, priority, op, until: frame + 900 };
     }
 }
 
@@ -2855,7 +2861,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
                 prod.post_factory
             } else { 0 };
         }
-        prod.purchases[q] = (ty, cost, c.dec);
+        prod.purchases[q] = (ty, cost, c.ask_id);
     }
     drain(prod, world, me, s);
 
@@ -3080,6 +3086,9 @@ fn queues(prod: &Prod, x: &QIn) -> [PQueue; 6] {
         // The rule's choice is always a candidate.
         if x.rq.kind[q] != PK_NONE && !out.cands().iter().any(|c| c.pick) {
             let mut c = PCand::new(x.what[q].1, Act::Other);
+            if x.rq.kind[q] == PK_ASK {
+                c.ask_id = x.rq.asked[q].map_or(0, |a| a.id);
+            }
             as_pick(&mut c, &x.bids[q], x.pick_held.get(q).copied().unwrap_or(false));
             if let Some(i) = out.push(c) {
                 out.c[i].pri = x.bids[q].priority;
@@ -3215,6 +3224,9 @@ fn unit_queue(prod: &Prod, x: &QIn, q: usize) -> PQueue {
     let add = |out: &mut PQueue, ty: i64, act: Act, nominal: i64, pri: i32, cap: bool, pick: bool| {
         let (n, val) = x.tally[ui(act)];
         let mut c = PCand::new(ty, act);
+        if matches!(act, Act::Ask) {
+            c.ask_id = x.rq.asked[q].map_or(0, |a| a.id);
+        }
         c.cap = cap;
         c.capped = capped;
         c.nominal = nominal;
@@ -3942,7 +3954,7 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
     while prod.purchase_next.next < 6 {
         if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
         let q = prod.purchase_next.next - 1;
-        let (ty, cost, priority) = prod.purchases[q];
+        let (ty, cost, ask_id) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
         if kind == K_VEHICLE && prod.purchase_factory != 0 && prod.post_primary == 0
@@ -3973,8 +3985,7 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
                         prod.mcv_started += 1;
                         prod.expands += i32::from(prod.next_mcv == MCV_EXPAND);
                         prod.e.early_expands += i32::from(prod.next_mcv == MCV_EXPAND && prod.expand_why == crate::econ_e::WHY_EARLY);
-                    } else if let Some(a) = prod.asks.iter_mut().find(|a| a.ty == ty && a.count > 0 && a.until > frame) {
-                        a.count -= 1;
+                    } else if prod_logic::debit(&mut prod.asks, ask_id, ty, frame, submitted) {
                         prod.asked_started += 1;
                     }
                 }
