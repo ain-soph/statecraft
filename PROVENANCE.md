@@ -111,3 +111,4 @@
 | `fasttrack/src/sw_logic.rs` | statecraft-draft `ce50636`:`src/sw_logic.rs` | 原样 |
 | `fasttrack/src/tactics.rs` | statecraft-draft `ce50636`:`src/tactics.rs` | 原样 |
 | `fasttrack/src/util.rs` | statecraft-draft `ce50636`:`src/util.rs` | 原样 |
+| `fasttrack/src/xp_logic.rs` | statecraft-draft `ce50636`:`src/xp_logic.rs` | 原样 |
