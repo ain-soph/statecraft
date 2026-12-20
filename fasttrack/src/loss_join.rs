@@ -34,6 +34,7 @@ pub const GRACE: i32 = 2;
 
 pub struct Join<const N: usize> {
     deaths: [i64; 256],
+    slots: [[u64; 4]; 64],
     cursor: usize,
     pending: [(Loss, i32); N],
     len: usize,
@@ -42,13 +43,25 @@ pub struct Join<const N: usize> {
 impl<const N: usize> Join<N> {
     pub const NEW: Self = Self {
         deaths: [0; 256],
+        slots: [[0; 4]; 64],
         cursor: 0,
         pending: [(EMPTY, 0); N],
         len: 0,
     };
 
     pub fn confirmed(&self, h: i64) -> bool {
-        h != 0 && self.deaths.contains(&h)
+        if h == 0 { return false; }
+        // The low bits only select candidates. Keep the full stable ID
+        // check even when several callbacks occupy the same bucket.
+        for (word, &mask) in self.slots[h as usize & 63].iter().enumerate() {
+            let mut bits = mask;
+            while bits != 0 {
+                let i = word * 64 + bits.trailing_zeros() as usize;
+                if self.deaths[i] == h { return true; }
+                bits &= bits - 1;
+            }
+        }
+        false
     }
 
     pub fn removed(&mut self, loss: Loss, now: i32) -> Result<Option<Loss>, ()> {
@@ -68,6 +81,11 @@ impl<const N: usize> Join<N> {
         if h == 0 {
             return None;
         }
+        let word = self.cursor / 64;
+        let bit = 1u64 << (self.cursor % 64);
+        let old = self.deaths[self.cursor];
+        self.slots[old as usize & 63][word] &= !bit;
+        self.slots[h as usize & 63][word] |= bit;
         self.deaths[self.cursor] = h;
         self.cursor = (self.cursor + 1) % self.deaths.len();
         // A passenger dying later cannot turn an earlier boarding into a loss.
@@ -137,6 +155,24 @@ mod tests {
         let expected = events_first.removed(LOSS, 10).unwrap();
         assert_eq!(expected, Some(LOSS));
         assert_eq!(frame_first.killed(99, 10), expected);
+    }
+
+    #[test]
+    fn death_index_preserves_collisions_and_ring_expiry() {
+        let mut j = Join::<1>::NEW;
+        for i in 1..=513 {
+            let h = 99 + (i << 32);
+            j.killed(h, 10);
+            assert!(j.confirmed(h));
+            assert!(!j.confirmed(h - (256i64 << 32)));
+            if i >= 256 { assert!(j.confirmed(h - (255i64 << 32))); }
+        }
+        j.killed(LOSS.h, 11);
+        j.killed(LOSS.h, 11);
+        for h in 1..=255 { j.killed(h + 500, 12); }
+        assert_eq!(j.removed(LOSS, 12), Ok(Some(LOSS)));
+        j.killed(999, 12);
+        assert!(!j.confirmed(LOSS.h));
     }
 
     #[test]

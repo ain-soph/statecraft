@@ -138,6 +138,11 @@ impl Members {
         self.n
     }
 
+    pub fn snapshot(&mut self, source: &Self) {
+        self.n = source.n;
+        self.h[..self.n].copy_from_slice(&source.h[..self.n]);
+    }
+
     pub fn contains(&self, h: i64) -> bool {
         self.h[..self.n].binary_search(&h).is_ok()
     }
@@ -400,6 +405,20 @@ mod tests {
         assert!(!s.has(120, 40) && !s.has(137, 40) && !s.has(128, 31));
         s.clear();
         assert!(!s.has(128, 40));
+    }
+
+    #[test]
+    fn opening_snapshot_replaces_previous_members_and_stays_independent() {
+        let mut live = Members::EMPTY;
+        let mut prev = Members::EMPTY;
+        prev.insert(77);
+        for h in [4, 2, 4, 9] { live.insert(h); }
+        prev.snapshot(&live);
+        live.insert(7);
+        assert_eq!(prev.len(), 3);
+        assert!(prev.contains(4) && !prev.contains(7) && !prev.contains(77));
+        prev.snapshot(&Members::EMPTY);
+        assert!(!prev.contains(4));
     }
 
     #[test]

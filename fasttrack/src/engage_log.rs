@@ -885,7 +885,9 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
     });
     let sl = &mut seat_log(s).slots[o];
     let stride = (frame - sl.last).max(1) as u32;
-    match sl.win.sample(frame.max(0) as u32, contact, stride, CGAP) {
+    let step = sl.win.sample(frame.max(0) as u32, contact, stride, CGAP);
+    let opened = matches!(step, Step::Opened | Step::Reopened(_));
+    match step {
         // The losses and kills since the last sample opened it (S1).
         Step::Opened => open_eng(s, o, world, members, kv0, kn0, frame),
         Step::Reopened(c) => {
@@ -905,9 +907,10 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
             }
         }
     }
-    // Joins while open (fighters only).
+    // open_eng already inserted exactly this sample's live fighters.
+    // Only later samples can add joins.
     let g = seat_log(s);
-    if g.slots[o].win.is_open() {
+    if !opened && g.slots[o].win.is_open() {
         let (mut join, mut jval) = (0, 0);
         for &i in members {
             let u = &world.own[i as usize];
@@ -950,6 +953,10 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
     // The fighters of this sample, for the next one's losses.
     let g = seat_log(s);
     let prev = &mut g.prev[o];
+    if opened {
+        prev.snapshot(&g.parts[o]);
+        return;
+    }
     prev.clear();
     for &i in members {
         let u = &world.own[i as usize];
