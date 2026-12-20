@@ -114,6 +114,8 @@ struct Ev {
     /// Where the MCV redeploys (its cell), and where it waits.
     site: i64,
     dest: i64,
+    pursuer: i64,
+    heading: (i32, i32),
     mcv: i64,
     since: i32,
     calm_since: i32,
@@ -202,6 +204,8 @@ const EV_EMPTY: Ev = Ev {
     yard_ty: 0,
     site: 0,
     dest: 0,
+    pursuer: 0,
+    heading: (0, 0),
     mcv: 0,
     since: 0,
     calm_since: 0,
@@ -1323,8 +1327,19 @@ fn out(e: &mut Ev, s: usize, _me: House, world: &WorldView, exec: &mut Exec, fra
         // Keep running round it while one is near: a new leg each pass
         // once the last is nearly done (or stopped).
         let chased = kirov_near(u.cell, 16) > 0;
-        if chased && frame >= e.next_act && (!u.moving || e.dest == 0 || dist2(u.cell, e.dest) <= 4 * 4) {
-            e.dest = kirov_dest(e, world, u.cell, u.zone);
+        if chased && frame >= e.next_act {
+            // Only reconsider a moving leg when the same pursuer turns
+            // at least 90 degrees onto the route. Ignore identity swaps.
+            let arrived = e.dest == 0 || dist2(u.cell, e.dest) <= 4 * 4;
+            let turned = !arrived && fl.as_ref().is_some_and(|f| {
+                (0..f.n).any(|i| f.h[i] == e.pursuer && f.cell[i] != 0
+                    && super::coverage::turned(e.heading, (f.vx[i], f.vy[i]))
+                    && path_near(u.cell, e.dest, f.cell[i], 4))
+            });
+            if !arrived && !turned { return; }
+            let next = kirov_dest(e, world, u.cell, u.zone);
+            if next == e.dest && u.moving { return; }
+            e.dest = next;
             exec.issue(u.handle, Command::Move, e.dest, frame, true);
             e.next_act = frame + 30;
             e.moves += 1;
@@ -1545,19 +1560,32 @@ fn danger(world: &WorldView, from: i64, span: i64, radius: i64) -> super::covera
 /// sideways rather than into a corner (room to the seen box's edge), toward
 /// our anti-air (to lead them into it), clear of enemy ground forces and
 /// defenses.
-fn kirov_dest(e: &Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
+fn kirov_dest(e: &mut Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
     let fl = fliers(world, from);
     let bx = seen_box(world);
-    let mut threats = [0; AIR_MOST];
-    let mut n = 0;
+    let mut close = [None; AIR_MOST];
+    let mut far = [(0, 0); AIR_MOST];
+    let (mut nc, mut nf) = (0, 0);
+    e.pursuer = 0;
     let mut armor = 0;
     for i in 0..fl.n {
         if fl.cell[i] == 0 { continue; }
         let weapon = arms(fl.ty[i]);
         if weapon.ammo > 0 { continue; }
         armor = weapon.armor; // same last eligible flier as the scalar loop
-        threats[n] = fl.cell[i];
-        n += 1;
+        if e.pursuer == 0 {
+            e.pursuer = fl.h[i];
+            e.heading = (fl.vx[i], fl.vy[i]);
+        }
+        let x = cx(fl.cell[i]) - cx(from);
+        let y = cy(fl.cell[i]) - cy(from);
+        if let Some(row) = super::coverage::close(x, y) {
+            close[nc] = Some(row);
+            nc += 1;
+        } else {
+            far[nf] = (x, y);
+            nf += 1;
+        }
     }
     let aa = cover(world, from, 12, armor);
     let enemy = danger(world, from, 12, 8);
@@ -1567,66 +1595,64 @@ fn kirov_dest(e: &Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
     for b in world.enemy_buildings() {
         buildings.add(cx(b.cell), cy(b.cell), || 1);
     }
+    let aa = aa.rings();
+    let enemy = enemy.rings();
+    let buildings = buildings.rings();
     let mut best = (i64::MIN, 0i64);
-    for r in [8i64, 12] {
-        for k in 0..16 {
-            // 16 directions on a circle of radius r (integer table).
-            const C: [(i64, i64); 16] = [(100, 0), (92, 38), (71, 71), (38, 92), (0, 100), (-38, 92), (-71, 71), (-92, 38), (-100, 0), (-92, -38), (-71, -71), (-38, -92), (0, -100), (38, -92), (71, -71), (92, -38)];
-            let (dx, dy) = C[k];
-            let c = cell_at(cx(from) + dx * r / 100, cy(from) + dy * r / 100);
-            if c == 0 || cx(c) <= 2 || cy(c) <= 2 {
+    for i in 0..32 {
+        let r = if i < 16 { 8 } else { 12 };
+        let (dx, dy) = super::coverage::offset(i);
+        let c = cell_at(cx(from) + dx, cy(from) + dy);
+        if c == 0 || cx(c) <= 2 || cy(c) <= 2 {
+            continue;
+        }
+        if e.bad_dest.iter().any(|&b| b != 0 && dist2(b, c) <= 3 * 3) {
+            continue;
+        }
+        let mut score = 0i64;
+        if let Some((x0, y0, x1, y1)) = bx {
+            let room = (cx(c) - x0).min(x1 - cx(c)).min(cy(c) - y0).min(y1 - cy(c));
+            if room < -2 {
                 continue;
             }
-            if e.bad_dest.iter().any(|&b| b != 0 && dist2(b, c) <= 3 * 3) {
-                continue;
+            if room < 8 {
+                score -= (8 - room) * 1500;
             }
-            let mut score = 0i64;
-            if let Some((x0, y0, x1, y1)) = bx {
-                let room = (cx(c) - x0).min(x1 - cx(c)).min(cy(c) - y0).min(y1 - cy(c));
-                if room < -2 {
-                    continue;
-                }
-                if room < 8 {
-                    score -= (8 - room) * 1500;
-                }
-            }
-            charge(COST_GET);
-            let z = get(Cell(c), Prop::Zone_Crusher).unwrap_or(-1) as i32;
-            if zone >= 0 && z != zone {
-                continue;
-            }
-            let mut nearest2 = 400i64;
-            for &kc in &threats[..n] {
-                nearest2 = nearest2.min(dist2(c, kc));
-                if path_near(from, c, kc, 4) {
-                    score -= 20_000;
-                }
-                // Toward it: no (cosine of the run and the line from it).
-                let (vx, vy) = (cx(c) - cx(from), cy(c) - cy(from));
-                let (wx, wy) = (cx(from) - cx(kc), cy(from) - cy(kc));
-                let len2 = (vx * vx + vy * vy) * (wx * wx + wy * wy);
-                if super::coverage::toward_threat(vx * wx + vy * wy, len2) {
-                    score -= 6000;
-                }
-            }
-            score += nearest2.isqrt() * 400;
-            score -= enemy.at(cx(c), cy(c)) / 2;
-            // Lead it into our anti-air (J-11f: the MCV left the flak and
-            // the Kirovs bombed it).
-            score += aa.at(cx(c), cy(c)).min(8000);
-            // Round our base, not away from it (J-11a r2: a straight run
-            // ended by the enemy yard, cornered there).
-            let home = dist(c, e.site);
-            if home > 12 {
-                score -= (home - 12) * 600;
-            }
-            if buildings.at(cx(c), cy(c)) > 0 {
-                score -= 8000;
-            }
-            score -= r * 20;
-            if score > best.0 {
-                best = (score, c);
-            }
+        }
+        charge(COST_GET);
+        let z = get(Cell(c), Prop::Zone_Crusher).unwrap_or(-1) as i32;
+        if zone >= 0 && z != zone {
+            continue;
+        }
+        let mut nearest2 = 400u16;
+        let mut penalty = 0i64;
+        for row in close[..nc].iter().flatten() {
+            let v = row[i];
+            nearest2 = nearest2.min(v & 511);
+            penalty += i64::from(v >> 9);
+        }
+        for &(x, y) in &far[..nf] {
+            let v = super::coverage::geometry(dx, dy, x, y);
+            nearest2 = nearest2.min(v & 511);
+            penalty += i64::from(v >> 9);
+        }
+        score += i64::from(nearest2.isqrt()) * 400 - penalty * 2000;
+        score -= enemy[i] / 2;
+        // Lead it into our anti-air (J-11f: the MCV left the flak and
+        // the Kirovs bombed it).
+        score += aa[i].min(8000);
+        // Round our base, not away from it (J-11a r2: a straight run
+        // ended by the enemy yard, cornered there).
+        let home = dist(c, e.site);
+        if home > 12 {
+            score -= (home - 12) * 600;
+        }
+        if buildings[i] > 0 {
+            score -= 8000;
+        }
+        score -= r * 20;
+        if score > best.0 {
+            best = (score, c);
         }
     }
     if best.1 != 0 { best.1 } else { cell_at(cx(from) + 8, cy(from)) }
@@ -1635,7 +1661,7 @@ fn kirov_dest(e: &Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
 /// The safest of 24 cells around `from`: away from the threats and the
 /// superweapon blasts, under our anti-air, clear of enemy ground forces,
 /// in the MCV's zone.
-fn flee_dest(e: &Ev, world: &WorldView, from: i64, zone: i32, frame: i32) -> i64 {
+fn flee_dest(e: &mut Ev, world: &WorldView, from: i64, zone: i32, frame: i32) -> i64 {
     if e.why == W_AIR {
         return kirov_dest(e, world, from, zone);
     }

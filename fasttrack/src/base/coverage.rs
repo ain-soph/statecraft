@@ -76,7 +76,7 @@ fn escape_keeps_boundary_and_stacked_guns_without_rescoring() {
 // The old test was dot * 100 / floor(sqrt(len2)) < -30, with division
 // toward zero. For a negative dot this requires 31 whole percentage
 // points. Compare squares to preserve that exact integer boundary.
-pub fn toward_threat(dot: i64, len2: i64) -> bool {
+pub const fn toward_threat(dot: i64, len2: i64) -> bool {
     if dot >= 0 {
         return false;
     }
@@ -139,6 +139,161 @@ fn nearest_preserves_dense_ties_and_late_replacements() {
             });
             assert_eq!(n, count.min(24));
             assert_eq!(got, expected.iter().take(24).map(|p| p.0).collect::<Vec<_>>());
+        }
+    }
+}
+
+// The two flight rings are always scored in this order, including ties.
+pub const fn offset(i: usize) -> (i64, i64) {
+    const C: [(i64, i64); 16] = [
+        (100, 0), (92, 38), (71, 71), (38, 92), (0, 100), (-38, 92), (-71, 71), (-92, 38),
+        (-100, 0), (-92, -38), (-71, -71), (-38, -92), (0, -100), (38, -92), (71, -71), (92, -38),
+    ];
+    let (x, y) = C[i % 16];
+    let r = if i < 16 { 8 } else { 12 };
+    (x * r / 100, y * r / 100)
+}
+
+// Radius 14 plus the outer ring's 12 cells. A bit denotes an exact
+// integer disk hit. Runs can cross the boundary between the rings.
+const SIDE: usize = 53;
+const fn masks(radius: i64) -> [u32; SIDE * SIDE] {
+    let mut table = [0; SIDE * SIDE];
+    let mut j = 0;
+    while j < table.len() {
+        let mut i = 0;
+        while i < 32 {
+            let (x, y) = offset(i);
+            let dx = j as i64 % 53 - 26 - x;
+            let dy = j as i64 / 53 - 26 - y;
+            if dx * dx + dy * dy <= radius * radius {
+                table[j] |= 1 << i;
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    table
+}
+
+static GUN: [u32; SIDE * SIDE] = masks(10);
+static ENEMY: [u32; SIDE * SIDE] = masks(8);
+static BUILDING: [u32; SIDE * SIDE] = masks(14);
+
+impl<const N: usize> Coverage<N> {
+    /// Add each gun or threat to whole angular intervals. One prefix
+    /// sum gives constant-time lookups for all 32 candidate destinations.
+    pub fn rings(&self) -> [i64; 32] {
+        let mut sums = [0; 32];
+        if self.len == 0 { return sums; }
+        let table = match self.radius {
+            10 => &GUN,
+            8 => &ENEMY,
+            14 => &BUILDING,
+            _ => return core::array::from_fn(|i| {
+                let (x, y) = offset(i);
+                self.at(self.origin.0 + x, self.origin.1 + y)
+            }),
+        };
+        for &(x, y, v) in &self.points[..self.len] {
+            let dx = (x - self.origin.0 + 26) as usize;
+            let dy = (y - self.origin.1 + 26) as usize;
+            if dx >= SIDE || dy >= SIDE { continue; }
+            let mask = table[dy * SIDE + dx];
+            let mut edges = mask ^ (mask << 1);
+            while edges != 0 {
+                let i = edges.trailing_zeros() as usize;
+                sums[i] += if mask & (1 << i) != 0 { v } else { -v };
+                edges &= edges - 1;
+            }
+        }
+        for i in 1..32 { sums[i] += sums[i - 1]; }
+        sums
+    }
+}
+
+#[test]
+fn rings_match_every_disk_boundary_and_overlap() {
+    for r in [8, 10, 14] {
+        for x in -27..=27 {
+            for y in -27..=27 {
+                let mut c = Coverage::<3>::new((100, 70), 12, r);
+                c.add(100 + x, 70 + y, || 57);
+                c.add(100 + x, 70 + y, || 42);
+                c.add(100 - y, 70 + x, || 1);
+                for (i, sum) in c.rings().into_iter().enumerate() {
+                    let (dx, dy) = offset(i);
+                    assert_eq!(sum, c.at(100 + dx, 70 + dy), "r={r} x={x} y={y} i={i}");
+                }
+            }
+        }
+    }
+}
+
+// Low nine bits hold squared distance (capped at 20 cells). Upper bits
+// hold the segment and heading penalties in units of 2,000.
+pub const fn geometry(dx: i64, dy: i64, x: i64, y: i64) -> u16 {
+    let len = dx * dx + dy * dy;
+    let dot = dx * x + dy * y;
+    let t = if dot < 0 { 0 } else if dot > len { len } else { dot };
+    let ex = x * len - dx * t;
+    let ey = y * len - dy * t;
+    let cross = ex * ex + ey * ey <= 16 * len * len;
+    let toward = toward_threat(-dot, len * (x * x + y * y));
+    let d = (x - dx) * (x - dx) + (y - dy) * (y - dy);
+    let nearest = if d > 400 { 400 } else { d as u16 };
+    nearest | ((10 * cross as u16 + 3 * toward as u16) << 9)
+}
+
+static CLOSE: [[u16; 32]; 625] = {
+    let mut table = [[0; 32]; 625];
+    let mut j = 0;
+    while j < 625 {
+        let mut i = 0;
+        while i < 32 {
+            let (dx, dy) = offset(i);
+            table[j][i] = geometry(dx, dy, j as i64 % 25 - 12, j as i64 / 25 - 12);
+            i += 1;
+        }
+        j += 1;
+    }
+    table
+};
+
+pub fn close(x: i64, y: i64) -> Option<&'static [u16; 32]> {
+    if x.abs() > 12 || y.abs() > 12 { return None; }
+    Some(&CLOSE[((y + 12) * 25 + x + 12) as usize])
+}
+
+pub fn turned(old: (i32, i32), new: (i32, i32)) -> bool {
+    old != (0, 0) && new != (0, 0)
+        && i64::from(old.0) * i64::from(new.0) + i64::from(old.1) * i64::from(new.1) <= 0
+}
+
+#[test]
+fn flight_turn_requires_two_observed_headings() {
+    assert!(!turned((0, 0), (1, 0)));
+    assert!(!turned((1, 0), (0, 0)));
+    assert!(!turned((1, 0), (1, 1)));
+    assert!(turned((1, 0), (0, 1)));
+    assert!(turned((1, 0), (-1, 0)));
+}
+
+#[test]
+fn flight_geometry_matches_projection_and_integer_cosine() {
+    for x in -16i64..=16 {
+        for y in -16i64..=16 {
+            for i in 0..32 {
+                let (a, b) = offset(i);
+                let dot = a*x + b*y;
+                let len = a*a + b*b;
+                let t = dot.clamp(0, len);
+                let near = (x*len-a*t).pow(2) + (y*len-b*t).pow(2) <= 16*len*len;
+                let toward = dot * 100 / (len * (x*x+y*y)).isqrt().max(1) > 30;
+                let packed = close(x,y).map_or_else(|| geometry(a,b,x,y), |row| row[i]);
+                assert_eq!(packed >> 9, 10 * near as u16 + 3 * toward as u16);
+                assert_eq!(packed & 511, ((x-a).pow(2)+(y-b).pow(2)).min(400) as u16);
+            }
         }
     }
 }
