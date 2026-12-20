@@ -88,3 +88,4 @@
 | `fasttrack/src/params.rs` | statecraft-draft `ce50636`:`src/params.rs` | 原样 |
 | `fasttrack/src/perception/disguise.rs` | statecraft-draft `ce50636`:`src/perception/disguise.rs` | 原样 |
 | `fasttrack/src/perception/full_map.rs` | statecraft-draft `ce50636`:`src/perception/full_map.rs` | 原样 |
+| `fasttrack/src/perception/mod.rs` | statecraft-draft `ce50636`:`src/perception/mod.rs` | 原样 |
