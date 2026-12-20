@@ -39,3 +39,4 @@
 | 新路径 | 来源 | 改动 |
 | --- | --- | --- |
 | `fasttrack/Cargo.lock` | statecraft-draft `ce50636`:`Cargo.lock` | 原样 |
+| `fasttrack/src/banter/detect.rs` | statecraft-draft `ce50636`:`src/banter/detect.rs` | 原样 |
