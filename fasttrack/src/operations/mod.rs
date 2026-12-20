@@ -196,6 +196,7 @@ impl Ops {
                 e.invalidate(world.frame);
             }
         }
+        let mut missing_event = [false; MAX_OWN];
         let mut restored = [false; MAX_OWN];
         let mut next = [ENTRY_EMPTY; MAX_OWN];
         let mut n = 0;
@@ -233,6 +234,7 @@ impl Ops {
             if !found && !restored[i] && ledger.awaiting(u.handle, u.ty, world.frame) {
                 #[cfg(not(feature = "play"))]
                 crate::earmark_log::missing("no_event",u.handle,u.ty);
+                missing_event[i] = true;
                 // A missing/overflowed event is never authority to consume a slot.
                 e.op = OP_PENDING;
             }
@@ -261,25 +263,8 @@ impl Ops {
         let known = detached.entries().len();
         let mut previous = [0; MAX_OWN];
         for (h, e) in previous.iter_mut().zip(detached.entries()) { *h = e.handle; }
-        ledger.publish(world.frame, |b| {
-            let Some((i,u)) = world.own_units().iter().enumerate().find(|(_,u)| u.handle == b.h) else { return false };
-            if restored[i] || previous[..known].contains(&b.h) { return false; }
-            if self.roster[..self.len].iter().any(|e| e.handle == b.h && e.op != OP_PENDING) { return false; }
-            b.ty = u.ty;
-            b.cell = u.cell;
-            b.house = world.me;
-            if b.producer != 0 && !world.own_bld[..world.own_bld_len].iter().any(|p| p.handle == b.producer) {
-                // Missing, lost or foreign producer is not exact evidence.
-                b.producer = 0;
-            }
-            b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
-                (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
-            true
-        }, |exit, cell| {
-            if exit == 0 || dist2(exit, cell) > 36 { return None; }
-            let zone = bunker::zone_near(exit);
-            (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
-        }, |b, mark| {
+        use crate::production::ledger::{Birth, Mark};
+        let mut attach = |b: Birth, mark: Option<Mark>| {
             #[cfg(not(feature = "play"))]
             crate::earmark_log::birth(b,mark);
             let Some(idx) = world.own_units().iter().position(|u| u.handle == b.h) else { return };
@@ -311,7 +296,46 @@ impl Ops {
                 #[cfg(not(feature = "play"))]
                 crate::earmark_log::member("drop",e,OP_POOL,4);
             }
+        };
+        let mut primary = None;
+        ledger.publish(world.frame, |b| {
+            let Some((i,u)) = world.own_units().iter().enumerate().find(|(_,u)| u.handle == b.h) else { return false };
+            if restored[i] || previous[..known].contains(&b.h) { return false; }
+            if self.roster[..self.len].iter().any(|e| e.handle == b.h && e.op != OP_PENDING) { return false; }
+            b.ty = u.ty;
+            b.cell = u.cell;
+            b.house = world.me;
+            if b.producer != 0 && !world.own_bld[..world.own_bld_len].iter().any(|p| p.handle == b.producer) {
+                // Missing, lost or foreign producer is not exact evidence.
+                b.producer = 0;
+            }
+            b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
+                (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
+            true
+        }, |exit, cell| {
+            if exit == 0 || dist2(exit, cell) > 36 { return None; }
+            let zone = bunker::zone_near(exit);
+            (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
+        }, |b, mark| {
+            if let Some(m) = mark {
+                if !b.clone && m.kind == 2 {
+                    primary = Some(m.seq);
+                }
+            }
+            attach(b, mark);
         });
+        // Some vat exits are visible without a Birth callback. Exclude
+        // returning riders, existing members and units with actual events.
+        if let Some(seq) = primary {
+            let nearby = world.own_units().iter().enumerate().filter_map(|(i, u)| {
+                (missing_event[i] && u.cell != 0 && world.own_bld[..world.own_bld_len]
+                    .iter().any(|p| p.cell != 0 && dist2(p.cell, u.cell) <= 9 && bunker::is_vat(p.ty)))
+                    .then_some((u.handle, u.ty))
+            });
+            if let Some((b, m)) = ledger.infer_twin(seq, OP_POST, world.frame, nearby) {
+                attach(b, Some(m));
+            }
+        }
         #[cfg(not(feature = "play"))]
         prof!("earmark.sync.end");
         #[cfg(not(feature = "play"))]

@@ -58,7 +58,9 @@ pub fn birth(b: Birth, m: Option<Mark>) {
         }
         return;
     };
-    let how = if b.clone {
+    let how = if b.clone && b.attempts == 0 {
+        "inferred"
+    } else if b.clone {
         "clone"
     } else if b.producer != 0 && b.producer == m.factory {
         "exact"

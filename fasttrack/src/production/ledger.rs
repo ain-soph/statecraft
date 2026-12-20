@@ -310,6 +310,40 @@ impl Ledger {
         self.nbirth = keep;
     }
 
+    /// A missing callback is never a queue completion. Only the companion
+    /// of a primary resolved in this publication can inherit its assignment.
+    pub fn infer_twin(
+        &mut self,
+        primary: u32,
+        owner: u8,
+        _frame: i32,
+        mut candidates: impl Iterator<Item = (i64, i64)>,
+    ) -> Option<(Birth, Mark)> {
+        let (born, m) = self.twin?;
+        if m.seq != primary || m.owner != owner || m.plan_id == 0 {
+            return None;
+        }
+        let mut matching = candidates.by_ref().filter(|&(_, ty)| ty == m.ty);
+        let (h, _) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        self.twin = None;
+        Some((
+            Birth {
+                h,
+                frame: born,
+                house: m.house,
+                ty: m.ty,
+                clone: true,
+                #[cfg(not(feature = "play"))]
+                visible: _frame,
+                ..Birth::EMPTY
+            },
+            m,
+        ))
+    }
+
     pub fn forget_birth(&mut self, h: i64) {
         if let Some(i) = self.births[..self.nbirth].iter().position(|b| b.h == h) {
             self.nbirth -= 1;
@@ -676,6 +710,32 @@ mod tests {
             |_, m| assert_eq!(m.unwrap().seq, 1),
         );
         assert_eq!(b.used, 1);
+    }
+
+    #[test]
+    fn missing_vat_event_requires_unique_companion_and_preserves_next_order() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 2, 30, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 0, 2);
+        b.birth(689, 7, 196, 42);
+        b.publish(
+            210,
+            inspect,
+            |_, _| None,
+            |_, m| assert_eq!(m.unwrap().seq, 1),
+        );
+        let one = || [(690, 11)].into_iter();
+        assert!(b.infer_twin(2, 10, 210, one()).is_none());
+        assert!(b.infer_twin(1, 7, 210, one()).is_none());
+        assert!(
+            b.infer_twin(1, 10, 210, [(690, 11), (691, 11)].into_iter())
+                .is_none()
+        );
+        let (c, m) = b.infer_twin(1, 10, 210, one()).unwrap();
+        assert_eq!((c.h, c.clone, m.seq), (690, true, 1));
+        assert!(b.infer_twin(1, 10, 210, one()).is_none());
+        assert_eq!((b.used, b.marks[0].seq), (1, 2));
     }
 
     #[test]
