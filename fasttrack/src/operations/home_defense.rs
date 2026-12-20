@@ -200,6 +200,9 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                 Fight::Hold => {
                     let muster = muster_point(sq, world, members, frame);
                     for (n, &i) in members.iter().enumerate() {
+                        if !crate::breaker::admit(75_000) {
+                            return;
+                        }
                         let u = &world.own[i as usize];
                         // ft/d3-anticipate: no chase out of the cover.
                         if leash(world, u, sq.rally, exec, frame) {
@@ -256,6 +259,9 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
             // At the post, spread a little so one shot does not hit all.
             let r = i64::from(p().gather_radius) + 2;
             for (n, &i) in members.iter().enumerate() {
+                if !crate::breaker::admit(75_000) {
+                    return;
+                }
                 let u = &world.own[i as usize];
                 // ft/d3-anticipate: a unit still chasing a target that
                 // turned away comes back (it is moving, so the post's

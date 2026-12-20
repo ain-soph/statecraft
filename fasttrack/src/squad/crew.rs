@@ -361,7 +361,8 @@ pub fn status(s: usize, frame: i32) {
     if st.fv == 0 && st.evicted == 0 {
         return;
     }
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC crew f=")
         .num(i64::from(frame))
         .kv("fv", i64::from(st.fv))
@@ -369,7 +370,7 @@ pub fn status(s: usize, frame: i32) {
         .kv("empty", i64::from(st.fv - st.crewed))
         .kv("cap", cap(st.fv.max(0) as usize) as i64);
     for (c, name) in CREW_NAMES.iter().enumerate() {
-        line = line.kv(name, i64::from(st.by_class[c]));
+        line.kv(name, i64::from(st.by_class[c]));
     }
     line.kv("evicted", i64::from(st.evicted))
         .kv("boarded", i64::from(st.boarded))

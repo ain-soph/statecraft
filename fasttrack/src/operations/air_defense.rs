@@ -656,8 +656,26 @@ fn extrapolate(t: &Track, way: &mut [i64; 12]) -> usize {
 /// The own building nearest the predicted way (within 5 cells), first
 /// along it.
 fn way_target(world: &WorldView, g: &Group) -> i64 {
-    for &w in &g.way[..g.way_n] {
-        if let Some(b) = world.own_bld[..world.own_bld_len].iter().filter(|b| dist2(b.cell, w) <= 5 * 5).min_by_key(|b| dist2(b.cell, w)) {
+    // ft/ops-bound: only the buildings within 5 cells of the way's box
+    // (in their order) can be within 5 cells of one of its points: the
+    // same building, without 12 passes over all of ours.
+    let way = &g.way[..g.way_n];
+    let Some(&w0) = way.first() else { return 0 };
+    let (mut x0, mut y0, mut x1, mut y1) = (cx(w0), cy(w0), cx(w0), cy(w0));
+    for &w in way {
+        (x0, y0, x1, y1) = (x0.min(cx(w)), y0.min(cy(w)), x1.max(cx(w)), y1.max(cy(w)));
+    }
+    let mut near = [0u8; crate::perception::MAX_OWN_BLD];
+    let mut n = 0;
+    for (i, b) in world.own_bld[..world.own_bld_len].iter().enumerate() {
+        let (x, y) = (cx(b.cell), cy(b.cell));
+        if x >= x0 - 5 && x <= x1 + 5 && y >= y0 - 5 && y <= y1 + 5 {
+            near[n] = i as u8;
+            n += 1;
+        }
+    }
+    for &w in way {
+        if let Some(b) = near[..n].iter().map(|&i| &world.own_bld[usize::from(i)]).filter(|b| dist2(b.cell, w) <= 5 * 5).min_by_key(|b| dist2(b.cell, w)) {
             return b.cell;
         }
     }
@@ -704,9 +722,19 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
         air_hp += g.hp;
     }
     st.kirov_mem = st.kirov_mem.max(kirovs);
+    // ft/ops-bound: both only ever turn true; once true their type reads
+    // (a name read per building: as.enbld, ~410 operations a building)
+    // are skipped.
     for b in world.enemy_buildings() {
-        st.lab_seen |= is_lab(b.ty) && soviet_building(b.ty);
-        st.kirov_side |= soviet_building(b.ty);
+        if st.lab_seen && st.kirov_side {
+            break;
+        }
+        if !st.lab_seen {
+            st.lab_seen = is_lab(b.ty) && soviet_building(b.ty);
+        }
+        if !st.kirov_side {
+            st.kirov_side = soviet_building(b.ty);
+        }
     }
     st.kirov_side |= kirovs > 0 && zep != 0;
     charge(COST_STEP * 2 * world.en_bld_len as i64);
@@ -733,11 +761,43 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
     st.have = 0;
     st.aa_off = 0;
     let r = world.home_radius + 8;
-    for u in world.own_units() {
-        if u.hp <= 0 || u.support || u.air && kind_of(u.ty) != Some(TY_JJ) || kind_of(u.ty).is_some_and(ship_kind) {
+    // ft/ops-bound: each own unit's kind once (`kind_of` searches the type
+    // table), and our ships (as.own and as.ship: ~590 operations an own
+    // unit, twice).
+    let mut kinds = [u8::MAX; crate::perception::MAX_OWN];
+    let mut ships = [0i64; crate::perception::MAX_OWN];
+    let mut ships_n = 0;
+    for (i, u) in world.own_units().iter().enumerate() {
+        if let Some(k) = kind_of(u.ty) {
+            kinds[i] = k as u8;
+            if ship_kind(k) {
+                ships[ships_n] = u.cell;
+                ships_n += 1;
+            }
+        }
+    }
+    let kind = |i: usize| (kinds[i] != u8::MAX).then_some(usize::from(kinds[i]));
+    // Our members but the escort, by handle (sorted): one search an own
+    // unit instead of a pass over the members.
+    let mut held = [0i64; MAX_M];
+    let mut held_n = 0;
+    for m in &st.m[..st.n] {
+        if m.role != R_ESCORT {
+            let mut j = held_n;
+            while j > 0 && held[j - 1] > m.h {
+                held[j] = held[j - 1];
+                j -= 1;
+            }
+            held[j] = m.h;
+            held_n += 1;
+        }
+    }
+    let held = &held[..held_n];
+    for (i, u) in world.own_units().iter().enumerate() {
+        if u.hp <= 0 || u.support || u.air && kind(i) != Some(TY_JJ) || kind(i).is_some_and(ship_kind) {
             continue;
         }
-        if st.m[..st.n].iter().any(|m| m.h == u.handle && m.role != R_ESCORT) || dist2(u.cell, world.home) <= r * r {
+        if held.binary_search(&u.handle).is_ok() || dist2(u.cell, world.home) <= r * r {
             st.have += unit_aa_rate(u);
             if u.hits & HIT_AIR == 0 && type_info(u.ty).hits & HIT_AIR != 0 {
                 st.aa_off += 1;
@@ -755,13 +815,13 @@ fn assess(st: &mut State, world: &WorldView, frame: i32) {
             continue;
         }
         let by_yard = st.yard != 0 && dist2(g.target, st.yard) <= SHIP_CELLS * SHIP_CELLS;
-        let by_ship = world.own_units().iter().any(|u| kind_of(u.ty).is_some_and(ship_kind) && dist2(u.cell, g.target) <= SHIP_CELLS * SHIP_CELLS);
+        let by_ship = ships[..ships_n].iter().any(|&c| dist2(c, g.target) <= SHIP_CELLS * SHIP_CELLS);
         if by_yard || by_ship {
             near_need += g.hp * 1000 / KILL_FRAMES;
         }
     }
-    for u in world.own_units() {
-        if kind_of(u.ty).is_some_and(ship_kind) && u.hp > 0 {
+    for (i, u) in world.own_units().iter().enumerate() {
+        if kind(i).is_some_and(ship_kind) && u.hp > 0 {
             st.ship_rate += unit_aa_rate(u);
         }
     }
@@ -920,6 +980,9 @@ pub fn prepare(s: usize, world: &WorldView, frame: i32) {
 pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     let st = state(s);
     if world.home == 0 {
+        return;
+    }
+    if crate::breaker::wait_for_page(crate::breaker::active(), st.prepared == frame) {
         return;
     }
     if st.prepared != frame {
@@ -1152,6 +1215,9 @@ fn intercept(s: usize, st: &mut State, world: &WorldView, frame: i32) {
                 late = true;
                 continue;
             }
+            if !crate::breaker::urgent(120_000) {
+                return;
+            }
             let danger = route_danger(world, q, x);
             worst = worst.max(danger);
             if danger > DANGER_FLOOR.max(value * DANGER_PCT / 100) {
@@ -1336,11 +1402,12 @@ fn icpt_group(st: &State, world: &WorldView) -> (i32, i64, i64, i64, i32) {
 
 // -------------------------------------------------------------- tactics
 
-/// The nearest enemy aircraft within `reach` cells of `cell`.
-fn air_near(world: &WorldView, cell: i64, reach: i64) -> Option<i64> {
+/// The nearest enemy aircraft within `reach` cells of `cell`; `air`: the
+/// enemy aircraft's indices (ft/ops-bound).
+fn air_near(world: &WorldView, air: &[u16], cell: i64, reach: i64) -> Option<i64> {
     let mut best = (reach * reach + 1, 0i64);
-    for e in world.enemy_units() {
-        if e.air && e.hp > 0 {
+    for e in air.iter().map(|&i| &world.en[usize::from(i)]) {
+        if e.hp > 0 {
             let d = dist2(e.cell, cell);
             if d < best.0 {
                 best = (d, e.handle);
@@ -1359,7 +1426,22 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
     let attack = &ops.ops[OP_ATTACK as usize].squad;
     let mut safe = [(0i64, false); 8];
     let mut safe_n = 0;
+    // ft/ops-bound: the enemy aircraft, in order, once a pass (each member
+    // scanned every enemy unit up to three times: t.aa up to 118,000
+    // operations); none: no Kirov to step aside from, nothing to fire at.
+    let mut air = [0u16; crate::perception::MAX_EN];
+    let mut air_n = 0;
+    for (i, e) in world.enemy_units().iter().enumerate() {
+        if e.air {
+            air[air_n] = i as u16;
+            air_n += 1;
+        }
+    }
+    let air = &air[..air_n];
     for k in 0..st.n {
+        if !crate::breaker::urgent(75_000) {
+            return;
+        }
         let m = st.m[k];
         let Some(e) = ops.roster[..ops.len].iter().find(|e| e.handle == m.h) else { continue };
         if e.repair_until > frame {
@@ -1371,7 +1453,7 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
         }
         // A Kirov overhead bombs what stands under it: step aside 4 cells
         // (C-06's rule; ft/c-engage does it for every AA unit).
-        if let Some(z) = world.enemy_units().iter().find(|e| e.air && e.ty == ty(TY_ZEP) && dist2(e.cell, u.cell) <= 2 * 2) {
+        if let Some(z) = air.iter().map(|&i| &world.en[usize::from(i)]).find(|e| e.ty == ty(TY_ZEP) && dist2(e.cell, u.cell) <= 2 * 2) {
             let (dx, dy) = (cx(u.cell) - cx(z.cell), cy(u.cell) - cy(z.cell));
             let (dx, dy) = if dx == 0 && dy == 0 { (1, 0) } else { (dx, dy) };
             let d = (dx * dx + dy * dy).isqrt().max(1);
@@ -1383,8 +1465,8 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
         // No chase into enemy ground fire (smoke Y-04-danger: the HTKs
         // followed the Kirovs into 6 Rhinos and a coil, all 8 lost): away
         // from the base an aircraft over danger is left alone.
-        let target = air_near(world, u.cell, reach).filter(|&t| {
-            let Some(e) = world.enemy_units().iter().find(|e| e.handle == t) else { return false };
+        let target = air_near(world, air, u.cell, reach).filter(|&t| {
+            let Some(e) = air.iter().map(|&i| &world.en[usize::from(i)]).find(|e| e.handle == t) else { return false };
             let r = world.home_radius + 6;
             if dist2(e.cell, world.home) <= r * r {
                 return true;
@@ -1722,7 +1804,8 @@ pub fn status(s: usize, frame: i32) {
     for m in &st.m[..st.n] {
         roles[m.role as usize] += 1;
     }
-    let mut l = Line::new()
+    let mut l = Line::new();
+    l
         .text("SC aa f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -1736,7 +1819,7 @@ pub fn status(s: usize, frame: i32) {
         .kv("raids", i64::from(st.raids))
         .kv("bombs", i64::from(st.bombs));
     for (i, n) in roles.iter().enumerate() {
-        l = l.kv(ROLE_NAMES[i], *n);
+        l.kv(ROLE_NAMES[i], *n);
     }
     l.kv("escort_want", st.escort_want)
         .kv("claimed", i64::from(st.claimed))

@@ -50,7 +50,7 @@ fn count_rockets(st: &mut State, me: i64) {
         let mut page = [0i64; 64];
         let n = Find::objects()
             .owned_by(House(me))
-            .where_prop(Prop::Type, Op::Eq, ty)
+            .of_type(TypeRef(ty))
             .page(&mut page, 0)
             .map_or(0, |r| r.0);
         charge(crate::exec::COST_FIND_PAGE + crate::exec::COST_FIND_ROW * n as i64);

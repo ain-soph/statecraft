@@ -300,6 +300,7 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
     let _ = s;
     let mut k = 0;
     while k < st.n {
+        if !crate::breaker::urgent(130_000) { return; }
         let mut m = st.medics[k];
         let Some(v) = unit(world, m.ifv).copied() else {
             k += 1;

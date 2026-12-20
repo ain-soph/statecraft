@@ -224,10 +224,13 @@ static mut PRE: Pre = Pre { map: Danger::EMPTY, seat: 0, epoch: 0, next: 0, comp
 /// Stamps enemy units `from..to` (and, with `last`, the defenses) on `d`;
 /// returns the blocks touched. The same order as a build in one go, so
 /// the saturating sums come out the same.
-fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last: bool) -> i64 {
+fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last: bool) -> Option<i64> {
     let p = sp();
     let mut touched = 0;
     for u in &world.enemy_units()[from..to] {
+        if !crate::breaker::admit(40_000) {
+            return None;
+        }
         if !u.armed || u.hits & HIT_GROUND == 0 {
             continue;
         }
@@ -238,9 +241,12 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
     }
     prof!("d.units");
     if !last {
-        return touched;
+        return Some(touched);
     }
     for b in world.enemy_buildings() {
+        if !crate::breaker::admit(40_000) {
+            return None;
+        }
         let ground = type_info(b.ty).hits & HIT_GROUND != 0;
         let Some(reach) = logic::ground_reach(b.defense, ground, kinds::kind(b.ty).reach(6)) else {
             continue;
@@ -249,7 +255,7 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
         let value = i64::from(b.cost) * i64::from(b.hp) / 100 * fire / 100;
         touched += d.add_defense(cx(b.cell), cy(b.cell), reach, value);
     }
-    touched
+    Some(touched)
 }
 
 /// The meter charge of one build (unchanged from the build in one go).
@@ -271,10 +277,18 @@ pub fn prebuild(world: &WorldView, s: usize, part: u8) {
         pre.seat = s + 1;
         pre.epoch = world.frame + 1;
         pre.complete = false;
-        pre.touched = stamp_enemies(&mut pre.map, world, 0, n / 2, false);
+        let Some(touched) = stamp_enemies(&mut pre.map, world, 0, n / 2, false) else {
+            pre.seat = 0;
+            return;
+        };
+        pre.touched = touched;
         pre.next = n / 2;
     } else if pre.seat == s + 1 && pre.epoch == world.frame + 1 && !pre.complete {
-        pre.touched += stamp_enemies(&mut pre.map, world, pre.next.min(n), n, true);
+        let Some(touched) = stamp_enemies(&mut pre.map, world, pre.next.min(n), n, true) else {
+            pre.seat = 0;
+            return;
+        };
+        pre.touched += touched;
         pre.complete = true;
     }
 }
@@ -290,13 +304,16 @@ pub fn danger(world: &WorldView, s: usize, frame: i32) -> &'static Danger {
     if fresh {
         return d;
     }
+    let pre = unsafe { &*(&raw const PRE) };
+    let ready = pre.complete && pre.seat == s + 1 && pre.epoch == world.frame + 1;
+    if crate::breaker::wait_for_page(crate::breaker::active(), ready) {
+        return d; // keep the timestamp of the last complete map
+    }
     unsafe {
         DANGER_FRAME = frame;
         DANGER_SEAT = s;
     }
-    // SAFETY: single-threaded scratch.
-    let pre = unsafe { &*(&raw const PRE) };
-    if pre.complete && pre.seat == s + 1 && pre.epoch == world.frame + 1 {
+    if ready {
         d.fixed.copy_from_slice(&pre.map.fixed);
         d.mobile.copy_from_slice(&pre.map.mobile);
         d.defs = pre.map.defs;
@@ -306,7 +323,7 @@ pub fn danger(world: &WorldView, s: usize, frame: i32) -> &'static Danger {
         return d;
     }
     d.clear();
-    let touched = stamp_enemies(d, world, 0, world.en_len, true);
+    let touched = stamp_enemies(d, world, 0, world.en_len, true).unwrap_or_default();
     charge(danger_charge(world, touched));
     d
 }
@@ -335,21 +352,39 @@ pub fn cell(p: (i64, i64)) -> i64 {
 /// Operations phase, after the skeleton's plan: the reserve's pass, then
 /// the sniper and push operations' claims and launch/abort decisions.
 pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame: i32) {
-    seed(s, ops, world, frame);
+    if crate::breaker::admit(120_000) {
+        seed(s, ops, world, frame);
+    }
     if sp().sq_on == 0 || world.home == 0 {
         return;
     }
     prof!("p6.seed");
-    reserve::observe_aborts(s, ops, world, frame);
-    crew::census(s, ops, world);
-    sniper::plan(s, ops, world, frame);
+    if crate::breaker::admit(120_000) {
+        reserve::observe_aborts(s, ops, world, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        crew::census(s, ops, world);
+    }
+    if crate::breaker::admit(120_000) {
+        sniper::plan(s, ops, world, frame);
+    }
     prof!("p6.sniper");
-    crew::plan(s, ops, world, frame);
-    push::plan(s, false, ops, world, frame);
-    push::plan(s, true, ops, world, frame);
+    if crate::breaker::admit(120_000) {
+        crew::plan(s, ops, world, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        push::plan(s, false, ops, world, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        push::plan(s, true, ops, world, frame);
+    }
     prof!("p6.push");
-    reserve::plan(s, ops, world, strat, frame);
-    air::plan(s, ops, world, frame);
+    if crate::breaker::admit(120_000) {
+        reserve::plan(s, ops, world, strat, frame);
+    }
+    if crate::breaker::admit(180_000) {
+        air::plan(s, ops, world, frame);
+    }
 }
 
 /// Operations phase, before the allocation: specialists the layer owns
@@ -369,12 +404,24 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, strat: &mut Strategy,
     if sp().sq_on == 0 || world.home == 0 {
         return;
     }
-    reserve::tactics(ops, world, strat, exec, frame);
-    sniper::tactics(s, ops, world, exec, frame);
-    crew::tactics(s, ops, world, exec, frame);
-    push::tactics(s, false, ops, world, exec, frame);
-    push::tactics(s, true, ops, world, exec, frame);
-    air::tactics(s, ops, world, exec, frame);
+    if crate::breaker::admit(120_000) {
+        reserve::tactics(ops, world, strat, exec, frame);
+    }
+    if crate::breaker::urgent(120_000) {
+        sniper::tactics(s, ops, world, exec, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        crew::tactics(s, ops, world, exec, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        push::tactics(s, false, ops, world, exec, frame);
+    }
+    if crate::breaker::admit(120_000) {
+        push::tactics(s, true, ops, world, exec, frame);
+    }
+    if crate::breaker::admit(180_000) {
+        air::tactics(s, ops, world, exec, frame);
+    }
 }
 
 /// The push lane (ground or naval) whose artillery `h` is.

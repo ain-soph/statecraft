@@ -50,6 +50,8 @@ struct Path {
     last_cmd: u8,
     looped: bool,
     planned: i32,
+    progress: crate::commit::Cursor,
+    ready: bool,
     sent: bool,
     /// First frame all live units stood at the last node (0: not yet).
     arrived: i32,
@@ -64,6 +66,8 @@ const PATH_EMPTY: Path = Path {
     last_cmd: 0,
     looped: false,
     planned: 0,
+    progress: crate::commit::Cursor::EMPTY,
+    ready: false,
     sent: false,
     arrived: 0,
 };
@@ -226,13 +230,14 @@ pub fn send_loop(key: u32, units: &[i64], nodes: &[i64], now: i32) -> bool {
 /// Forgets the path `key` (its units keep walking until ordered).
 #[allow(dead_code)]
 pub fn forget(key: u32) {
-    for p in seat().paths.iter_mut().filter(|p| p.key == key) {
+    for p in seat().paths.iter_mut().filter(|p| p.key == key && (p.sent || p.progress.next == 0)) {
         *p = PATH_EMPTY;
     }
 }
 
 fn plan(key: u32, units: &[i64], nodes: &[i64], last_cmd: u8, looped: bool, now: i32) -> bool {
     let st = seat();
+    if st.paths.iter().any(|p| !p.sent && p.progress.next != 0) { return false; }
     if units.is_empty() || nodes.is_empty() || key == 0 {
         return false;
     }
@@ -292,40 +297,45 @@ fn plan(key: u32, units: &[i64], nodes: &[i64], last_cmd: u8, looped: bool, now:
 
 /// Sends the paths planned this pass (after the pass's other orders, so a
 /// later move does not end them) and one `PlanCommit` for all of them.
-pub fn flush(s: usize, me: House, now: i32) {
+pub fn flush(s: usize, me: House, now: i32) -> bool {
     let st = seat_of(s);
     let mut any = false;
     for p in st.paths.iter_mut() {
         if p.key == 0 || p.sent {
             continue;
         }
-        p.sent = true;
+
+        any = true;
+        if p.ready { continue; }
         let mut units = [Techno(0); UNITS];
         for (k, &h) in p.units[..p.n as usize].iter().enumerate() {
             units[k] = Techno(h);
         }
         let units = &units[..p.n as usize];
-        for k in 0..p.k as usize {
+        for k in p.progress.next..p.k as usize {
             let cmd = if k + 1 == p.k as usize && !p.looped { i64::from(p.last_cmd) } else { 0 };
             let order = Order::new(Command::PlanWaypoint, p.nodes[k], cmd, units);
             charge(COST_ORDER + COST_STEP * units.len() as i64);
-            match me.order(&order) {
-                Ok(()) => st.stats.waypoints += 1,
-                Err(_) => st.stats.issue_refused += 1,
+            if !p.progress.take(crate::commit::send(me, &order).is_ok()) {
+                st.stats.issue_refused += 1;
+                return false;
             }
+            st.stats.waypoints += 1;
         }
         if p.looped {
             let order = Order::new(Command::PlanConnect, p.nodes[0], 0, units);
             charge(COST_ORDER);
-            if me.order(&order).is_err() {
+            if crate::commit::send(me, &order).is_err() {
                 st.stats.issue_refused += 1;
+                return false;
             }
             st.stats.loops += 1;
         }
+        p.ready = true;
         st.stats.paths += 1;
-        any = true;
         if st.stats.paths <= 24 {
-            let mut line = Line::new()
+            let mut line = Line::new();
+            line
                 .text("SC march path f=")
                 .num(i64::from(now))
                 .kv("key", i64::from(p.key))
@@ -335,18 +345,21 @@ pub fn flush(s: usize, me: House, now: i32) {
                 .kv("loop", i64::from(p.looped))
                 .text(" via");
             for &c in &p.nodes[..p.k as usize] {
-                line = line.text(" ").cell(c);
+                line.text(" ").cell(c);
             }
             line.log();
         }
     }
     if any {
         charge(COST_ORDER);
-        if me.order(&Order::new(Command::PlanCommit, 0, 0, &[])).is_err() {
+        if crate::commit::send(me, &Order::new(Command::PlanCommit, 0, 0, &[])).is_err() {
             st.stats.issue_refused += 1;
+            return false;
         }
+        for p in &mut st.paths { if p.ready { p.sent = true; } }
         st.stats.commits += 1;
     }
+    true
 }
 
 /// Marks the paths whose live units all stand at the last node (each
@@ -507,7 +520,8 @@ pub fn status(s: usize, frame: i32) {
     if st.paths == 0 && st.stalls == 0 && st.stragglers == 0 && st.waves == 0 && st.routes == 0 {
         return;
     }
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC march f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -534,7 +548,7 @@ pub fn status(s: usize, frame: i32) {
         .text(" why=");
     for (k, &n) in st.reasons.iter().enumerate() {
         if n > 0 {
-            line = line.num(k as i64).text(":").num(i64::from(n)).text(",");
+            line.num(k as i64).text(":").num(i64::from(n)).text(",");
         }
     }
     line.log();

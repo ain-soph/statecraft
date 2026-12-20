@@ -521,6 +521,9 @@ impl Ops {
         let p = p();
         let mut scan_left = 96;
         for e in self.roster[..self.len].iter_mut() {
+            if !crate::breaker::urgent(70_000) {
+                return;
+            }
             let u = &world.own[e.idx as usize];
             // ft/d-defense: a bunker's unit stays in it.
             if u.handle != e.handle || u.hp <= 0 || e.op == OP_POST {
@@ -594,12 +597,24 @@ impl Ops {
 
     /// One tactics pass for every operation.
     pub fn tactics(&mut self, world: &WorldView, strat: &mut Strategy, exec: &mut Exec, frame: i32) {
-        self.repairs(world, exec, frame);
-        main_attack::tactics(self, world, strat, exec, frame);
-        home_defense::tactics(self, world, strat, exec, frame, OP_HOME);
-        home_defense::tactics(self, world, strat, exec, frame, OP_EMERGENCY);
-        home_defense::tactics(self, world, strat, exec, frame, OP_FRONT);
-        harass::tactics(self, world, strat, exec, frame);
+        if crate::breaker::urgent(130_000) {
+            self.repairs(world, exec, frame);
+        }
+        if crate::breaker::urgent(200_000) {
+            main_attack::tactics(self, world, strat, exec, frame);
+        }
+        if crate::breaker::urgent(130_000) {
+            home_defense::tactics(self, world, strat, exec, frame, OP_HOME);
+        }
+        if crate::breaker::urgent(130_000) {
+            home_defense::tactics(self, world, strat, exec, frame, OP_EMERGENCY);
+        }
+        if crate::breaker::urgent(130_000) {
+            home_defense::tactics(self, world, strat, exec, frame, OP_FRONT);
+        }
+        if crate::breaker::admit(130_000) {
+            harass::tactics(self, world, strat, exec, frame);
+        }
     }
 
     /// p0/sc-port W1c: part `part` of the main attack's read-ahead target
@@ -610,10 +625,16 @@ impl Ops {
 
     /// One planning pass (targets, launches) for every operation.
     pub fn plan(&mut self, world: &WorldView, strat: &mut Strategy, frame: i32) {
-        main_attack::plan(self, world, strat, frame);
+        if crate::breaker::admit(200_000) {
+            main_attack::plan(self, world, strat, frame);
+        }
         prof!("p6.main");
-        home_defense::plan(self, world, strat, frame);
+        if crate::breaker::admit(130_000) {
+            home_defense::plan(self, world, strat, frame);
+        }
         prof!("p6.home");
-        harass::plan(self, world, strat, frame);
+        if crate::breaker::admit(130_000) {
+            harass::plan(self, world, strat, frame);
+        }
     }
 }

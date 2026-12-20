@@ -141,7 +141,7 @@ pub fn on_deploy_refused(s: usize, prod: &Prod, mcv: i64, reason: i64, frame: i3
 fn order(me: House, o: &Order) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    me.order(o).is_ok()
+    crate::commit::send(me, o).is_ok()
 }
 
 /// `[type, progress, ready]` of factory property set `p`.
@@ -353,9 +353,10 @@ pub fn plan(s: usize, prod: &mut Prod, ops: &mut Ops, world: &WorldView, frame: 
                     t.cand_n = site_cands(world, u.cell, i64::from(u.zone), &mut out);
                     t.cands = out;
                     t.cand_i = 0;
-                    let mut l = Line::new().text("SC fwdbase cands f=").num(i64::from(frame)).kv("n", t.cand_n as i64).kv("zone", i64::from(u.zone)).text(" en_base=").cell(enemy_base(world, u.cell)).text(" :");
+                    let mut l = Line::new();
+                    l.text("SC fwdbase cands f=").num(i64::from(frame)).kv("n", t.cand_n as i64).kv("zone", i64::from(u.zone)).text(" en_base=").cell(enemy_base(world, u.cell)).text(" :");
                     for &q in &out[..t.cand_n.min(12)] {
-                        l = l.text(" ").cell(q);
+                        l.text(" ").cell(q);
                     }
                     l.log();
                     return;

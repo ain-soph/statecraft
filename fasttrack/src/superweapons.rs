@@ -544,15 +544,18 @@ fn check_result(s: usize, world: &WorldView, frame: i32) {
         .kv("warped_alive", alive as i64)
         .log();
     // The warped units now (type, cell, health).
-    let mut line = Line::new().text("SC sw warped f=").num(i64::from(frame)).kv("seat", s as i64);
+    let mut line = Line::new();
+    line.text("SC sw warped f=").num(i64::from(frame)).kv("seat", s as i64);
     let mut nb = [0u8; 32];
     for &h in &c.warped[..c.warped_n] {
         match world.enemy_units().iter().find(|u| u.handle == h) {
             Some(u) => {
                 let name = name_of(NameKind::TechnoType, TypeRef(u.ty).id(), &mut nb).unwrap_or("?");
-                line = line.text(" ").text(name).text("@").cell(u.cell).text(":").num(i64::from(u.hp));
+                line.text(" ").text(name).text("@").cell(u.cell).text(":").num(i64::from(u.hp));
             }
-            None => line = line.text(" dead"),
+            None => {
+                line.text(" dead");
+            }
         }
     }
     if c.warped_n > 0 {
@@ -560,7 +563,8 @@ fn check_result(s: usize, world: &WorldView, frame: i32) {
     }
     // The destroyed buildings: type, distance, health before, strength,
     // armor (to check the blast model).
-    let mut line = Line::new().text("SC sw destroyed f=").num(i64::from(frame)).kv("seat", s as i64);
+    let mut line = Line::new();
+    line.text("SC sw destroyed f=").num(i64::from(frame)).kv("seat", s as i64);
     let mut any = false;
     // cap1: each building's estimated blast damage (`/est`) against the
     // health it lost by the think the blast was seen (`/lost`; a destroyed
@@ -571,7 +575,7 @@ fn check_result(s: usize, world: &WorldView, frame: i32) {
         any |= now.is_none();
         let bd = body(ty);
         let name = name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("?");
-        line = line.text(if now.is_none() { " X" } else { " " }).text(name).text(":").num(i64::from(now.unwrap_or(0))).text(":d").num(i64::from(d)).text("/hp").num(i64::from(hp)).text("/s").num(i64::from(bd.strength)).text("/a").num(i64::from(bd.armor));
+        line.text(if now.is_none() { " X" } else { " " }).text(name).text(":").num(i64::from(now.unwrap_or(0))).text(":d").num(i64::from(d)).text("/hp").num(i64::from(hp)).text("/s").num(i64::from(bd.strength)).text("/a").num(i64::from(bd.armor));
         let lost = i64::from(bd.strength) * (i64::from(hp) - i64::from(hit_hp[i])) / 100;
         if blast {
             Line::new()
@@ -875,13 +879,18 @@ pub fn think(s: usize, me: i64, world: &WorldView, ops: &Ops, frame: i32, full: 
     think_in(s, me, world, ops, frame, full);
     let used = left - vera20k_sdk::budget_left();
     if used > THINK_OPS / 2 && !cfg!(feature = "play") {
-        let mut line = Line::new().text("SC sw ops f=").num(i64::from(frame)).kv("seat", s as i64).kv("used", i64::from(used)).text(" stages=");
+        let mut line = Line::new();
+        line.text("SC sw ops f=").num(i64::from(frame)).kv("seat", s as i64).kv("used", i64::from(used)).text(" stages=");
         let mut last = left;
         // SAFETY: single-threaded module.
         let (stamps, n) = unsafe { (*(&raw const STAMPS), NSTAMP) };
         for &(tag, at) in &stamps[..n] {
-            line = if usize::from(tag) < KINDS { line.text(KIND_NAMES[usize::from(tag)]) } else { line.text("s").num(i64::from(tag)) };
-            line = line.text(":").num(i64::from(last - at)).text(",");
+            if usize::from(tag) < KINDS {
+                line.text(KIND_NAMES[usize::from(tag)]);
+            } else {
+                line.text("s").num(i64::from(tag));
+            }
+            line.text(":").num(i64::from(last - at)).text(",");
             last = at;
         }
         line.log();
@@ -994,16 +1003,17 @@ fn status(s: usize, st: &SwSeat, ready: &[i64; KINDS], frame: i32) {
     if cfg!(feature = "play") || frame % 1800 >= 30 {
         return;
     }
-    let mut line = Line::new().text("SC sw st f=").num(i64::from(frame)).kv("seat", s as i64).text(" ready=");
+    let mut line = Line::new();
+    line.text("SC sw st f=").num(i64::from(frame)).kv("seat", s as i64).text(" ready=");
     for k in 1..KINDS {
         if ready[k] != 0 {
-            line = line.text(KIND_NAMES[k]).text(",");
+            line.text(KIND_NAMES[k]).text(",");
         }
     }
-    line = line.text(" fired=");
+    line.text(" fired=");
     for k in 1..KINDS {
         if st.fired[k] > 0 {
-            line = line.text(KIND_NAMES[k]).text(":").num(i64::from(st.fired[k])).text("/").num(i64::from(st.launched[k])).text(",");
+            line.text(KIND_NAMES[k]).text(":").num(i64::from(st.fired[k])).text("/").num(i64::from(st.launched[k])).text(",");
         }
     }
     line.kv("gathers", i64::from(st.gathers)).kv("gather_fail", i64::from(st.gathers_failed)).log();
@@ -1013,7 +1023,7 @@ fn status(s: usize, st: &SwSeat, ready: &[i64; KINDS], frame: i32) {
 fn launch(s: usize, me: i64, kind: u8, ty: i64, cell: i64, score: i64, why: &str, frame: i32) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    let ok = House(me).order(&Order::launch_super_weapon(TypeRef(ty), Cell(cell))).is_ok();
+    let ok = crate::commit::send(House(me), &Order::launch_super_weapon(TypeRef(ty), Cell(cell))).is_ok();
     let st = seat(s);
     if ok {
         st.fired[kind as usize] += 1;
@@ -1181,12 +1191,12 @@ fn blast_score(st: &SwSeat, world: &WorldView, pts: &[Pt], c: i64, t: &SwType, p
 /// Allied objects a shot at `c` would reach (their cost): a penalty read
 /// for the chosen cell only.
 fn ally_cost_near(me: i64, c: i64, reach_leptons: i64) -> i64 {
-    let mut find = Find::objects()
+    let scoped = || Find::objects()
         .near(Cell(c), reach_leptons.clamp(256, 12 * 256) as i32)
         .seen_by(House(me))
         .where_prop(Prop::Relation, Op::Eq, Relation::Ally as i64);
     let mut page = [0i64; 32];
-    let Ok((n, _)) = find.page(&mut page, 0) else { return 0 };
+    let Some(n) = crate::util::nearby(scoped, &mut page) else { return 1_000_000_000 };
     charge(COST_FIND_PAGE + (COST_FIND_ROW + COST_GET) * n as i64);
     page[..n].iter().map(|&h| i64::from(type_info(get(Techno(h), Prop::Type).unwrap_or(0)).cost)).sum()
 }
@@ -1525,7 +1535,7 @@ fn send_to_block(me: i64, world: &WorldView, g: &Gather) -> i64 {
         let cell = cell_at(cx(g.center) + BLOCK[best.1].0, cy(g.center) + BLOCK[best.1].1);
         charge(COST_ORDER);
         crate::exec::meter().orders += 1;
-        if House(me).order(&Order::new(Command::Move, cell, 0, &[Techno(h)])).is_ok() {
+        if crate::commit::send(House(me), &Order::new(Command::Move, cell, 0, &[Techno(h)])).is_ok() {
             sent += 1;
         }
     }
@@ -1706,14 +1716,14 @@ fn chrono_fire(s: usize, me: i64, ty: i64, src: i64, dest: i64, score: i64, why:
 
 /// Whether one of our or our allies' objects stands within `r` cells.
 fn own_or_ally_near(me: i64, c: i64, r: i64) -> bool {
-    let mut find = Find::objects()
+    let scoped = || Find::objects()
         .near(Cell(c), (r * 256 + 128) as i32)
         .seen_by(House(me))
         .where_prop(Prop::Relation, Op::Le, Relation::Ally as i64)
         .where_prop(Prop::Category, Op::Ne, Category::Building as i64);
     let mut page = [0i64; 4];
     charge(COST_FIND_PAGE);
-    matches!(find.page(&mut page, 0), Ok((n, _)) if n > 0)
+    crate::util::nearby(scoped, &mut page).is_none_or(|n| n > 0)
 }
 
 fn is_water(c: i64) -> bool {

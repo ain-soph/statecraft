@@ -387,7 +387,8 @@ fn raw_line(v: &mut Viewer, h: i64, ty: i64, frame: i32) {
     charge(COST_GET);
     let mut nb = [0u8; 32];
     let mut db = [0u8; 32];
-    let l = Line::new().text("SC disg raw f=").num(i64::from(frame)).kv("h", h).text(" type=").text(name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("?")).text(" disguise=");
+    let mut l = Line::new();
+    l.text("SC disg raw f=").num(i64::from(frame)).kv("h", h).text(" type=").text(name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut nb).unwrap_or("?")).text(" disguise=");
     match get(Techno(h), Prop::DisguiseType) {
         Ok(0) => l.text("none"),
         Ok(t) => l.text(name_of(NameKind::TechnoType, TypeRef(t).id(), &mut db).unwrap_or("?")),

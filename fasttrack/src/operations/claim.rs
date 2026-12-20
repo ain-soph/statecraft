@@ -207,11 +207,12 @@ pub fn log(frame: i32) {
         return;
     }
     let s = snap();
-    let mut l = crate::util::Line::new().text("SC claim f=").num(i64::from(frame));
+    let mut l = crate::util::Line::new();
+    l.text("SC claim f=").num(i64::from(frame));
     for (p, name) in PASS_NAMES.iter().enumerate() {
-        l = l.text(" ").text(name).text("=");
+        l.text(" ").text(name).text("=");
         for (c, cname) in CLASS_NAMES.iter().enumerate() {
-            l = l.text(if c == 0 { "" } else { "," }).text(cname).text(":").num(s.allowed[p][c]).text("/").num(s.blocked[p][c]);
+            l.text(if c == 0 { "" } else { "," }).text(cname).text(":").num(s.allowed[p][c]).text("/").num(s.blocked[p][c]);
         }
     }
     l.log();

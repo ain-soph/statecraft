@@ -478,12 +478,24 @@ const KIROV_CLOSE: i64 = 2;
 /// C-17 clean-up on free units only.
 pub fn tactics(world: &WorldView, exec: &mut Exec, frame: i32, ops: &crate::operations::Ops) {
     claim::note(ops);
-    anti_air(world, exec, frame);
-    ungarrison(world, exec, frame);
-    mirage(world, exec, frame);
-    chrono(world, exec, frame);
-    crush(world, exec, frame);
-    cleanup(world, exec, frame);
+    if crate::breaker::urgent(100_000) {
+        anti_air(world, exec, frame);
+    }
+    if crate::breaker::urgent(100_000) {
+        ungarrison(world, exec, frame);
+    }
+    if crate::breaker::urgent(100_000) {
+        mirage(world, exec, frame);
+    }
+    if crate::breaker::urgent(100_000) {
+        chrono(world, exec, frame);
+    }
+    if crate::breaker::urgent(100_000) {
+        crush(world, exec, frame);
+    }
+    if crate::breaker::admit(100_000) {
+        cleanup(world, exec, frame);
+    }
 }
 
 /// C-06/C-07: every own unit that hits air (flak tracks, IFVs, rocketeers,
@@ -506,7 +518,10 @@ fn anti_air(world: &WorldView, exec: &mut Exec, frame: i32) {
     if n == 0 {
         return;
     }
-    for u in world.own_units() {
+    for (i, u) in world.own_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(70_000) {
+            return;
+        }
         // Combat units only: `support` is unarmed, harvesters (the war miner
         // is armed and hits air and ground) and the MCV. Since
         // `logic::type_hits` an unarmed unit's `hits` is 0, so the hits
@@ -590,6 +605,9 @@ fn ungarrison(world: &WorldView, exec: &mut Exec, frame: i32) {
             continue;
         }
         for u in world.own_units() {
+            if !crate::breaker::urgent(70_000) {
+                return;
+            }
             // Combat units only (`support`: see the anti-air pass).
             if !near(u) || u.support || !claim::may_unit(u, claim::REFLEX) {
                 continue;
@@ -630,34 +648,81 @@ const MIRAGE_HOLD: i32 = 150;
 /// in weapon reach gets an explicit Attack (no AttackMove chase). The
 /// Prism tanks' stand-off fire is the push lane's (`squad/push.rs`).
 fn mirage(world: &WorldView, exec: &mut Exec, frame: i32) {
+    if !world.own_units().iter().any(|u| is(u.ty, T_MGTK)) { return; }
+    // Reverse chains and explicit roster indices preserve the original tie order.
+    use crate::util::{cx, cy};
+    let bin = |v: i64| (v >> 4).clamp(0, 31) as usize;
+    let mut first = [usize::MAX; 1024];
+    let mut next = [0; crate::perception::MAX_EN];
+    for (i, e) in world.enemy_units().iter().enumerate().rev() {
+        if e.hp <= 0 { continue; }
+        let k = bin(cx(e.cell)) + 32 * bin(cy(e.cell));
+        next[i] = first[k];
+        first[k] = i;
+    }
+    let mut buildings = [usize::MAX; 1024];
+    let mut links = [0; crate::perception::MAX_EN_BLD];
+    for (i, b) in world.enemy_buildings().iter().enumerate().rev() {
+        if b.defense {
+            let k = bin(cx(b.cell)) + 32 * bin(cy(b.cell));
+            links[i] = buildings[k];
+            buildings[k] = i;
+        }
+    }
+    let mut sensors = [0; crate::perception::MAX_EN_BLD];
+    let mut n = 0;
+    for b in world.enemy_buildings().iter().filter(|b| is(b.ty, T_NAPSIS)) {
+        sensors[n] = b.cell;
+        n += 1;
+    }
     let mut any = false;
-    for u in world.own_units() {
+    for (i, u) in world.own_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(70_000) {
+            return;
+        }
         if u.hp <= 0 || u.carried || !is(u.ty, T_MGTK) || !claim::may_unit(u, claim::REFLEX) {
             continue;
         }
         any = true;
         let c = counters();
-        let sensor = world
-            .enemy_buildings()
-            .iter()
-            .filter(|b| is(b.ty, T_NAPSIS) && dist2(b.cell, u.cell) <= SENSOR_CELLS * SENSOR_CELLS)
-            .min_by_key(|b| dist2(b.cell, u.cell));
-        if let Some(b) = sensor {
-            c.mirage_sensor += 1;
-            let d = dist2(b.cell, u.cell).isqrt();
-            exec.issue(u.handle, Command::Move, away(u.cell, b.cell, SENSOR_CELLS + 2 - d), frame, true);
-            exec.hold(u.handle, frame + MIRAGE_HOLD);
-            continue;
+        if let Some(&cell) = sensors[..n].iter().min_by_key(|&&cell| dist2(cell, u.cell)) {
+            let d2 = dist2(cell, u.cell);
+            if d2 <= SENSOR_CELLS * SENSOR_CELLS {
+                c.mirage_sensor += 1;
+                exec.issue(u.handle, Command::Move, away(u.cell, cell, SENSOR_CELLS + 2 - d2.isqrt()), frame, true);
+                exec.hold(u.handle, frame + MIRAGE_HOLD);
+                continue;
+            }
+            if d2 <= (SENSOR_CELLS + 3) * (SENSOR_CELLS + 3) {
+                exec.hold(u.handle, frame + MIRAGE_HOLD);
+            }
         }
-        // Parked just outside a circle: stay parked (keep the hold).
-        if world.enemy_buildings().iter().any(|b| is(b.ty, T_NAPSIS) && dist2(b.cell, u.cell) <= (SENSOR_CELLS + 3) * (SENSOR_CELLS + 3)) {
-            exec.hold(u.handle, frame + MIRAGE_HOLD);
+        let r = i64::from(stats(u.ty).range10.max(50) / 10);
+        let span = r.max(INFANTRY_CELLS);
+        let (x, y) = (cx(u.cell), cy(u.cell));
+        let mut defense = usize::MAX;
+        let mut inf = usize::MAX;
+        let mut best = (i32::MAX, usize::MAX);
+        for by in bin(y - span)..=bin(y + span) {
+            for bx in bin(x - span)..=bin(x + span) {
+                let mut j = buildings[by * 32 + bx];
+                while j < defense {
+                    if dist2(world.en_bld[j].cell, u.cell) <= r * r { defense = j; break; }
+                    j = links[j];
+                }
+                let mut k = first[by * 32 + bx];
+                while k != usize::MAX {
+                    let e = &world.en[k];
+                    let d = dist2(e.cell, u.cell);
+                    if e.category == Category::Infantry as i8 && d <= INFANTRY_CELLS * INFANTRY_CELLS {
+                        inf = inf.min(k);
+                    }
+                    if !e.air && d <= r * r { best = best.min((e.hp, k)); }
+                    k = next[k];
+                }
+            }
         }
-        let inf = world
-            .enemy_units()
-            .iter()
-            .find(|e| e.category == Category::Infantry as i8 && e.hp > 0 && dist2(e.cell, u.cell) <= INFANTRY_CELLS * INFANTRY_CELLS);
-        if let Some(e) = inf {
+        if let Some(e) = world.enemy_units().get(inf) {
             c.mirage_inf += 1;
             exec.issue(u.handle, Command::Move, away(u.cell, e.cell, 3), frame, true);
             exec.hold(u.handle, frame + MIRAGE_HOLD);
@@ -666,14 +731,8 @@ fn mirage(world: &WorldView, exec: &mut Exec, frame: i32) {
         if u.mission == Mission::Attack as i8 {
             continue;
         }
-        let r = i64::from(stats(u.ty).range10.max(50) / 10);
-        let target = world
-            .enemy_units()
-            .iter()
-            .filter(|e| !e.air && e.hp > 0 && dist2(e.cell, u.cell) <= r * r)
-            .min_by_key(|e| e.hp)
-            .map(|e| e.handle)
-            .or_else(|| world.enemy_buildings().iter().filter(|b| b.defense && dist2(b.cell, u.cell) <= r * r).map(|b| b.handle).next());
+        let target = world.enemy_units().get(best.1).map(|e| e.handle)
+            .or_else(|| world.enemy_buildings().get(defense).map(|b| b.handle));
         if let Some(t) = target {
             c.mirage_fire += 1;
             exec.issue(u.handle, Command::Attack, t, frame, false);
@@ -696,7 +755,10 @@ const ERASE_MAX: i64 = 450;
 /// never a tank bunker (its tank is not erased, H10), nothing that takes
 /// more than `ERASE_MAX` frames. (Into IFVs: `exec` drops the Enter.)
 fn chrono(world: &WorldView, exec: &mut Exec, frame: i32) {
-    for u in world.own_units() {
+    for (i, u) in world.own_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(70_000) {
+            return;
+        }
         if u.hp <= 0 || u.carried || !is(u.ty, T_CLEG) || !claim::may_unit(u, claim::REFLEX) {
             continue;
         }
@@ -750,16 +812,27 @@ const CRUSH_CELLS: i64 = 2;
 const CRUSH_SAFE: i64 = 5;
 
 fn crush(world: &WorldView, exec: &mut Exec, frame: i32) {
-    let mut any_inf = false;
-    for e in world.enemy_units() {
-        any_inf |= e.category == Category::Infantry as i8;
+    // Preserve the first 24 eligible vehicles and handle order. Only
+    // check covering vehicles when there is actually infantry in reach.
+    use crate::util::{cx, cy};
+    let bin = |v: i64| (v >> 3).clamp(0, 63) as usize;
+    let mut first = [usize::MAX; 4096];
+    let mut next = [0; crate::perception::MAX_EN];
+    let mut any = false;
+    for (i, e) in world.enemy_units().iter().enumerate() {
+        if e.category == Category::Infantry as i8 && e.hp > 0 {
+            let k = bin(cx(e.cell)) + 64 * bin(cy(e.cell));
+            next[i] = first[k];
+            first[k] = i;
+            any = true;
+        }
     }
-    if !any_inf {
-        return;
-    }
-    // At most 24 crushers a pass (own x enemy scan, the frame budget).
+    if !any { return; }
     let mut left = 24;
-    for u in world.own_units() {
+    for (i, u) in world.own_units().iter().enumerate() {
+        if i % 8 == 0 && !crate::breaker::urgent(70_000) {
+            return;
+        }
         // Combat vehicles only: the MCV and harvesters crush too (`support`:
         // see the anti-air pass).
         if u.hp <= 0 || u.carried || u.air || u.category != Category::Vehicle as i8 || u.support || !stats(u.ty).crusher || !claim::may_unit(u, claim::REFLEX) {
@@ -769,19 +842,24 @@ fn crush(world: &WorldView, exec: &mut Exec, frame: i32) {
             break;
         }
         left -= 1;
-        let mut inf = (CRUSH_CELLS * CRUSH_CELLS + 1, 0i64);
-        let mut threat = false;
-        for e in world.enemy_units() {
-            let d = dist2(e.cell, u.cell);
-            if e.category == Category::Infantry as i8 && e.hp > 0 && d < inf.0 {
-                inf = (d, e.cell);
-            } else if e.category == Category::Vehicle as i8 && e.armed && d <= CRUSH_SAFE * CRUSH_SAFE {
-                threat = true;
+        let mut best = (CRUSH_CELLS * CRUSH_CELLS + 1, usize::MAX);
+        let (x, y) = (cx(u.cell), cy(u.cell));
+        for by in bin(y - CRUSH_CELLS)..=bin(y + CRUSH_CELLS) {
+            for bx in bin(x - CRUSH_CELLS)..=bin(x + CRUSH_CELLS) {
+                let mut k = first[by * 64 + bx];
+                while k != usize::MAX {
+                    best = best.min((dist2(world.en[k].cell, u.cell), k));
+                    k = next[k];
+                }
             }
         }
-        if inf.1 != 0 && !threat {
+        if best.0 > CRUSH_CELLS * CRUSH_CELLS { continue; }
+        let cell = world.en[best.1].cell;
+        if cell != 0 && !world.enemy_units().iter().any(|e| {
+            e.category == Category::Vehicle as i8 && e.armed && dist2(e.cell, u.cell) <= CRUSH_SAFE * CRUSH_SAFE
+        }) {
             counters().crush_orders += 1;
-            exec.issue(u.handle, Command::Move, inf.1, frame, false);
+            exec.issue(u.handle, Command::Move, cell, frame, false);
         }
     }
     charge(COST_STEP * ((24 - left) * world.en_len) as i64);

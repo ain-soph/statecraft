@@ -140,7 +140,7 @@ fn factory(me: House, kind: usize) -> [i64; 4] {
 fn order(me: House, o: &Order) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    me.order(o).is_ok()
+    crate::commit::send(me, o).is_ok()
 }
 
 fn names(ty: i64, buf: &mut [u8; 32]) -> &str {
@@ -294,8 +294,7 @@ pub fn tactics(prod: &mut Prod, world: &WorldView, frame: i32) {
             .min_by_key(|b| dist2(b.cell, st.cap_cell));
         if let Some(b) = near {
             st.fac = b.handle;
-            let fac = [Techno(b.handle)];
-            let primary = order(me, &Order::new(Command::TogglePrimaryFactory, 0, 0, &fac));
+            let primary = prod.ensure_primary(me, b.handle).unwrap_or(true);
             st.nbefore = 0;
             for u in world.own_units().iter().filter(|u| u.ty == st.unit_ty) {
                 if st.nbefore < st.units_before.len() {

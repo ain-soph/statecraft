@@ -81,7 +81,9 @@ fn line(s: usize, what: &str, frame: i32) -> Option<Line> {
         return None;
     }
     h.logs += 1;
-    Some(Line::new().text("SC spend ").text(what).text(" f=").num(i64::from(frame)).kv("seat", s as i64))
+    let mut l = Line::new();
+    l.text("SC spend ").text(what).text(" f=").num(i64::from(frame)).kv("seat", s as i64);
+    Some(l)
 }
 
 /// Once per production think, after the factories are read: hold, pause,
@@ -107,7 +109,7 @@ pub fn step(prod: &Prod, me: House, s: usize, frame: i32) {
             h.since = frame;
             h.yard = yard;
             h.holds += 1;
-            if let Some(l) = line(s, "hold", frame) {
+            if let Some(mut l) = line(s, "hold", frame) {
                 l.kv("yard", yard).kv("hp", pct).kv("money", prod.money).kv("reserve", reserve).log();
             }
         }
@@ -124,7 +126,7 @@ pub fn step(prod: &Prod, me: House, s: usize, frame: i32) {
         if let Some(why) = why {
             h.on = false;
             h.held_frames += i64::from(frame - h.since);
-            if let Some(l) = line(s, "release", frame) {
+            if let Some(mut l) = line(s, "release", frame) {
                 l.text(" why=").text(why).kv("held", i64::from(frame - h.since)).kv("money", prod.money).log();
             }
         }
@@ -139,10 +141,10 @@ pub fn step(prod: &Prod, me: House, s: usize, frame: i32) {
             }
             charge(COST_ORDER);
             crate::exec::meter().orders += 1;
-            if me.order(&Order::new(Command::SuspendProduction, 0, ty, &[])).is_ok() {
+            if crate::commit::send(me, &Order::new(Command::SuspendProduction, 0, ty, &[])).is_ok() {
                 h.paused[ki] = ty;
                 h.pauses += 1;
-                if let Some(l) = line(s, "pause", frame) {
+                if let Some(mut l) = line(s, "pause", frame) {
                     l.kv("kind", i64::from(k)).kv("type", ty).kv("progress", prod.fq[ki][1]).log();
                 }
             }
@@ -156,12 +158,12 @@ pub fn step(prod: &Prod, me: House, s: usize, frame: i32) {
         if ty == 0 {
             continue;
         }
-        hold(s).paused[ki] = 0;
         charge(COST_ORDER);
         crate::exec::meter().orders += 1;
-        if me.order(&Order::queue_production(TypeRef(ty))).is_ok() {
+        if crate::commit::send(me, &Order::queue_production(TypeRef(ty))).is_ok() {
+            hold(s).paused[ki] = 0;
             hold(s).resumes += 1;
-            if let Some(l) = line(s, "resume", frame) {
+            if let Some(mut l) = line(s, "resume", frame) {
                 l.kv("kind", i64::from(k)).kv("type", ty).log();
             }
         }

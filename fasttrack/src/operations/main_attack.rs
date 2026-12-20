@@ -252,6 +252,11 @@ fn target_cands(world: &WorldView, from: i64, ours: i64, need: i64, within: i64,
     // model (then the grid they came from is this one too).
     let pre = ahead();
     let ahead = pre.done == pre.parts && pre.parts > 0 && pre.epoch == world.frame + 1 && pre.from == from && pre.slowest == slowest && pre.kspeed == world.kspeed;
+    // Only the idle search has a producer. A chained attack searches
+    // around its current position, independently of the home page.
+    if within == 0 && crate::breaker::wait_for_page(crate::breaker::active(), ahead) {
+        return Top { n: 0, c: [TCAND0; TOP_K] };
+    }
     if ahead {
         // As `fill_grid` charges.
         charge(COST_STEP * (GW * GW / 4 + world.en_len + world.en_bld_len) as i64);
@@ -263,6 +268,9 @@ fn target_cands(world: &WorldView, from: i64, ours: i64, need: i64, within: i64,
     let mut top = Top { n: 0, c: [TCAND0; TOP_K] };
     let n = world.en_bld_len;
     for (k, b) in world.enemy_buildings().iter().enumerate() {
+        if !ahead && !crate::breaker::admit(50_000) {
+            return Top { n: 0, c: [TCAND0; TOP_K] };
+        }
         let d = dist(from, b.cell);
         if (within > 0 && d > within) || skip.blocked(b.handle, frame) {
             continue;
@@ -491,14 +499,14 @@ fn ahead() -> &'static mut Ahead {
 
 /// W1c: part `part` of `parts` of the at-home target search's strengths for
 /// this perception pass (`Ahead`); nothing when the main attack is not
-/// idle at home with units (its think then searches no such target).
+/// idle at home. Phase 6 can allocate the first units after both pages.
 pub fn prepare(ops: &Ops, world: &WorldView, part: u8, parts: u8) {
     let a = ahead();
     let op = &ops.ops[OP_ATTACK as usize];
     let sq = &op.squad;
     if part == 0 {
         a.parts = 0;
-        if sq.mode != M_IDLE || op.owned_units <= 0 {
+        if sq.mode != M_IDLE {
             return;
         }
         fill_grid_ahead(world);
@@ -511,6 +519,9 @@ pub fn prepare(ops: &Ops, world: &WorldView, part: u8, parts: u8) {
     let n = world.en_bld_len;
     let (k0, k1) = (n * usize::from(part) / usize::from(parts), n * usize::from(part + 1) / usize::from(parts));
     for k in k0..k1 {
+        if !crate::breaker::admit(40_000) {
+            return; // done never advances for an incomplete part
+        }
         let b = &world.en_bld[k];
         let window = world.travel_frames(dist(a.from, b.cell), a.slowest) + reinforce;
         a.strength[k] = strength_ahead(b.cell, window, a.kspeed);
@@ -940,7 +951,8 @@ fn rally_candidates(world: &WorldView, rally: i64, stage: i64, goal: i64, launch
         (eu + ed, world.own_value_near(cell, r, w))
     };
     let (e_cur, o_cur) = at(rally);
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC rally cand f=")
         .num(i64::from(frame))
         .kv("me", world.me)
@@ -953,7 +965,7 @@ fn rally_candidates(world: &WorldView, rally: i64, stage: i64, goal: i64, launch
     for pm in RALLY_PM {
         let cell = toward(world.home, toward_cell, span * pm / 1000);
         let (e, o) = at(cell);
-        line = line.kv("e", pm).text(":").num(e).text("/").num(o);
+        line.kv("e", pm).text(":").num(e).text("/").num(o);
     }
     crate::exec::charge(crate::exec::COST_STEP * 5 * (world.en_len + world.own_len) as i64);
     line.log();

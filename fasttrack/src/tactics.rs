@@ -316,7 +316,8 @@ fn route_for(sq: &mut Squad, world: &WorldView, frame: i32) -> bool {
     let st = march::stats();
     st.routes += 1;
     if st.routes <= 16 {
-        let mut line = Line::new()
+        let mut line = Line::new();
+        line
             .text("SC march route f=")
             .num(i64::from(frame))
             .kv("key", i64::from(march_key(sq)))
@@ -327,7 +328,7 @@ fn route_for(sq: &mut Squad, world: &WorldView, frame: i32) -> bool {
             .kv("passes", i64::from(r.passes))
             .text(" via");
         for &c in &r.nodes[..r.k] {
-            line = line.text(" ").cell(c);
+            line.text(" ").cell(c);
         }
         line.log();
     }
@@ -413,6 +414,9 @@ fn leash_leg(world: &WorldView, members: &[u16], exec: &mut Exec, a: i64, b: i64
     let mut n = 0;
     let (mut total, mut near) = (0i64, 0i64);
     for (k, &i) in members.iter().enumerate() {
+        if !crate::breaker::urgent(75_000) {
+            return false;
+        }
         let Some(u) = live(world, i) else { continue };
         if u.air || march::on_path(u.handle, frame) || n == prog.len() {
             continue;
@@ -466,9 +470,10 @@ fn leash_leg(world: &WorldView, members: &[u16], exec: &mut Exec, a: i64, b: i64
     charge(COST_STEP * 8 * n as i64);
     if frame % 300 < 15 && st.layer_logs < 24 {
         st.layer_logs += 1;
-        let mut line = Line::new().text("SC march layers f=").num(i64::from(frame)).kv("anchor", anchor).kv("vanguard", vanguard).text(" behind(n)=");
+        let mut line = Line::new();
+        line.text("SC march layers f=").num(i64::from(frame)).kv("anchor", anchor).kv("vanguard", vanguard).text(" behind(n)=");
         for (l, &(sum, cnt)) in behind.iter().enumerate() {
-            line = line.text(["screen", "main", "rear", "trans"][l]).text(":").num(if cnt > 0 { sum / cnt } else { -1 }).text("(").num(cnt).text(") ");
+            line.text(["screen", "main", "rear", "trans"][l]).text(":").num(if cnt > 0 { sum / cnt } else { -1 }).text("(").num(cnt).text(") ");
         }
         line.log();
     }
@@ -712,13 +717,13 @@ pub fn fight(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Exec
     let committed = frame < sq.commit_until;
     // FASTTRACK D6: the model's correction of the rule, when it has one.
     let (eval, adj, score) = crate::model::fight(sq, rule, units, defenses, committed, frame);
-    let retreat = if adj.is_some() { score < 0 } else { sq.ratio < rule.rout_pct || (!committed && sq.ratio < rule.retreat_pct) };
+    let retreat = eval.forced.unwrap_or(if adj.is_some() { score < 0 } else { sq.ratio < rule.retreat_pct });
     // FASTTRACK D1; M2 S0: the log build explores at the logged points.
     let retreat = crate::engage_log::fight(sq, rule, units, defenses, &eval, adj, score, retreat, frame);
     if retreat {
         return Fight::Retreat;
     }
-    let armed_near = if crate::exec::has_room(30_000) {
+    let armed_near = if crate::breaker::urgent(30_000) {
         focus_fire(world, members, exec, at, frame, rule.building)
     } else {
         units > 0
@@ -753,6 +758,9 @@ pub fn fight(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Exec
         crate::squad::target::counters().yard_cell = yard_cell;
     }
     for &i in members {
+        if !crate::breaker::urgent(75_000) {
+            return Fight::Hold;
+        }
         let Some(u) = live(world, i) else { continue };
         if u.air {
             if sq.target != 0 && hits(u, false) {
@@ -835,6 +843,9 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
     }
     // Damage already on its way: members attacking a candidate.
     for &i in members {
+        if !crate::breaker::urgent(95_000) {
+            return armed;
+        }
         let Some(u) = live(world, i) else { continue };
         if u.mission != Mission::Attack as i8 {
             continue;
@@ -848,6 +859,9 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
     }
     let f2 = i64::from(p.focus_radius * p.focus_radius);
     for &i in members {
+        if !crate::breaker::urgent(95_000) {
+            return armed;
+        }
         let Some(u) = live(world, i) else { continue };
         if u.air || u.hits == 0 {
             continue;
@@ -957,6 +971,9 @@ pub fn retreat(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Ex
     }
     let f2 = i64::from(p().focus_radius * p().focus_radius);
     for (n, &i) in members.iter().enumerate() {
+        if !crate::breaker::urgent(75_000) {
+            return false;
+        }
         let Some(u) = live(world, i) else { continue };
         if !u.air && (n as i32 % 2) == phase && u.hits != 0 {
             let mut best = (f2 + 1, 0i64);

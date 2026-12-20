@@ -123,6 +123,7 @@ pub struct Cluster {
     pub owner: u8,
 }
 
+#[derive(Clone, Copy)]
 pub struct WorldView {
     /// Per own type: had, lost, killed (r3, user 12-06: what pays off);
     /// own units and defenses seen so far; own harvesters (lost ones).

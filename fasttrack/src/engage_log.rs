@@ -1486,10 +1486,10 @@ pub fn fight(sq: &Squad, rule: &Rule, units: i64, defenses: i64, eval: &FightEva
     }
     // The rule's pick first (k = 1).
     let f = fam(o);
-    let sc = |hold: bool| if hold { score } else { -score };
-    let c = [crate::explore::cand(s, sc(!rule_retreat), true, f, !rule_retreat), crate::explore::cand(s, sc(rule_retreat), true, f, rule_retreat)];
+    let sc = |hold: bool| if hold { score } else { score.saturating_neg() };
+    let c = [crate::explore::cand(s, sc(!rule_retreat), true, f, !rule_retreat), crate::explore::cand(s, sc(rule_retreat), eval.forced.is_none(), f, rule_retreat)];
     let pick = crate::explore::choose(s, &c, 0, FIGHT_TAU);
-    let retreat = rule_retreat != (pick.k == 1);
+    let retreat = eval.forced.unwrap_or(rule_retreat != (pick.k == 1));
     let g = seat_log(s);
     if !retreat {
         g.fight_frame = frame;

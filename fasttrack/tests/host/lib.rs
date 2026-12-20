@@ -29,3 +29,11 @@ pub mod air_logic;
 
 #[path = "../../src/operations/post_logic.rs"]
 pub mod post_logic;
+
+#[cfg(test)]
+#[path = "../../src/breaker.rs"]
+mod breaker;
+
+#[cfg(test)]
+#[path = "../../src/commit.rs"]
+mod commit;

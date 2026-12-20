@@ -749,7 +749,7 @@ fn capture(rd: &mut Raid, me: House, frame: i32) {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
     let units = [Techno(rd.rider)];
-    let ok = me.order(&Order::capture_building(&units, Techno(rd.target))).is_ok();
+    let ok = crate::commit::send(me, &Order::capture_building(&units, Techno(rd.target))).is_ok();
     rd.ordered = frame;
     Line::new()
         .text("SC steal order17 f=")

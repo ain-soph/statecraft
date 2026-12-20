@@ -259,6 +259,7 @@ pub fn think_row(t: &ThinkCands, j: usize, ops: &Ops) -> Row {
 /// and the `hold` candidate.
 #[derive(Clone, Copy)]
 pub struct FightEval {
+    pub forced: Option<bool>,
     pub margin: i64,
     pub hold: Row,
 }
@@ -271,6 +272,7 @@ pub fn fight_eval(sq: &Squad, rule: &Rule, units: i64, defenses: i64, committed:
     let (lo, _) = lanchester_losses(rule.ours, units + defenses);
     FightEval {
         margin,
+        forced: crate::breaker::forced_retreat(sq.ratio, rule.rout_pct, committed),
         hold: Row {
             fam: fam(o),
             act: Act::Hold,

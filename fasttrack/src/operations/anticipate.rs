@@ -65,7 +65,10 @@ const BFS_PER_CALL: usize = 1400;
 /// Survey and BFS use at most this much of the engine's own count per
 /// frame (operations: one per wasm instruction, 1,000,000 a call plus the
 /// seat's) and stop when less than `KEEP_OPS` would be left.
-const FIELD_OPS: i32 = 200_000;
+/// ft/ops-bound: 60,000 a call (was 200,000: phase 12 took 243,000-267,000
+/// operations whatever the map; a field now takes about three times the
+/// thinks to build).
+const FIELD_OPS: i32 = 60_000;
 const KEEP_OPS: i32 = 250_000;
 static mut FLOOR: i32 = KEEP_OPS;
 
@@ -196,9 +199,10 @@ impl Field {
         cell_at(self.ox + (n % N) as i64 * STEP, self.oy + (n / N) as i64 * STEP)
     }
 
-    /// One survey pass; true when the survey is complete.
-    fn survey(&mut self, world: &WorldView, frame: i32) -> bool {
-        if self.center == 0 || (self.surveyed && frame - self.survey_done >= RESURVEY && !self.busy) {
+    /// One survey pass; true when the survey is complete. A new survey
+    /// starts on a `start` call only (ft/ops-bound: the think's phase 12).
+    fn survey(&mut self, world: &WorldView, frame: i32, start: bool) -> bool {
+        if start && (self.center == 0 || (self.surveyed && frame - self.survey_done >= RESURVEY && !self.busy)) {
             if self.center == 0 {
                 self.center = world.home;
                 self.ox = cx(world.home) - HALF;
@@ -246,9 +250,13 @@ impl Field {
     }
 
     /// One BFS step: starts a pass when the buildings changed (at most
-    /// every `REFIELD` frames), else continues the one in work.
-    fn bfs(&mut self, world: &WorldView, frame: i32) {
+    /// every `REFIELD` frames; on a `start` call, or right after a new
+    /// survey), else continues the one in work.
+    fn bfs(&mut self, world: &WorldView, frame: i32, start: bool) {
         if !self.busy {
+            if !start && self.key != 0 {
+                return;
+            }
             let mut key = 0i64;
             for b in &world.own_bld[..world.own_bld_len] {
                 key = key.wrapping_mul(31).wrapping_add(b.cell);
@@ -558,7 +566,7 @@ impl State {
         repels: 0,
     };
 
-    fn log(&mut self, line: Line) {
+    fn log(&mut self, line: &Line) {
         if self.logged < LOG_MOST {
             self.logged += 1;
             line.log();
@@ -595,21 +603,27 @@ fn cur() -> usize {
 // ----------------------------------------------------------- the survey
 
 /// A light phase of the think (lib.rs): the survey, then the field.
-pub fn field_step(s: usize, world: &WorldView, frame: i32) {
+/// ft/ops-bound: `at` is the frame of the think's phase 12, which may
+/// start a survey or a field (`frame == at`); on the split schedule later
+/// light phases of the same think continue the one in work (lib.rs
+/// `field_frame`), so the 60,000-operation steps keep about the pace of
+/// the 200,000 one call took. Frames stamped are `at`.
+pub fn field_step(s: usize, world: &WorldView, frame: i32, at: i32) {
     if world.home == 0 || world.home_zone < 0 {
         return;
     }
+    let start = frame == at;
     let left = vera20k_sdk::budget_left();
     // SAFETY: single-threaded module.
     unsafe { FLOOR = (left - FIELD_OPS).max(KEEP_OPS) };
     let f = &mut st(s).field;
-    if f.survey(world, frame) {
-        f.bfs(world, frame);
+    if f.survey(world, at, start) {
+        f.bfs(world, at, start);
         if f.busy {
             // A second step the same frame keeps a full pass under ~3 thinks.
-            f.bfs(world, frame);
+            f.bfs(world, at, start);
         }
-        if f.builds >= 1 && f.ready && st(s).dumped < N {
+        if start && f.builds >= 1 && f.ready && st(s).dumped < N {
             dump(s, world, frame);
         }
     }
@@ -671,33 +685,93 @@ fn ground_defense(b: &crate::perception::Building) -> bool {
     b.defense && b.hp > 0 && crate::util::type_info(b.ty).hits & crate::logic::HIT_GROUND != 0
 }
 
+/// ft/ops-bound: our buildings as `cover_at` and `key_stand` read them
+/// (in order: cell, ground defense, live yard or factory), taken once per
+/// observation instead of once per path node (each read looked the type
+/// up), and `cover_at`'s answers per cell for the observation (the paths
+/// of several tracks end in the same nodes). Routes took 15,000-22,000
+/// operations each, 100,000-200,000 an observation on 8-player maps.
+struct Ours {
+    n: usize,
+    cell: [i64; crate::perception::MAX_OWN_BLD],
+    defense: [bool; crate::perception::MAX_OWN_BLD],
+    key: [bool; crate::perception::MAX_OWN_BLD],
+    memo: [(i64, bool, i64); OURS_MEMO],
+}
+
+const OURS_MEMO: usize = 128;
+
+static mut OURS: Ours = Ours {
+    n: 0,
+    cell: [0; crate::perception::MAX_OWN_BLD],
+    defense: [false; crate::perception::MAX_OWN_BLD],
+    key: [false; crate::perception::MAX_OWN_BLD],
+    memo: [(0, false, 0); OURS_MEMO],
+};
+
+fn ours() -> &'static mut Ours {
+    // SAFETY: single-threaded module; filled and read within one
+    // observation, no reference kept across calls.
+    unsafe { &mut *(&raw mut OURS) }
+}
+
+/// Fills `ours()` from this perception pass (and forgets the answers).
+fn take_ours(world: &WorldView) {
+    let o = ours();
+    o.n = world.own_bld_len;
+    for (i, b) in world.own_bld[..world.own_bld_len].iter().enumerate() {
+        o.cell[i] = b.cell;
+        o.defense[i] = ground_defense(b);
+        o.key[i] = b.hp > 0 && b.flags & (F_YARD | F_FACTORY) != 0;
+    }
+    o.memo = [(0, false, 0); OURS_MEMO];
+}
+
 /// Whether `cell` is in our cover: within `COVER_CELLS` of a ground
 /// defense or next to a building of ours; and the defense nearest it.
-fn cover_at(world: &WorldView, cell: i64) -> (bool, i64) {
+fn cover_at(cell: i64) -> (bool, i64) {
+    let o = ours();
+    let slot = (cell as u64 as usize).wrapping_mul(2654435761) >> 7;
+    let mut at = slot % OURS_MEMO;
+    for _ in 0..4 {
+        let m = o.memo[at];
+        if m.0 == cell {
+            return (m.1, m.2);
+        }
+        if m.0 == 0 {
+            break;
+        }
+        at = (at + 1) % OURS_MEMO;
+    }
     let mut best = (i64::MAX, 0i64);
     let mut next_to = false;
-    for b in &world.own_bld[..world.own_bld_len] {
-        let d = dist2(b.cell, cell);
-        if ground_defense(b) && d < best.0 {
-            best = (d, b.cell);
+    for i in 0..o.n {
+        let d = dist2(o.cell[i], cell);
+        if o.defense[i] && d < best.0 {
+            best = (d, o.cell[i]);
         }
         if d <= 16 {
             next_to = true;
         }
     }
     let covered = best.0 <= COVER_CELLS * COVER_CELLS;
-    (covered || next_to, if covered { best.1 } else { 0 })
+    let r = (covered || next_to, if covered { best.1 } else { 0 });
+    if o.memo[at].0 == 0 {
+        o.memo[at] = (cell, r.0, r.1);
+    }
+    r
 }
 
 /// The yard or factory nearest `cell` (else any building), and the
 /// fallback stand by the ground defense next to it.
 fn key_stand(world: &WorldView, cell: i64, toward_cell: i64) -> (i64, i64) {
+    let o = ours();
     let mut key = (i64::MAX, 0i64);
-    for b in &world.own_bld[..world.own_bld_len] {
-        if b.hp > 0 && b.flags & (F_YARD | F_FACTORY) != 0 {
-            let d = dist2(b.cell, cell);
+    for i in 0..o.n {
+        if o.key[i] {
+            let d = dist2(o.cell[i], cell);
             if d < key.0 {
-                key = (d, b.cell);
+                key = (d, o.cell[i]);
             }
         }
     }
@@ -705,10 +779,12 @@ fn key_stand(world: &WorldView, cell: i64, toward_cell: i64) -> (i64, i64) {
         key.1 = world.home;
     }
     let mut def = (i64::MAX, 0i64);
-    for b in world.own_bld[..world.own_bld_len].iter().filter(|b| ground_defense(b)) {
-        let d = dist2(b.cell, key.1);
-        if d < def.0 {
-            def = (d, b.cell);
+    for i in 0..o.n {
+        if o.defense[i] {
+            let d = dist2(o.cell[i], key.1);
+            if d < def.0 {
+                def = (d, o.cell[i]);
+            }
         }
     }
     charge(COST_STEP * 2 * world.own_bld_len as i64);
@@ -721,7 +797,8 @@ fn key_stand(world: &WorldView, cell: i64, toward_cell: i64) -> (i64, i64) {
 }
 
 /// Fills the track's entrance, defense, stand, key building and fallback
-/// from its path; the path distance of the entrance (cells).
+/// from its path; the path distance of the entrance (cells). `ours()`
+/// holds this observation's buildings.
 fn route(f: &mut Field, world: &WorldView, t: &mut Trk, start: usize) -> i64 {
     let path = path_buf();
     let k = f.descend(start, path);
@@ -733,14 +810,14 @@ fn route(f: &mut Field, world: &WorldView, t: &mut Trk, start: usize) -> i64 {
             continue;
         }
         checked += 1;
-        if cover_at(world, f.cell_of(n as usize)).0 {
+        if cover_at(f.cell_of(n as usize)).0 {
             at = i;
             break;
         }
     }
     charge(COST_STEP * (checked * world.own_bld_len) as i64);
     let e = f.cell_of(path[at] as usize);
-    let (_, defense) = cover_at(world, e);
+    let (_, defense) = cover_at(e);
     // Three cells behind the defense, toward the path's next nodes.
     let deeper = f.cell_of(path[(at + 3).min(k - 1)] as usize);
     let end = f.cell_of(path[k - 1] as usize);
@@ -765,15 +842,37 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
     // Ground value per cluster (air groups are the anti-air's).
     let mut ground = [0i64; crate::perception::MAX_CLUSTERS];
     let r = i64::from(crate::params::p().cluster_radius) + 3;
+    // ft/ops-bound: the perception pass's clusters by owner (index order),
+    // so a unit is compared with its owner's clusters only, not all of
+    // them (the same nearest cluster: 180,000-215,000 operations with 190
+    // enemy units on 8-player maps).
+    let mut of_owner = [[0u8; crate::perception::MAX_CLUSTERS]; crate::perception::MAX_ENEMIES];
+    let mut owner_n = [0usize; crate::perception::MAX_ENEMIES];
+    let mut centers = [(0i64, 0i64); crate::perception::MAX_CLUSTERS];
+    for (k, c) in world.clusters().iter().enumerate() {
+        let o = usize::from(c.owner);
+        if o < crate::perception::MAX_ENEMIES {
+            centers[k] = (crate::util::cx(c.cell), crate::util::cy(c.cell));
+            of_owner[o][owner_n[o]] = k as u8;
+            owner_n[o] += 1;
+        }
+    }
     for u in world.enemy_units() {
+        if !crate::commit::room(160_000) { return; }
         if !u.armed || u.air {
             continue;
         }
+        let o = usize::from(u.owner);
+        if o >= crate::perception::MAX_ENEMIES {
+            continue;
+        }
         let mut best = (r * r + 1, usize::MAX);
-        for (k, c) in world.clusters().iter().enumerate() {
-            let d = dist2(c.cell, u.cell);
-            if c.owner == u.owner && d < best.0 {
-                best = (d, k);
+        let (x, y) = (crate::util::cx(u.cell), crate::util::cy(u.cell));
+        for &k in &of_owner[o][..owner_n[o]] {
+            let (a, b) = centers[usize::from(k)];
+            let d = (x - a) * (x - a) + (y - b) * (y - b);
+            if d < best.0 {
+                best = (d, usize::from(k));
             }
         }
         if best.1 != usize::MAX {
@@ -784,7 +883,9 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
     for t in &mut state.trk[..state.n] {
         t.now = false;
     }
+    take_ours(world);
     for (k, c) in world.clusters().iter().enumerate() {
+        if !crate::commit::room(110_000) { break; }
         if ground[k] < MIN_VALUE {
             continue;
         }

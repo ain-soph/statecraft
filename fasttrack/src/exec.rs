@@ -5,7 +5,7 @@
 //! The meter is the module's own estimate of what it spends (host calls
 //! weighted by rough costs); the engine's exact count comes from the
 //! sim-bench probe (`--mod-stats`). Optional work asks `has_room` first and
-//! waits a think when the frame is already over `soft_ops_cap`.
+//! uses exact admission on split bots. The module retains its soft cap.
 
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
@@ -107,6 +107,9 @@ pub fn frame_ops(frame: i32) -> i64 {
 
 /// Whether optional work of about `ops` still fits this frame.
 pub fn has_room(ops: i64) -> bool {
+    if crate::breaker::active() {
+        return crate::breaker::admit(ops as i32);
+    }
     let m = meter();
     if m.frame_ops + ops > i64::from(p().soft_ops_cap) {
         m.deferred += 1;
@@ -144,6 +147,7 @@ struct Bucket {
     target: i64,
     len: usize,
     units: [i64; vera20k_sdk::ORDER_UNITS],
+    frames: [i32; vera20k_sdk::ORDER_UNITS],
 }
 
 const BUCKET_EMPTY: Bucket = Bucket {
@@ -151,11 +155,16 @@ const BUCKET_EMPTY: Bucket = Bucket {
     target: 0,
     len: 0,
     units: [0; vera20k_sdk::ORDER_UNITS],
+    frames: [0; vera20k_sdk::ORDER_UNITS],
 };
 
 /// One seat's order batch and its memory of the last order per unit.
 pub struct Exec {
     memo: [Memo; MEMO],
+    // Provisional same-pass decisions are visible to ordered_now and
+    // last_target, never to the next batch after a rejected command.
+    staged: [Memo; MEMO],
+    pub cursor: crate::commit::Cursor,
     buckets: [Bucket; BUCKETS],
     used: usize,
     /// Own units in transports this pass (r4): no orders but unloading.
@@ -192,6 +201,8 @@ pub struct Exec {
 impl Exec {
     pub const EMPTY: Self = Self {
         memo: [MEMO_EMPTY; MEMO],
+        staged: [MEMO_EMPTY; MEMO],
+        cursor: crate::commit::Cursor::EMPTY,
         buckets: [BUCKET_EMPTY; BUCKETS],
         used: 0,
         carried: crate::logic::Carried::EMPTY,
@@ -237,25 +248,23 @@ impl Exec {
         }
     }
 
-    fn memo_slot(&mut self, handle: i64, frame: i32) -> Option<usize> {
+    fn current(&self, at: usize) -> &Memo {
+        if self.staged[at].handle != 0 { &self.staged[at] } else { &self.memo[at] }
+    }
+
+    fn memo_slot(&self, handle: i64, frame: i32) -> Option<usize> {
         let start = (handle as u64 as usize).wrapping_mul(2654435761) % MEMO;
         let stale = frame - 4 * p().reissue_frames.max(1);
         let mut free = None;
         for k in 0..PROBES {
             let at = (start + k) % MEMO;
-            let m = &self.memo[at];
+            let m = self.current(at);
             if m.handle == handle {
                 return Some(at);
             }
             if free.is_none() && (m.handle == 0 || m.frame < stale) {
                 free = Some(at);
             }
-        }
-        if let Some(at) = free {
-            self.memo[at] = Memo {
-                handle,
-                ..MEMO_EMPTY
-            };
         }
         free
     }
@@ -289,9 +298,10 @@ impl Exec {
         }
         let memo_command = command + 1;
         charge(COST_STEP * 4);
-        if let Some(at) = self.memo_slot(handle, frame) {
-            let m = &mut self.memo[at];
-            if !force
+        let slot = self.memo_slot(handle, frame);
+        if let Some(at) = slot {
+            let m = self.current(at);
+            if !force && m.handle == handle
                 && m.command == memo_command
                 && m.target == target
                 && frame - m.frame < p().reissue_frames
@@ -299,15 +309,12 @@ impl Exec {
                 meter().skipped_repeats += 1;
                 return;
             }
-            m.command = memo_command;
-            m.target = target;
-            m.frame = frame;
         }
-        let bucket = match self.buckets[..self.used]
+        let bucket = match self.buckets[self.cursor.next..self.used]
             .iter()
             .position(|b| b.command == command && b.target == target && b.len < b.units.len())
         {
-            Some(i) => i,
+            Some(i) => self.cursor.next + i,
             None => {
                 if self.used == BUCKETS {
                     // Full: the order waits for the next pass.
@@ -324,7 +331,11 @@ impl Exec {
         };
         let b = &mut self.buckets[bucket];
         b.units[b.len] = handle;
+        b.frames[b.len] = frame;
         b.len += 1;
+        if let Some(at) = slot {
+            self.staged[at] = Memo { handle, command: memo_command, target, frame };
+        }
     }
 
     /// The target of the last order given to `handle` within the memo
@@ -332,7 +343,7 @@ impl Exec {
     pub fn last_target(&self, handle: i64) -> i64 {
         let start = (handle as u64 as usize).wrapping_mul(2654435761) % MEMO;
         for k in 0..PROBES {
-            let m = &self.memo[(start + k) % MEMO];
+            let m = self.current((start + k) % MEMO);
             if m.handle == handle {
                 return m.target;
             }
@@ -345,7 +356,7 @@ impl Exec {
     pub fn ordered_now(&self, handle: i64, frame: i32) -> bool {
         let start = (handle as u64 as usize).wrapping_mul(2654435761) % MEMO;
         (0..PROBES).any(|k| {
-            let m = &self.memo[(start + k) % MEMO];
+            let m = self.current((start + k) % MEMO);
             m.handle == handle && m.command != 0 && m.frame == frame
         })
     }
@@ -353,16 +364,24 @@ impl Exec {
     /// Forgets the last order of `handle` (its next order goes out).
     pub fn forget(&mut self, handle: i64, frame: i32) {
         if let Some(at) = self.memo_slot(handle, frame) {
-            self.memo[at] = MEMO_EMPTY;
+            if self.memo[at].handle == handle { self.memo[at] = MEMO_EMPTY; }
+            self.staged[at] = MEMO_EMPTY;
         }
     }
 
     /// Sends every queued order for house `me`.
-    pub fn flush(&mut self, me: House) {
+    pub fn flush(&mut self, me: House) -> bool {
         let saved = meter().layer;
         meter().layer = L_EXEC;
-        for i in 0..self.used {
+        while self.cursor.next < self.used {
+            let i = self.cursor.next;
             let b = &self.buckets[i];
+            if !self.cursor.take(crate::commit::room(12_000 + 3_500 * b.len as i32)) {
+                meter().layer = saved;
+                return false;
+            }
+            let original = b.command;
+            let original_target = b.target;
             let mut units = [Techno(NO_HANDLE); vera20k_sdk::ORDER_UNITS];
             for (k, &h) in b.units[..b.len].iter().enumerate() {
                 units[k] = Techno(h);
@@ -419,12 +438,28 @@ impl Exec {
                 },
                 _ => (command, target),
             };
-            let _ = me.order(&Order::new(command, target, 0, &units[..n]));
+            if crate::commit::send(me, &Order::new(command, target, 0, &units[..n])).is_ok() {
+                let b = &self.buckets[i];
+                let mut pos = 0;
+                for unit in &units[..n] {
+                    // Guards compact in original order.
+                    while pos < b.len && b.units[pos] != unit.0 { pos += 1; }
+                    if pos == b.len { break; }
+                    let frame = b.frames[pos];
+                    if let Some(at) = self.memo_slot(unit.0, frame) {
+                        self.memo[at] = Memo { handle: unit.0, command: original + 1, target: original_target, frame };
+                    }
+                    pos += 1;
+                }
+            }
             charge(COST_ORDER + COST_STEP * n as i64);
             meter().orders += 1;
         }
         self.used = 0;
+        self.cursor = crate::commit::Cursor::EMPTY;
+        self.staged.fill(MEMO_EMPTY);
         meter().layer = saved;
+        true
     }
 }
 

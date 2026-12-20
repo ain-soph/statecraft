@@ -342,6 +342,7 @@ fn stale(map: &AirMap, world: &WorldView) -> bool {
     let mut aa = 0;
     let mut out = false;
     for e in world.enemy_units() {
+        if !crate::commit::room(185_000) { return true; }
         let Some(t) = unit_threat(world, e) else { continue };
         aa += 1;
         let Some(m) = map.threats[..map.n].iter().find(|m| m.unit && m.handle == t.handle) else {
@@ -742,10 +743,11 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     }
     #[cfg(feature = "airtrace")]
     if frame % 150 < 15 {
-        let mut line = Line::new().text("SC air ready f=").num(i64::from(frame)).kv("nr", nr as i64).text(" jets=");
+        let mut line = Line::new();
+        line.text("SC air ready f=").num(i64::from(frame)).kv("nr", nr as i64).text(" jets=");
         for j in &st.jets[..st.n] {
             let t = Techno(j.handle);
-            line = line
+            line
                 .num(i64::from(j.leg))
                 .text("/L")
                 .num(get(t, Prop::Layer).unwrap_or(-1))
@@ -1136,9 +1138,10 @@ fn log_sides(id: i64, tg: &Tgt, rows: &Rows, chasers: usize, frame: i32) {
             .kv("mend", rows.mend)
             .log();
         for half in 0..2 {
-            let mut line = Line::new().text("SC air side f=").num(i64::from(frame)).kv("id", id).kv("h", half).text(" ");
+            let mut line = Line::new();
+            line.text("SC air side f=").num(i64::from(frame)).kv("id", id).kv("h", half).text(" ");
             for (d, r) in rows.r.iter().enumerate().skip(half as usize * 4).take(4) {
-                line = line.num(d as i64).text(":").num(r.0).text("/").num(r.1).text("/").num(r.2).text("/").num(r.3).text("/").num(r.4).text("/").num(i64::from(r.5)).text("/").num(i64::from(r.6)).text(";");
+                line.num(d as i64).text(":").num(r.0).text("/").num(r.1).text("/").num(r.2).text("/").num(r.3).text("/").num(r.4).text("/").num(i64::from(r.5)).text("/").num(i64::from(r.6)).text(";");
             }
             line.log();
         }
@@ -1521,7 +1524,8 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
     st.sent += e.n as i32;
     st.iso += i32::from(tg.iso);
     let mut buf = [0u8; 32];
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC air launch f=")
         .num(i64::from(frame))
         .kv("id", i64::from(sk.id))
@@ -1543,7 +1547,7 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
         .kv("iso", i64::from(tg.iso))
         .text(" turns=");
     for p in &turns[..nt] {
-        line = line.num(p.0).text(",").num(p.1).text(";");
+        line.num(p.0).text(",").num(p.1).text(";");
     }
     line.log();
 }
@@ -1553,12 +1557,14 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
 pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i32) {
     let Some(st) = state(s) else { return };
     field_step(s, st, world, frame);
+    if !crate::commit::room(180_000) { return; }
     if !st.active() {
         return;
     }
     refresh_live(st, world, frame);
     let members = ops.members(OP_AIR, frame);
     for k in 0..MAX_STRIKES {
+        if !crate::commit::room(195_000) { return; }
         if st.strikes[k].on && st.have {
             steer(st, k, world, frame);
         }
@@ -1581,6 +1587,7 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
             sk.exp += i64::from(f) * 15 / al::HP_REF;
             sk.hot = sk.hot.max(f);
         }
+        if !crate::commit::room(70_000) { return; }
         let leg = fly(st, k, &u, airborne, world, exec, frame);
         if leg != j.leg {
             st.jets[k].leg = leg;
@@ -2039,13 +2046,14 @@ fn fly(st: &mut State, k: usize, u: &crate::perception::OwnUnit, airborne: bool,
 fn trace(st: &State, members: &[u16], world: &WorldView, frame: i32) {
     for sk in st.strikes.iter().filter(|s| s.on) {
         let k = st.strikes.iter().position(|x| x.id == sk.id).unwrap_or(0);
-        let mut line = Line::new().text("SC air pos f=").num(i64::from(frame)).kv("id", i64::from(sk.id)).text(" jets=");
+        let mut line = Line::new();
+        line.text("SC air pos f=").num(i64::from(frame)).kv("id", i64::from(sk.id)).text(" jets=");
         for j in st.jets[..st.n].iter().filter(|j| usize::from(j.strike) == k + 1) {
             if let Some(&i) = members.iter().find(|&&i| world.own[i as usize].handle == j.handle) {
                 let c = world.own[i as usize].cell;
                 let f = al::tile_of(cx(c), cy(c)).map_or(0, |t| st.map.fire[t]);
                 let hp = world.own[i as usize].hp;
-                line = line.num(i64::from(j.leg)).text("@").cell(c).text("/").num(i64::from(f)).text("/h").num(i64::from(hp)).text(";");
+                line.num(i64::from(j.leg)).text("@").cell(c).text("/").num(i64::from(f)).text("/h").num(i64::from(hp)).text(";");
             }
         }
         line.log();
@@ -2062,7 +2070,10 @@ fn field_step(s: usize, st: &mut State, world: &WorldView, frame: i32) {
         if !has_room(POPS as i64 * 400) {
             return;
         }
-        let n = w.field.step(&w.map, &mut w.heap, POPS);
+        let mut n = 0;
+        while n < POPS && !w.field.done && crate::commit::room(90_000) {
+            n += w.field.step(&w.map, &mut w.heap, (POPS - n).min(8));
+        }
         charge(COST_STEP * 80 * n as i64);
         if w.field.done {
             // SAFETY-free copies of the finished buffers.
@@ -2127,7 +2138,7 @@ fn field_step(s: usize, st: &mut State, world: &WorldView, frame: i32) {
         return;
     }
     let Some(field) = world.own_bld[..world.own_bld_len].iter().find(|b| is_airfield(b.ty)) else { return };
-    if !has_room(80_000) {
+    if !has_room(80_000) || !crate::commit::room(185_000) {
         return;
     }
     // The map: bounds of everything known, then every anti-air threat.
@@ -2145,6 +2156,7 @@ fn field_step(s: usize, st: &mut State, world: &WorldView, frame: i32) {
     bounds.grow(BOUNDS_MARGIN);
     w.map.reset(&bounds);
     close_off_map(&mut w.map);
+    if !crate::commit::room(175_000) { return; }
     let touched = fill_threats(&mut w.map, world);
     #[cfg(feature = "airtrace")]
     snap_rebuild(s, world, frame);

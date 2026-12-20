@@ -560,7 +560,8 @@ pub fn status(s: usize, frame: i32) {
     if st.lines == 0 && st.n == 0 {
         return;
     }
-    let mut l = Line::new()
+    let mut l = Line::new();
+    l
         .text("SC mother st f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -571,7 +572,7 @@ pub fn status(s: usize, frame: i32) {
         .kv("towers", i64::from(st.tower_orders))
         .kv("hunts", i64::from(st.hunts));
     for (c, name) in FAM_NAMES.iter().enumerate() {
-        l = l.kv(name, i64::from(st.picks[c]));
+        l.kv(name, i64::from(st.picks[c]));
     }
     l.kv("none", i64::from(st.picks[FAMS])).log();
 }

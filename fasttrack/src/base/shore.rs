@@ -129,7 +129,7 @@ pub fn anchor(house: i64) -> i64 {
 fn order(me: House, o: &Order) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    me.order(o).is_ok()
+    crate::commit::send(me, o).is_ok()
 }
 
 /// `[type, progress, ready]` of the building factory.
@@ -141,7 +141,7 @@ fn building_factory(me: House) -> [i64; 3] {
 /// The `Placeable` cells for `ty` near `at` (radius cells): the one
 /// nearest `to`, and how many.
 fn placeable_near(me: House, ty: i64, at: i64, radius: i64, to: i64) -> (i64, usize) {
-    let mut find = Find::cells().near(Cell(at), (radius * 256) as i32).of_type(TypeRef(ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
+    let mut find = Find::cells().near(Cell(at), (radius.clamp(0, 26) * 256) as i32).of_type(TypeRef(ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
     let mut cells = [0i64; 64];
     let mut after = 0;
     let mut best = (i64::MAX, 0i64);
@@ -172,7 +172,7 @@ fn placeable_near(me: House, ty: i64, at: i64, radius: i64, to: i64) -> (i64, us
 /// cell was off the map, J-06 smoke.) `main_zone` (J-07): only that water
 /// zone (the open sea), -1 any. The foundation's top left, or 0.
 pub fn find_water_step(me: House, home: i64, w: i64, h: i64, main_zone: i64, r: i64) -> i64 {
-    let mut find = Find::cells().near(Cell(home), (r * 256) as i32).seen_by(me).where_prop(Prop::Passable_Float, Op::Eq, 1);
+    let mut find = Find::cells().near(Cell(home), (r.clamp(0, SEARCH) * 256) as i32).seen_by(me).where_prop(Prop::Passable_Float, Op::Eq, 1);
     let mut cells = [0i64; 64];
     let mut after = 0;
     let mut hits = [(i64::MAX, 0i64); BLOCKS_A_STEP];
@@ -436,7 +436,7 @@ fn creep(s: usize, me: House, prod: &mut Prod, world: &WorldView, naval_ty: i64,
     // Ready: on the placeable cell nearest the water, clear of exits.
     let keep = crate::base::layout::keep_of(world, None);
     let role = production::class(t.creep_ty).role;
-    let mut find = Find::cells().near(Cell(t.water), (SEARCH * 256) as i32).of_type(TypeRef(t.creep_ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
+    let mut find = Find::cells().near(Cell(t.water), 26 * 256).of_type(TypeRef(t.creep_ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
     let mut cells = [0i64; 64];
     let mut after = 0;
     let mut best = (i64::MAX, 0i64);
@@ -444,6 +444,7 @@ fn creep(s: usize, me: House, prod: &mut Prod, world: &WorldView, naval_ty: i64,
         let Ok((k, next)) = find.page(&mut cells, after) else { break };
         charge(COST_FIND_PAGE + COST_FIND_ROW * k as i64);
         for &c in &cells[..k] {
+            if !crate::commit::room(70_000) { return; }
             if !crate::base::layout::site_ok(&keep, t.creep_ty, role, c, false, true) {
                 continue;
             }

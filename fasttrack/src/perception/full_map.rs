@@ -55,6 +55,7 @@ const SEEN_EMPTY: Seen = Seen {
 
 /// Where each object was at the last senses (movement, kills, the speed
 /// model), by handle.
+#[derive(Clone, Copy)]
 pub struct Track {
     slots: [Seen; TRACK],
     last_frame: i32,
@@ -157,12 +158,53 @@ pub fn fire_pct(human: bool) -> i32 {
     }
 }
 
+// One split bot per instance. Tracking uses the cycle timestamp,
+// while the scheduler records the actual publication frame.
+static mut BACK: WorldView = WorldView::EMPTY;
+#[derive(Default)]
+struct Scan {
+    initialized: bool,
+    pages: crate::breaker::Pages,
+    speed_sum: i64,
+    speed_n: i64,
+    harv: [i64; crate::logic::HARV_WATCH],
+    harv_n: usize,
+    pax_n: usize,
+    home: bool,
+    own_done: bool,
+    enemy: usize,
+    center: (i64, i64, i64, i64),
+    en_from: usize,
+}
+
+static mut SCAN: Option<Scan> = None;
+
 impl FullMap {
-    /// p0/sc-port W1c: the reads of `sense` (everything it asks the engine,
-    /// all on this frame: one snapshot). `derive` completes the view from
-    /// them on a later frame (nothing reads the view in between).
-    pub fn sense_read(world: &mut WorldView, frame: i32) {
-        Self::read(world, frame);
+    pub fn pending() -> bool {
+        unsafe { (&*(&raw const SCAN)).is_some() }
+    }
+
+    // Single split seat. Only the completed back buffer is visible to consumers.
+    pub fn sense_read(world: &mut WorldView, frame: i32, prefetch: bool) -> bool {
+        if !crate::breaker::urgent(70_000) { return false; }
+        let back = unsafe { &mut *(&raw mut BACK) };
+        let slot = unsafe { &mut *(&raw mut SCAN) };
+        let scan = slot.get_or_insert_with(|| {
+            *back = *world;
+            Scan::default()
+        });
+        if !scan.own_done {
+            if !Self::read_own(back, frame, scan) { return false; }
+            scan.own_done = true;
+            scan.pages = Default::default();
+            scan.pax_n = 0;
+        }
+        if !prefetch && Self::read_enemy(back, back.frame, scan) && crate::breaker::urgent(45_000) {
+            *world = *back;
+            *slot = None;
+            return true;
+        }
+        false
     }
 
     /// W1c: what `sense` computes from its reads alone: the enemies
@@ -202,232 +244,246 @@ impl FullMap {
         cluster(world);
     }
 
-    fn read(world: &mut WorldView, frame: i32) {
+    fn read_own(world: &mut WorldView, frame: i32, scan: &mut Scan) -> bool {
         let me = House(world.me);
-        world.frame = frame;
-        world.sensed = true;
-        let prev_frame = world.track.last_frame;
-        let _ = prev_frame;
-        // W1c: the slots the last sense wrote with a value; this one's anew.
-        world.track.prev = world.track.cur;
-        world.track.cur = [0; TRACK / 64];
+        if !scan.initialized {
+            world.frame = frame;
+            world.sensed = true;
+            world.track.prev_frame = world.track.last_frame;
+            // W1c: the slots the last sense wrote with a value; this one's anew.
+            world.track.prev = world.track.cur;
+            world.track.cur = [0; TRACK / 64];
 
-        // 1. Enemy houses.
-        let mut houses = [NO_HANDLE; 16];
-        let n_houses = Find::houses()
-            .seen_by(me)
-            .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
-            .where_prop(Prop::IsDefeated, Op::Eq, 0)
-            .page(&mut houses, 0)
-            .map_or(0, |r| r.0)
-            .min(MAX_ENEMIES);
-        charge(COST_FIND_PAGE + COST_FIND_ROW * n_houses as i64);
-        world.enemies_len = 0;
-        for &raw in &houses[..n_houses] {
-            let human = get(House(raw), Prop::IsHuman).unwrap_or(0) != 0;
-            world.enemies[world.enemies_len] = EnemyHouse {
-                handle: raw,
-                index: get(House(raw), Prop::Index).unwrap_or(-1),
-                human,
-                fire_pct: fire_pct(human),
-                base: 0,
-                base_value: 0,
-                army_value: 0,
-            };
-            world.enemies_len += 1;
-            charge(2 * COST_GET);
+            // 1. Enemy houses.
+            let mut houses = [NO_HANDLE; 16];
+            let n_houses = Find::houses()
+                .seen_by(me)
+                .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64)
+                .where_prop(Prop::IsDefeated, Op::Eq, 0)
+                .page(&mut houses, 0)
+                .map(|r| r.0.min(MAX_ENEMIES));
+            let Ok(n_houses) = n_houses else { return false };
+            charge(COST_FIND_PAGE + COST_FIND_ROW * n_houses as i64);
+            world.enemies_len = 0;
+            for &raw in &houses[..n_houses] {
+                let human = get(House(raw), Prop::IsHuman).unwrap_or(0) != 0;
+                world.enemies[world.enemies_len] = EnemyHouse {
+                    handle: raw,
+                    index: get(House(raw), Prop::Index).unwrap_or(-1),
+                    human,
+                    fire_pct: fire_pct(human),
+                    base: 0,
+                    base_value: 0,
+                    army_value: 0,
+                };
+                world.enemies_len += 1;
+                charge(2 * COST_GET);
+            }
+
+            prof!("s.houses");
+            // 2. Our objects.
+
+            world.own_len = 0;
+            world.own_bld_len = 0;
+            world.army_value = 0;
+            world.defense_value = 0;
+            world.depot = 0;
+            scan.initialized = true;
         }
-
-        prof!("s.houses");
-        // 2. Our objects.
-        let mut speed_sum = 0i64;
-        let mut speed_n = 0i64;
-        world.own_len = 0;
-        world.own_bld_len = 0;
-        world.army_value = 0;
-        world.defense_value = 0;
-        world.depot = 0;
+        let frame = world.frame;
         let my_fire = i64::from(world.my_fire_pct);
-        let mut harv = [0i64; crate::logic::HARV_WATCH];
-        let mut harv_n = 0usize;
-        let mut pax_n = 0usize;
-        let mut find = Find::objects()
-            .owned_by(me)
-            .where_prop(Prop::Category, Op::Le, Category::Building as i64);
-        let mut after = 0;
-        loop {
-            let page = page_buf();
-            let Ok((n, next)) = find.page(&mut page[..], after) else {
-                break;
-            };
-            charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
-            let rows = rows();
-            // get_many writes every value (0 where a property has none, e.g.
-            // PrimaryWeapon of an unarmed unit) and returns the first non-Ok
-            // status, so its error does not void the page.
-            if n > 0 && get_many(&page[..n], &OBJ_PROPS, &mut rows[..n * NP]) != Err(vera20k_sdk::Status::Refused) {
-                charge(COST_ROW_PROP * (n * NP) as i64);
-                for i in 0..n {
-                    let r = &rows[i * NP..i * NP + NP];
-                    let (ty, category, cell, hp, mission) = (r[0], r[1], r[2], r[3], r[4]);
-                    if !on_map_cell(cell) || mission == NO_MISSION || ty == 0 {
-                        continue;
-                    }
-                    // W1c: one cache probe (`type_seen`); an own building's
-                    // kill watch stays where it was (armed ones only, below).
-                    let building = category == Category::Building as i64;
-                    let info = type_seen(ty, r[6] != 0, false);
-                    let armed = info.has(F_ARMED);
-                    if building {
-                        if world.own_bld_len < MAX_OWN_BLD {
-                            world.own_bld[world.own_bld_len] = Building {
-                                handle: page[i],
-                                ty,
-                                cell,
-                                hp: hp as i32,
-                                cost: info.cost,
-                                flags: info.flags,
-                                defense: armed,
-                                owner: 0,
-                            };
-                            world.own_bld_len += 1;
-                            if armed {
-                                world.defense_value += i64::from(info.cost) * hp / 100 * my_fire / 100;
-                                if world.seen.insert(page[i]) {
-                                    world.types.built(ty);
-                                }
-                                watch_kills(ty);
-                            }
-                            if info.has(F_DEPOT) && world.depot == 0 {
-                                world.depot = page[i];
-                            }
-                        }
-                        continue;
-                    }
-                    if world.own_len == MAX_OWN {
-                        continue;
-                    }
-                    let (hits, gun) = row_hits(&info, category, page[i]);
-                    if r[8] != 0 && pax_n < PAX {
-                        pax_buf()[pax_n] = (r[8], ty, world.own_len);
-                        pax_n += 1;
-                    }
-                    let support = !armed || info.has(F_HARVESTER) || info.has(F_MCV);
-                    let value = if support {
-                        0
-                    } else {
-                        i64::from(info.cost) * hp / 100 * my_fire / 100
-                    };
-                    let air = category == Category::Aircraft as i64;
-                    let handle = page[i];
-                    let moving = r[5] != 0;
-                    if let Some(prev) = world.track.update(handle, cell, 0, frame) {
-                        let dt = i64::from(frame - prev.frame);
-                        let d = dist(prev.cell, cell);
-                        if moving && !air && d >= 2 && (20..=90).contains(&dt) && info.speed > 0 {
-                            speed_sum += d * 1000 * 1000 / (dt * i64::from(info.speed));
-                            speed_n += 1;
-                        }
-                    }
-                    if world.seen.insert(handle) {
-                        world.types.built(ty);
-                    }
-                    watch_kills(ty);
-                    if info.has(F_HARVESTER) && harv_n < harv.len() {
-                        harv[harv_n] = handle;
-                        harv_n += 1;
-                    }
-                    world.own[world.own_len] = OwnUnit {
-                        handle,
-                        ty,
-                        cell,
-                        hp: hp as i32,
-                        category: category as i8,
-                        mission: mission as i8,
-                        moving,
-                        armed,
-                        support,
-                        air,
-                        zone: -1,
-                        speed: info.speed,
-                        value: value as i32,
-                        hits,
-                        gun,
-                        carried: r[8] != 0,
-                    };
-                    world.own_len += 1;
-                    world.army_value += value;
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            after = next;
-        }
-        if pax_n > 0 {
-            let mut ids = [(0i64, 0i64); MAX_OWN];
-            for (k, u) in world.own[..world.own_len].iter().enumerate() {
-                ids[k] = (u.handle, u.ty);
-            }
-            let own = &mut world.own[..world.own_len];
-            gunners(&pax_buf()[..pax_n], &ids[..own.len()], |k, hits, gun| {
-                if let Some(h) = hits {
-                    own[k].hits = h;
-                }
-                if gun != 0 {
-                    own[k].gun = gun;
-                }
-            });
-        }
-        prof!("s.own");
-        // Harvesters seen before and missing now: lost unless still alive
-        // (docked in a refinery).
-        world.harv_now = harv_n as i32;
-        world.harv.update(&harv[..harv_n], |h| {
-            charge(COST_GET);
-            get(Techno(h), Prop::Health).map_or(false, |hp| hp > 0)
-        });
-        if speed_n >= 3 {
-            // Mean of this think's samples, folded in at 25%.
-            let sample = speed_sum / speed_n / 1000;
-            world.kspeed = ((world.kspeed * 3 + sample) / 4).clamp(5, 80);
-        }
-        prof!("s.harv");
-        // Zones of our ground combat units.
-        for u in world.own[..world.own_len].iter_mut() {
-            if !u.support && !u.air {
-                u.zone = get(Cell(u.cell), Prop::Zone_Crusher).unwrap_or(-1) as i32;
-                charge(COST_GET);
-            }
-        }
-        prof!("s.zones");
-        locate_home(world);
-        prof!("s.home");
-
-        // 3. Enemy objects, with movement and kills.
-        super::disguise::begin(world.me, p().think_frames);
-        world.en_len = 0;
-        world.en_bld_len = 0;
-        for e in 0..world.enemies_len {
-            let fire = i64::from(world.enemies[e].fire_pct);
+        if !scan.home {
             let mut find = Find::objects()
-                .owned_by(House(world.enemies[e].handle))
+                .owned_by(me)
                 .where_prop(Prop::Category, Op::Le, Category::Building as i64);
-            let mut after = 0;
-            let (mut bx, mut by, mut bn, mut yard) = (0i64, 0i64, 0i64, 0i64);
-            let en_from = world.en_len;
-            let mut pax_n = 0usize;
-            loop {
+            while !scan.pages.done {
+                if !crate::breaker::urgent(105_000) {
+                    return false;
+                }
                 let page = page_buf();
-                let Ok((n, next)) = find.page(&mut page[..], after) else {
-                    break;
+                let Ok((n, next)) = find.page(&mut page[..32], scan.pages.after) else {
+                    return false;
                 };
                 charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
                 let rows = rows();
                 // get_many writes every value (0 where a property has none, e.g.
-            // PrimaryWeapon of an unarmed unit) and returns the first non-Ok
-            // status, so its error does not void the page.
-            if n > 0 && get_many(&page[..n], &OBJ_PROPS, &mut rows[..n * NP]) != Err(vera20k_sdk::Status::Refused) {
+                // PrimaryWeapon of an unarmed unit) and returns the first non-Ok
+                // status, so its error does not void the page.
+                if n > 0 {
+                    if get_many(&page[..n], &OBJ_PROPS, &mut rows[..n * NP]) == Err(vera20k_sdk::Status::Refused) { return false; }
+                    charge(COST_ROW_PROP * (n * NP) as i64);
+                    for i in 0..n {
+                        let r = &rows[i * NP..i * NP + NP];
+                        let (ty, category, cell, hp, mission) = (r[0], r[1], r[2], r[3], r[4]);
+                        if !on_map_cell(cell) || mission == NO_MISSION || ty == 0 {
+                            continue;
+                        }
+                        // W1c: one cache probe (`type_seen`); an own building's
+                        // kill watch stays where it was (armed ones only, below).
+                        let building = category == Category::Building as i64;
+                        let info = type_seen(ty, r[6] != 0, false);
+                        let armed = info.has(F_ARMED);
+                        if building {
+                            if world.own_bld_len < MAX_OWN_BLD {
+                                world.own_bld[world.own_bld_len] = Building {
+                                    handle: page[i],
+                                    ty,
+                                    cell,
+                                    hp: hp as i32,
+                                    cost: info.cost,
+                                    flags: info.flags,
+                                    defense: armed,
+                                    owner: 0,
+                                };
+                                world.own_bld_len += 1;
+                                if armed {
+                                    world.defense_value += i64::from(info.cost) * hp / 100 * my_fire / 100;
+                                    if world.seen.insert(page[i]) {
+                                        world.types.built(ty);
+                                    }
+                                    watch_kills(ty);
+                                }
+                                if info.has(F_DEPOT) && world.depot == 0 {
+                                    world.depot = page[i];
+                                }
+                            }
+                            continue;
+                        }
+                        if world.own_len == MAX_OWN {
+                            continue;
+                        }
+                        let (hits, gun) = row_hits(&info, category, page[i]);
+                        if r[8] != 0 && scan.pax_n < PAX {
+                            pax_buf()[scan.pax_n] = (r[8], ty, world.own_len);
+                            scan.pax_n += 1;
+                        }
+                        let support = !armed || info.has(F_HARVESTER) || info.has(F_MCV);
+                        let value = if support {
+                            0
+                        } else {
+                            i64::from(info.cost) * hp / 100 * my_fire / 100
+                        };
+                        let air = category == Category::Aircraft as i64;
+                        let handle = page[i];
+                        let moving = r[5] != 0;
+                        if let Some(prev) = world.track.update(handle, cell, 0, frame) {
+                            let dt = i64::from(frame - prev.frame);
+                            let d = dist(prev.cell, cell);
+                            if moving && !air && d >= 2 && (20..=90).contains(&dt) && info.speed > 0 {
+                                scan.speed_sum += d * 1000 * 1000 / (dt * i64::from(info.speed));
+                                scan.speed_n += 1;
+                            }
+                        }
+                        if world.seen.insert(handle) {
+                            world.types.built(ty);
+                        }
+                        watch_kills(ty);
+                        if info.has(F_HARVESTER) && scan.harv_n < scan.harv.len() {
+                            scan.harv[scan.harv_n] = handle;
+                            scan.harv_n += 1;
+                        }
+                        world.own[world.own_len] = OwnUnit {
+                            handle,
+                            ty,
+                            cell,
+                            hp: hp as i32,
+                            category: category as i8,
+                            mission: mission as i8,
+                            moving,
+                            armed,
+                            support,
+                            air,
+                            zone: -1,
+                            speed: info.speed,
+                            value: value as i32,
+                            hits,
+                            gun,
+                            carried: r[8] != 0,
+                        };
+                        world.own_len += 1;
+                        world.army_value += value;
+                    }
+                }
+                scan.pages.advance(next);
+            }
+            if !crate::breaker::urgent(125_000) {
+                return false;
+            }
+            if scan.pax_n > 0 {
+                let mut ids = [(0i64, 0i64); MAX_OWN];
+                for (k, u) in world.own[..world.own_len].iter().enumerate() {
+                    ids[k] = (u.handle, u.ty);
+                }
+                let own = &mut world.own[..world.own_len];
+                gunners(&pax_buf()[..scan.pax_n], &ids[..own.len()], |k, hits, gun| {
+                    if let Some(h) = hits {
+                        own[k].hits = h;
+                    }
+                    if gun != 0 {
+                        own[k].gun = gun;
+                    }
+                });
+            }
+            prof!("s.own");
+            // Harvesters seen before and missing now: lost unless still alive
+            // (docked in a refinery).
+            world.harv_now = scan.harv_n as i32;
+            world.harv.update(&scan.harv[..scan.harv_n], |h| {
+                charge(COST_GET);
+                get(Techno(h), Prop::Health).map_or(false, |hp| hp > 0)
+            });
+            if scan.speed_n >= 3 {
+                // Mean of this think's samples, folded in at 25%.
+                let sample = scan.speed_sum / scan.speed_n / 1000;
+                world.kspeed = ((world.kspeed * 3 + sample) / 4).clamp(5, 80);
+            }
+            prof!("s.harv");
+            // Zones of our ground combat units.
+            for u in world.own[..world.own_len].iter_mut() {
+                if !u.support && !u.air {
+                    u.zone = get(Cell(u.cell), Prop::Zone_Crusher).unwrap_or(-1) as i32;
+                    charge(COST_GET);
+                }
+            }
+            prof!("s.zones");
+            scan.home = true;
+        }
+        if !crate::commit::room(85_000) { return false; }
+        locate_home(world);
+        prof!("s.home");
+
+        super::disguise::begin(world.me, p().think_frames);
+        world.en_len = 0;
+        world.en_bld_len = 0;
+        true
+    }
+
+    fn read_enemy(world: &mut WorldView, frame: i32, scan: &mut Scan) -> bool {
+        let prev_frame = world.track.last_frame;
+        // 3. Enemy objects, with movement and kills.
+        while scan.enemy < world.enemies_len {
+            let e = scan.enemy;
+            let fire = i64::from(world.enemies[e].fire_pct);
+            let mut find = Find::objects()
+                .owned_by(House(world.enemies[e].handle))
+                .where_prop(Prop::Category, Op::Le, Category::Building as i64);
+            let (mut bx, mut by, mut bn, mut yard) = scan.center;
+            let en_from = scan.en_from;
+            while !scan.pages.done {
+                if !crate::breaker::urgent(105_000) {
+                    return false;
+                }
+                let page = page_buf();
+                let Ok((n, next)) = find.page(&mut page[..32], scan.pages.after) else {
+                    return false;
+                };
+                charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
+                let rows = rows();
+                // get_many writes every value (0 where a property has none, e.g.
+                // PrimaryWeapon of an unarmed unit) and returns the first non-Ok
+                // status, so its error does not void the page.
+                if n > 0 {
+                    if get_many(&page[..n], &OBJ_PROPS, &mut rows[..n * NP]) == Err(vera20k_sdk::Status::Refused) { return false; }
                     charge(COST_ROW_PROP * (n * NP) as i64);
                     for i in 0..n {
                         let r = &rows[i * NP..i * NP + NP];
@@ -482,9 +538,9 @@ impl FullMap {
                             continue;
                         }
                         let (hits, gun) = row_hits(&info, category, handle);
-                        if r[8] != 0 && pax_n < PAX {
-                            pax_buf()[pax_n] = (r[8], ty, world.en_len);
-                            pax_n += 1;
+                        if r[8] != 0 && scan.pax_n < PAX {
+                            pax_buf()[scan.pax_n] = (r[8], ty, world.en_len);
+                            scan.pax_n += 1;
                         }
                         world.en[world.en_len] = EnemyUnit {
                             handle,
@@ -509,22 +565,21 @@ impl FullMap {
                         }
                     }
                 }
-                if next == 0 {
-                    break;
-                }
-                after = next;
+                scan.center = (bx, by, bn, yard);
+                scan.pages.advance(next);
             }
-            if pax_n > 0 {
+            if scan.pax_n > 0 {
+                if !crate::commit::room(95_000) { return false; }
                 let mut ids = [(0i64, 0i64); MAX_EN];
                 let n = world.en_len - en_from;
                 for (k, u) in world.en[en_from..world.en_len].iter().enumerate() {
                     ids[k] = (u.handle, u.ty);
                 }
-                for p in pax_buf()[..pax_n].iter_mut() {
+                for p in pax_buf()[..scan.pax_n].iter_mut() {
                     p.2 -= en_from;
                 }
                 let en = &mut world.en[en_from..world.en_len];
-                gunners(&pax_buf()[..pax_n], &ids[..n], |k, hits, gun| {
+                gunners(&pax_buf()[..scan.pax_n], &ids[..n], |k, hits, gun| {
                     if let Some(h) = hits {
                         en[k].hits = h;
                     }
@@ -534,6 +589,11 @@ impl FullMap {
                 });
             }
             prof!("s.enemy");
+            scan.enemy += 1;
+            scan.center = Default::default();
+            scan.en_from = world.en_len;
+            scan.pages = Default::default();
+            scan.pax_n = 0;
             world.enemies[e].base = if yard != 0 {
                 yard
             } else if bn > 0 {
@@ -546,6 +606,7 @@ impl FullMap {
         // W1c: 4 and 5 (kills, clusters) are `derive`'s. The track keeps
         // the frame it compares against until then.
         world.track.prev_frame = prev_frame;
+        true
     }
 }
 
@@ -591,7 +652,8 @@ fn gunners(pax: &[(i64, i64, usize)], units: &[(i64, i64)], mut set: impl FnMut(
     charge(COST_STEP * (pax.len() * units.len()) as i64);
     for &(t, pty, idx) in pax {
         charge(COST_STEP * 4);
-        let Some(k) = units.iter().position(|u| u.0 == t) else { continue };
+        let Some(k) = units.binary_search_by_key(&t, |u| u.0).ok()
+            .or_else(|| units.iter().position(|u| u.0 == t)) else { continue };
         let tty = units[k].1;
         let ti = type_info(tty);
         if ti.has(F_GUNNER) {
@@ -648,8 +710,8 @@ pub fn weapon_status(world: &WorldView, s: usize, frame: i32) {
 
 impl Sensor for FullMap {
     fn sense(world: &mut WorldView, frame: i32) {
-        Self::read(world, frame);
-        Self::derive(world);
+        unsafe { SCAN = None; }
+        if Self::sense_read(world, frame, false) { Self::derive(world); }
     }
 
     fn track_own(world: &mut WorldView, _frame: i32) {
@@ -709,10 +771,16 @@ fn locate_home(world: &mut WorldView) {
     // The zone most of our ground units near home stand in.
     let mut best = (-1i32, 0i32);
     let near = world.home_radius * world.home_radius;
+    // Count each zone only once, retaining the near-unit tie order.
+    let mut counted = [-1i32; MAX_OWN];
+    let mut zones = 0;
     for u in &world.own[..world.own_len] {
         if u.zone < 0 || dist2(u.cell, home) > near {
             continue;
         }
+        if counted[..zones].contains(&u.zone) { continue; }
+        counted[zones] = u.zone;
+        zones += 1;
         let n = world.own[..world.own_len].iter().filter(|v| v.zone == u.zone).count() as i32;
         if n > best.1 {
             best = (u.zone, n);

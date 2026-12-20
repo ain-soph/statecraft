@@ -55,6 +55,8 @@ mod engage_log;
 #[cfg(feature = "play")]
 #[path = "engage_log_off.rs"]
 mod engage_log;
+mod breaker;
+mod commit;
 mod exec;
 // FASTTRACK D6: decision candidates and model features (shared by the
 // decision log and the model), and the model scoring layer.
@@ -121,6 +123,8 @@ struct Seat {
     rf_state: [i32; 4],
     deploy_nudges: i32,
     types_logged: bool,
+    pending_flush: Option<i32>,
+    deadline: breaker::Deadline,
     enter_gone_logs: i32,
 }
 
@@ -137,6 +141,8 @@ impl Seat {
         rf_state: [0; 4],
         deploy_nudges: 0,
         types_logged: false,
+        pending_flush: None,
+        deadline: breaker::Deadline::EMPTY,
         enter_gone_logs: 0,
     };
 }
@@ -273,6 +279,7 @@ fn add_seat(g: &mut Seats, raw: i64, now: i64, wrote: bool) {
     let s = g.len;
     let seat = &mut g.list[s];
     seat.house = raw;
+    seat.prod.reset_primary();
     seat.world.me = raw;
     // ft/k-crew K-04: the passenger events follow this house's riders.
     squad::crew_events::note_house(raw);
@@ -288,7 +295,8 @@ fn add_seat(g: &mut Seats, raw: i64, now: i64, wrote: bool) {
     g.len += 1;
     // p0/sc-port step 5: the seat's `hi` line.
     engage_log::hello(s, raw, now, frame());
-    let line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC: seat ")
         .num(s as i64)
         .text(" house ")
@@ -353,63 +361,108 @@ fn tick() {
     // W1b: a bot pages the ore scan only on its light frames (`ore_frame`).
     // An MCV's site scan takes those frames first (`mcv_frame`).
     let bot_phase = (frame + seats().shift).rem_euclid(think);
+    breaker::begin(split, bot_phase);
+    if split && seats().len == 1 {
+        let seat = &mut seats().list[0];
+        if seat.deadline.tick(frame) {
+            Line::new().text("SC sense").kv("f", frame.into())
+                .kv("max_gap", seat.deadline.worst.into()).kv("misses", seat.deadline.misses.into()).log();
+        }
+        if let Some(at) = seat.pending_flush {
+            finish_orders(seat, 0, House(seat.house), at);
+            // The old batch may have released its reserve. A new pass
+            // due this frame still needs its own commit allowance.
+            breaker::begin(split, bot_phase);
+        }
+    }
     let mcv_turn = split && mcv_frame(bot_phase) && seats().list[..seats().len].iter().any(|s| s.prod.mcv_pending);
     if seats().list[..seats().len].iter().any(|s| s.prod.on) && (!split || (ore_frame(bot_phase) && !mcv_turn)) {
         enter(L_OPERATIONS, frame);
-        production::ore_step(frame, split);
+        if crate::breaker::admit(50_000) {
+            production::ore_step(frame, split);
+        }
         prof!("ore");
     }
     for s in 0..seats().len {
         let seat = &mut seats().list[s];
         if get(House(seat.house), Prop::IsDefeated).unwrap_or(1) != 0 {
-            banter::defeated(s, seat.house, frame);
+            if crate::breaker::admit(50_000) {
+                banter::defeated(s, seat.house, frame);
+            }
             if !seat.types_logged {
                 seat.types_logged = true;
-                log_types(seat, s, frame);
+                if crate::breaker::admit(100_000) {
+                    log_types(seat, s, frame);
+                }
             }
             continue;
         }
         let phase = (frame + 4 * s as i32 + seats().shift).rem_euclid(think);
+        if split {
+            breaker::reserve_load(phase, seat.world.own_len + seat.world.en_len);
+        }
         let me = House(seat.house);
         // FASTTRACK L2: the decision log's mined income (log build only).
         #[cfg(not(feature = "play"))]
         if seat.prod.on {
-            production::log_frame(s, me, frame);
+            if crate::breaker::admit(50_000) {
+                production::log_frame(s, me, frame);
+            }
         }
         if seat.prod.on {
             // ft/j-place J-11 r2: the spot pack-up, frame by frame.
             base::evade::fast(s, me, frame);
         }
         model::set_seat(s);
-        if phase == 0 {
+        if split && seat.prod.on {
+            production::drain(&mut seat.prod, &seat.world, me, s);
+        }
+        if split && (16..=23).contains(&phase) && seat.prod.on {
+            production::resume_place(&mut seat.prod, &seat.world, me, frame);
+        }
+        if phase == 0 || (split && FullMap::pending()) {
             enter(L_PERCEPTION, frame);
             if split {
-                // W1c: the reads only (one snapshot, this frame); the rest
-                // of the perception pass on phase 1.
-                FullMap::sense_read(&mut seat.world, frame);
+                if FullMap::sense_read(&mut seat.world, frame, false) {
+                    seat.deadline.published = frame;
+                }
                 prof!("p0.sense");
             } else {
                 FullMap::sense(&mut seat.world, frame);
                 engage_log::sensing(s);
-                seat.ops.sync(&seat.world);
-                banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame);
+                if crate::breaker::admit(150_000) {
+                    seat.ops.sync(&seat.world);
+                }
+                if crate::breaker::admit(100_000) {
+                    banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame);
+                }
             }
             nudge_deploy(seat, frame);
-        } else if phase == 1 && split && seat.world.sensed {
+        }
+        if split && seat.world.sensed && seat.deadline.published == frame - 1 {
             // W1c: the perception pass's kills and clusters, from phase 0's
             // reads, and the roster; then (W1b) the banter of the
             // perception frame (its lines only).
             enter(L_PERCEPTION, frame);
-            FullMap::derive(&mut seat.world);
+            if crate::breaker::admit(200_000) {
+                FullMap::derive(&mut seat.world);
+            }
             prof!("p1.derive");
             engage_log::sensing(s);
-            seat.ops.sync(&seat.world);
+            if crate::breaker::admit(150_000) {
+                seat.ops.sync(&seat.world);
+            }
             prof!("p1.sync");
-            banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame - 1);
+            if crate::breaker::admit(100_000) {
+                banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame - 1);
+            }
             prof!("p1.banter");
-        } else if (phase == 2 || phase == 4) && split && seat.world.sensed {
+        }
+        if (phase == 2 || phase == 4) && split && seat.world.sensed {
             // W1b: this perception pass's danger map, ahead, in two parts.
-            squad::prebuild(&seat.world, s, u8::from(phase == 4));
+            if crate::breaker::admit(300_000) {
+                squad::prebuild(&seat.world, s, u8::from(phase == 4));
+            }
             prof!("p2.danger");
             if phase == 2 {
                 // ft/ops-fix: D3's incoming attacks for the strategy's think
@@ -418,75 +471,115 @@ fn tick() {
                 // the strategy and the read-ahead it took up to 440,000
                 // operations (fair smoke, Arabian Oasis, frame 25053).
                 enter(L_STRATEGY, frame);
-                operations::anticipate::observe(s, &seat.world, &mut seat.strat, frame + 1);
+                if crate::breaker::admit(270_000) {
+                    operations::anticipate::observe(s, &seat.world, &mut seat.strat, frame + 1);
+                }
                 prof!("p2.anticipate");
             } else {
                 // ft/ops-fix: the anti-air's assessment for phase 6's think.
                 enter(L_OPERATIONS, frame);
-                operations::air_defense::prepare(s, &seat.world, frame + 2);
+                if crate::breaker::urgent(200_000) {
+                    operations::air_defense::prepare(s, &seat.world, frame + 2);
+                }
                 prof!("p4.aa");
             }
         } else if phase == 3 && seat.world.sensed {
             enter(L_STRATEGY, frame);
             if !split {
                 // ft/d3-anticipate: incoming attacks, before the threat.
-                operations::anticipate::observe(s, &seat.world, &mut seat.strat, frame);
+                if crate::breaker::admit(200_000) {
+                    operations::anticipate::observe(s, &seat.world, &mut seat.strat, frame);
+                }
                 prof!("p3.anticipate");
             }
             // cap3 item 2: the enemy's spawners and what they launched.
-            operations::mother::scan(s, &seat.world, frame);
-            seat.strat.think(&seat.world, &mut seat.ops, frame, s);
+            if crate::breaker::admit(150_000) {
+                operations::mother::scan(s, &seat.world, frame);
+            }
+            if crate::breaker::admit(200_000) {
+                seat.strat.think(&seat.world, &mut seat.ops, frame, s);
+            }
         } else if phase == 6 && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            squad::claim(s, &mut seat.ops, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                squad::claim(s, &mut seat.ops, &seat.world, frame);
+            }
             prof!("p6.claim");
             // ft/d-defense items 5, 3: bunkers and the units bound to them.
-            operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, frame);
+            if crate::breaker::admit(150_000) {
+                operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, frame);
+            }
             prof!("p6.post");
             // ft/d-defense item 7: the home guard's size, tanks first.
-            operations::home_defense::guard(s, &mut seat.ops, &seat.world, &seat.strat, frame);
-            // cap4 item 4: the main battle tanks the home core lacks.
-            operations::home_defense::core_ask(s, &mut seat.prod, frame);
+            if crate::breaker::admit(100_000) {
+                operations::home_defense::guard(s, &mut seat.ops, &seat.world, &seat.strat, frame);
+                // cap4 item 4: the main battle tanks the home core lacks.
+                operations::home_defense::core_ask(s, &mut seat.prod, frame);
+            }
             // ft/d3-anticipate: the fronts, the second front's units, the
             // guard's budget for what is coming.
             operations::anticipate::set_seat(s);
-            operations::anticipate::plan(s, &mut seat.ops, &seat.world, frame);
+            if crate::breaker::admit(150_000) {
+                operations::anticipate::plan(s, &mut seat.ops, &seat.world, frame);
+            }
             // ft/y-aa: the mobile anti-air takes its units.
-            operations::air_defense::plan(s, &mut seat.ops, &seat.world, frame);
+            if crate::breaker::urgent(150_000) {
+                operations::air_defense::plan(s, &mut seat.ops, &seat.world, frame);
+            }
             // r6: production's threatened harvester, for the home guard.
             seat.strat.escort_cell = seat.prod.harv_threat_cell;
             seat.strat.escort_value = seat.prod.harv_threat_value;
             seat.strat.escort_frame = seat.prod.harv_threat_frame;
-            seat.ops.allocate(&seat.world, frame);
+            if crate::breaker::admit(200_000) {
+                seat.ops.allocate(&seat.world, frame);
+            }
             prof!("p6.alloc");
             // ft/i-special: the special operations (car bombs, IFV raids)
             // take their units before the main attack launches with them.
-            operations::ivan::plan(s, &mut seat.ops, &seat.world, frame);
-            operations::forward_build::plan(&mut seat.prod, &seat.world, frame);
+            if crate::breaker::admit(150_000) {
+                operations::ivan::plan(s, &mut seat.ops, &seat.world, frame);
+            }
+            if crate::breaker::admit(100_000) {
+                operations::forward_build::plan(&mut seat.prod, &seat.world, frame);
+            }
             // ft/j-place J-09: the escorted forward yard (Grand Cannons).
-            operations::forward_base::plan(s, &mut seat.prod, &mut seat.ops, &seat.world, frame);
-            operations::infiltrate::plan(s, &mut seat.ops, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                operations::forward_base::plan(s, &mut seat.prod, &mut seat.ops, &seat.world, frame);
+            }
+            if crate::breaker::admit(100_000) {
+                operations::infiltrate::plan(s, &mut seat.ops, &seat.world, frame);
+            }
             seat.ops.plan(&seat.world, &mut seat.strat, frame);
             prof!("p6.plan");
             squad::plan(s, &mut seat.ops, &seat.world, &seat.strat, frame);
             // ft/k-crew K-02: repair IFVs.
-            operations::mend::plan(s, &mut seat.ops, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                operations::mend::plan(s, &mut seat.ops, &seat.world, frame);
+            }
         } else if phase == 14 && split && seat.prod.on && seat.world.sensed {
             // W1b: `best_site` for the next frame's think.
             enter(L_OPERATIONS, frame);
-            production::pre_think(&mut seat.prod, &seat.world, frame + 1);
+            if crate::breaker::admit(150_000) {
+                production::pre_think(&mut seat.prod, &seat.world, frame + 1);
+            }
         } else if phase == 15 && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split);
+            if crate::breaker::admit(400_000) {
+                production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split);
+            }
         } else if (phase == 16 || phase == 17) && split && seat.prod.on && seat.world.sensed {
             // W1b: the think's idle harvesters (16) and MCVs (17).
             enter(L_OPERATIONS, frame);
-            production::think_late(&mut seat.prod, &seat.world, &mut seat.exec, s, u8::from(phase == 17) + 1);
+            if crate::breaker::admit(200_000) {
+                production::think_late(&mut seat.prod, &seat.world, &mut seat.exec, s, u8::from(phase == 17) + 1);
+            }
         } else if (phase == 19 || phase == 22) && seat.prod.on && seat.world.sensed {
             // FASTTRACK L2: the production decisions of the think at 15
             // (19) and the economy summary (22) for the decision log; the
             // play build does nothing.
-            production::log_step(&mut seat.prod, &seat.world, &seat.strat, s, frame, u8::from(phase == 22));
+            if crate::breaker::admit(100_000) {
+                production::log_step(&mut seat.prod, &seat.world, &seat.strat, s, frame, u8::from(phase == 22));
+            }
         } else if phase == 12 {
             // ft/ops-fix: the status lines before the field step. The step
             // stops at its own floor of what is left (`anticipate::FLOOR`)
@@ -496,58 +589,92 @@ fn tick() {
             // On the split schedule the operations' and modules' status
             // lines follow on phase 13 (`status_late`).
             if p().status_frames > 0 && frame % p().status_frames < think {
-                status(seat, s, frame);
+                if crate::breaker::admit(100_000) {
+                    status(seat, s, frame);
+                }
                 if !split {
-                    status_late(seat, s, frame);
+                    if crate::breaker::admit(100_000) {
+                        status_late(seat, s, frame);
+                    }
                 }
             }
             if seat.world.sensed {
                 // ft/d3-anticipate: the ground graph's survey and field.
                 enter(L_PERCEPTION, frame);
-                operations::anticipate::field_step(s, &seat.world, frame);
+                if crate::breaker::admit(150_000) {
+                    operations::anticipate::field_step(s, &seat.world, frame, frame);
+                }
                 prof!("p12.field");
             }
         } else if phase == 13 && split {
             // ft/ops-fix: the second half of phase 12's status lines (their
             // frame is the status frame's).
             if p().status_frames > 0 && (frame - 1) % p().status_frames < think {
-                status_late(seat, s, frame - 1);
+                if crate::breaker::admit(100_000) {
+                    status_late(seat, s, frame - 1);
+                }
             }
         } else if phase == 21 && seat.prod.on && seat.world.sensed {
             // r5-fix: the squad asks off the production think (smoke3 peak).
             enter(L_OPERATIONS, frame);
-            production::asks_step(&mut seat.prod, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                production::asks_step(&mut seat.prod, &seat.world, frame);
+            }
             if frame % 150 < think {
                 // ft/y-aa: the mobile anti-air's asks.
-                operations::air_defense::asks(s, &mut seat.prod, &seat.world, frame);
+                if crate::breaker::admit(100_000) {
+                    operations::air_defense::asks(s, &mut seat.prod, &seat.world, frame);
+                }
             }
             if frame % 900 < think {
                 // ft/i-special: the special operations' asks.
-                operations::ivan::asks(&mut seat.prod, &seat.world, frame);
-                operations::infiltrate::asks(&mut seat.prod, &seat.world, frame);
+                if crate::breaker::admit(100_000) {
+                    operations::ivan::asks(&mut seat.prod, &seat.world, frame);
+                }
+                if crate::breaker::admit(100_000) {
+                    operations::infiltrate::asks(&mut seat.prod, &seat.world, frame);
+                }
             }
         } else if phase == 27 && seat.prod.on && seat.world.sensed {
             // r6-fix: the harvesters' threat check and the expansion check
             // off the production think (r6 smoke peak 44-53%).
             enter(L_OPERATIONS, frame);
-            production::slow_step(&mut seat.prod, &seat.world, &mut seat.exec, frame, s);
+            if crate::breaker::admit(200_000) {
+                production::slow_step(&mut seat.prod, &seat.world, &mut seat.exec, frame, s);
+            }
             // ft/j-place J-01: war factory exits kept open.
-            production::exit_check(&mut seat.prod, &seat.world, me, frame);
+            if crate::breaker::admit(100_000) {
+                production::exit_check(&mut seat.prod, &seat.world, me, frame);
+            }
             // ft/j-place J-10: move the only yard to the next field.
-            base::evade::move_step(s, me, &seat.world, production::relocate_wish(&seat.prod, &seat.world), frame);
+            if crate::breaker::admit(150_000) {
+                base::evade::move_step(s, me, &seat.world, production::relocate_wish(&seat.prod, &seat.world), frame);
+            }
             // ft/j-place J-06: a naval yard out of reach: creep to the shore or move.
-            base::shore::step(s, me, &mut seat.prod, &seat.world, frame);
+            if crate::breaker::admit(150_000) {
+                base::shore::step(s, me, &mut seat.prod, &seat.world, frame);
+            }
             // ft/j-place J-07: our buildings lost, by place.
-            base::sites::watch(s, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                base::sites::watch(s, &seat.world, frame);
+            }
             if !split {
                 // W1c: the expansion check whole, on its frame.
-                production::expansion_parts(&mut seat.prod, &seat.world, s);
-                production::expansion_parts(&mut seat.prod, &seat.world, s);
+                if crate::breaker::admit(150_000) {
+                    production::expansion_parts(&mut seat.prod, &seat.world, s);
+                }
+                if crate::breaker::admit(150_000) {
+                    production::expansion_parts(&mut seat.prod, &seat.world, s);
+                }
             }
+        } else if phase == 29 && split && (seat.world.own_len + seat.world.en_len > 175) {
+            FullMap::sense_read(&mut seat.world, frame + 1, true);
         } else if (phase == 28 || phase == 29) && split && seat.prod.on && seat.world.sensed {
             // W1b: the expansion check's fields, 8 a frame.
             enter(L_OPERATIONS, frame);
-            production::expansion_parts(&mut seat.prod, &seat.world, s);
+            if crate::breaker::admit(150_000) {
+                production::expansion_parts(&mut seat.prod, &seat.world, s);
+            }
         } else if phase == 18 {
             // r5-fix: the per-type table off the status phase (both every
             // 1800 frames made that think 37% of the budget).
@@ -555,7 +682,9 @@ fn tick() {
             // log, so log more often while the base is in danger.
             let every = if seat.strat.level >= strategy::CRITICAL { 300 } else { p().types_frames.max(think) };
             if frame % every < think {
-                log_types(seat, s, frame);
+                if crate::breaker::admit(100_000) {
+                    log_types(seat, s, frame);
+                }
             }
         }
         if split && seat.world.sensed && (phase - 10).rem_euclid(tac) == 0 {
@@ -563,36 +692,67 @@ fn tick() {
             // started it; same frame value), before the superweapons' think
             // that follows the pass.
             enter(L_TACTICS, frame);
+            let large = seat.world.own_len + seat.world.en_len >= 162;
+            breaker::monitor(large);
             tactics_late(seat, s, me, frame - 1);
         }
+
         if (phase == 10 || phase == 25) && seat.world.sensed {
             // ft/t3-sw: the superweapons' think (10, after the tactics pass
             // moved our units) and a gather's check (25).
             enter(L_OPERATIONS, frame);
-            superweapons::think(s, seat.house, &seat.world, &seat.ops, frame, phase == 10);
+            if crate::breaker::admit(200_000) {
+                superweapons::think(s, seat.house, &seat.world, &seat.ops, frame, phase == 10);
+            }
             prof!("sw");
         }
         if split && seat.world.sensed && ahead_part(phase).is_some() {
             // W1c: the main attack's at-home target search, read ahead.
             let part = ahead_part(phase).unwrap_or(0);
-            seat.ops.prepare_attack_part(&seat.world, part, AHEAD_PARTS);
+            if crate::breaker::admit(300_000) {
+                seat.ops.prepare_attack_part(&seat.world, part, AHEAD_PARTS);
+            }
             prof!("ahead");
+        }
+        if split && seat.world.sensed && field_frame(phase) {
+            // ft/ops-bound: D3's survey or field in work, continued (the
+            // think's phase 12 starts them).
+            enter(L_PERCEPTION, frame);
+            if crate::breaker::admit(150_000) {
+                operations::anticipate::field_step(s, &seat.world, frame, frame - (phase - 12));
+            }
+        }
+        if split && seat.prod.on && seat.world.sensed && naval_frame(phase) {
+            // ft/ops-bound: the naval check of the think at phase 15 (every
+            // 3,000 frames), ahead in steps on light frames of its cycle.
+            enter(L_OPERATIONS, frame);
+            if crate::breaker::admit(100_000) {
+                production::naval_pre(&mut seat.prod, &seat.world, frame + 15 - phase);
+            }
         }
         if split && seat.prod.mcv_pending && seat.prod.on && seat.world.sensed && mcv_frame(phase) {
             // W1b: the MCV's site scan, one page a frame.
             enter(L_OPERATIONS, frame);
-            production::mcv_step(&mut seat.prod, &seat.world, &mut seat.exec);
+            if crate::breaker::admit(150_000) {
+                production::mcv_step(&mut seat.prod, &seat.world, &mut seat.exec);
+            }
         }
         prof!("phase");
         if seat.world.sensed && (phase - 9).rem_euclid(tac) == 0 {
             enter(L_TACTICS, frame);
-            FullMap::track_own(&mut seat.world, frame);
-            seat.exec.note_carried(&seat.world);
+            if crate::breaker::urgent(150_000) {
+                FullMap::track_own(&mut seat.world, frame);
+            }
+            if crate::breaker::urgent(100_000) {
+                seat.exec.note_carried(&seat.world);
+            }
             squad::reserve::set_seat(s);
             squad::march::set_seat(s);
             operations::anticipate::set_seat(s);
             seat.ops.tactics(&seat.world, &mut seat.strat, &mut seat.exec, frame);
-            operations::anticipate::tactics(s, &seat.ops, &seat.world, frame);
+            if crate::breaker::admit(100_000) {
+                operations::anticipate::tactics(s, &seat.ops, &seat.world, frame);
+            }
             squad::tactics(s, &mut seat.ops, &seat.world, &mut seat.strat, &mut seat.exec, frame);
             prof!("tac1");
             if !split {
@@ -605,6 +765,7 @@ fn tick() {
     model::end_frame(seats().len, frame); // FASTTRACK D6
     engage_log::end_frame(seats().len, frame);
     prof!("end");
+    breaker::finish(frame);
 }
 
 /// ft/ops-fix: the second half of a tactics pass started at `frame`: the
@@ -618,34 +779,69 @@ fn tactics_late(seat: &mut Seat, s: usize, me: House, frame: i32) {
     squad::reserve::set_seat(s);
     squad::march::set_seat(s);
     operations::anticipate::set_seat(s);
-    // ft/c-engage: the engagement lane's pass over all units.
-    squad::target::tactics(&seat.world, &mut seat.exec, frame, &seat.ops);
-    // cap3 item 2: answer the enemy's spawners (sink / intercept).
-    operations::mother::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
-    // ft/y-aa: the mobile anti-air (stations, escort, interception).
-    operations::air_defense::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
-    // ft/d-defense item 4: prism main tower, AA on falling troopers.
-    operations::defense_fire::tactics(s, &seat.world, &mut seat.exec, frame);
-    operations::bunker::tactics(s, &seat.world, &mut seat.exec, frame);
-    // ft/i-special: the special operations (after the others: their
-    // orders win this pass).
-    operations::ivan::tactics(&mut seat.ops, &seat.world, &mut seat.exec, frame);
-    operations::infiltrate::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
-    operations::forward_build::tactics(&mut seat.prod, &seat.world, frame);
-    operations::mend::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
-    // ft/j-place J-09: the forward yard's orders (escort, deploy, cannons).
-    operations::forward_base::tactics(s, &mut seat.prod, &mut seat.ops, &seat.world, &mut seat.exec, frame);
-    // p0/sc-port step 5: operation and engagement lines (SC1).
-    engage_log::after_tactics(s, &seat.ops, &seat.world, &seat.strat, frame);
-    if seat.prod.on {
-        production::deploy_infantry(&mut seat.prod, &seat.world, &mut seat.exec, frame);
-        // ft/j-place: pack the yard up when an attack would kill it.
+    if seat.prod.on && crate::breaker::urgent(115_000) {
         base::evade::step(s, me, &seat.world, &mut seat.exec, frame);
     }
-    seat.exec.flush(me);
+    // ft/c-engage: the engagement lane's pass over all units.
+    if crate::breaker::urgent(105_000) {
+        squad::target::tactics(&seat.world, &mut seat.exec, frame, &seat.ops);
+    }
+    // cap3 item 2: answer the enemy's spawners (sink / intercept).
+    if crate::breaker::admit(100_000) {
+        operations::mother::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    // ft/y-aa: the mobile anti-air (stations, escort, interception).
+    if crate::breaker::urgent(90_000) {
+        operations::air_defense::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    // ft/d-defense item 4: prism main tower, AA on falling troopers.
+    if crate::breaker::urgent(65_000) {
+        operations::defense_fire::tactics(s, &seat.world, &mut seat.exec, frame);
+    }
+    if crate::breaker::admit(100_000) {
+        operations::bunker::tactics(s, &seat.world, &mut seat.exec, frame);
+    }
+    // ft/i-special: the special operations (after the others: their
+    // orders win this pass).
+    if crate::breaker::admit(100_000) {
+        operations::ivan::tactics(&mut seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    if crate::breaker::admit(100_000) {
+        operations::infiltrate::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    if crate::breaker::admit(100_000) {
+        operations::forward_build::tactics(&mut seat.prod, &seat.world, frame);
+    }
+    if crate::breaker::urgent(50_000) {
+        operations::mend::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    // ft/j-place J-09: the forward yard's orders (escort, deploy, cannons).
+    if crate::breaker::admit(100_000) {
+        operations::forward_base::tactics(s, &mut seat.prod, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    }
+    // p0/sc-port step 5: operation and engagement lines (SC1).
+    if crate::breaker::admit(150_000) {
+        engage_log::after_tactics(s, &seat.ops, &seat.world, &seat.strat, frame);
+    }
+    if seat.prod.on {
+        if crate::breaker::admit(100_000) {
+            production::deploy_infantry(&mut seat.prod, &seat.world, &mut seat.exec, frame);
+        }
+    }
+    breaker::monitor(false);
+    finish_orders(seat, s, me, frame);
+}
+
+fn finish_orders(seat: &mut Seat, s: usize, me: House, frame: i32) {
+    seat.pending_flush = Some(frame);
+    if !seat.exec.flush(me) || !commit::room(145_000) {
+        return;
+    }
     // ft/m-march: the waypoint paths after the other orders.
     squad::march::track(frame);
-    squad::march::flush(s, me, frame);
+    if !squad::march::flush(s, me, frame) { return; }
+    seat.pending_flush = None;
+    breaker::committed();
     prof!("tac");
 }
 
@@ -679,6 +875,18 @@ fn ore_frame(phase: i32) -> bool {
     matches!(phase, 3 | 5 | 7 | 8 | 10 | 11 | 13 | 18 | 19 | 20 | 21 | 22 | 23 | 25 | 26)
 }
 
+/// ft/ops-bound: the light phases after phase 12 on which D3's survey or
+/// field in work goes on (before the next think's observation at 2).
+fn field_frame(phase: i32) -> bool {
+    matches!(phase, 16 | 20 | 23 | 26)
+}
+
+/// ft/ops-bound: the phases between the perception pass and the
+/// production think (15) on which the think's naval check runs ahead.
+fn naval_frame(phase: i32) -> bool {
+    matches!(phase, 7 | 8 | 11 | 14)
+}
+
 /// p0/sc-port W1b: the phases on which an MCV's site scan reads its next
 /// page (the ore frames but 18 and 21, which have steps of their own); the
 /// ore scan waits on them meanwhile.
@@ -701,7 +909,7 @@ fn nudge_deploy(seat: &mut Seat, frame: i32) {
     for u in seat.world.own_units() {
         if type_info(u.ty).has(F_MCV) && !u.moving {
             let units = [Techno(u.handle)];
-            let ok = me.order(&Order::deploy_mcv(&units)).is_ok();
+            let ok = crate::commit::send(me, &Order::deploy_mcv(&units)).is_ok();
             seat.deploy_nudges += 1;
             Line::new()
                 .text("SC: frame ")
@@ -724,7 +932,8 @@ fn status(seat: &Seat, s: usize, frame: i32) {
     base::sites::status(seat.house, s, frame);
     let w = &seat.world;
     let m = meter();
-    let line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC status f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -745,13 +954,14 @@ fn status(seat: &Seat, s: usize, frame: i32) {
     line.log();
     // r6: the operations on their own line (r5: the 240-byte line buffer
     // cut the status line after sniper).
-    let mut line = Line::new().text("SC status2 f=").num(i64::from(frame)).kv("seat", s as i64);
+    let mut line = Line::new();
+    line.text("SC status2 f=").num(i64::from(frame)).kv("seat", s as i64);
     for o in 1..OPS {
         if OP_NAMES[o] == "-" {
             continue;
         }
         let op = &seat.ops.ops[o];
-        line = line
+        line
             .text(" ")
             .text(OP_NAMES[o])
             .text("=")
@@ -762,7 +972,8 @@ fn status(seat: &Seat, s: usize, frame: i32) {
             .num(i64::from(op.squad.mode));
     }
     line.log();
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC stats f=")
         .num(i64::from(frame))
         .kv("seat", s as i64);
@@ -771,7 +982,7 @@ fn status(seat: &Seat, s: usize, frame: i32) {
             continue;
         }
         let op = &seat.ops.ops[o];
-        line = line
+        line
             .text(" ")
             .text(OP_NAMES[o])
             .text("=k")
@@ -789,12 +1000,14 @@ fn status(seat: &Seat, s: usize, frame: i32) {
         if o == 4 {
             // r6: four operations a line (r5: cut at 240 bytes).
             line.log();
-            line = Line::new().text("SC stats2 f=").num(i64::from(frame)).kv("seat", s as i64);
+            line = Line::new();
+            line.text("SC stats2 f=").num(i64::from(frame)).kv("seat", s as i64);
         }
     }
     line.log();
     let atk = &seat.ops.ops[operations::OP_ATTACK as usize];
-    let line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC stats3 f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -808,7 +1021,8 @@ fn status(seat: &Seat, s: usize, frame: i32) {
         .kv("escorts", i64::from(seat.strat.escorts))
         .kv("early_held", i64::from(seat.strat.early_held));
     line.log();
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC meter f=")
         .num(i64::from(frame))
         .kv("peak_est", m.peak)
@@ -818,7 +1032,7 @@ fn status(seat: &Seat, s: usize, frame: i32) {
         .kv("dropped_dead", m.dropped_dead)
         .kv("carried_skipped", m.carried_skipped);
     for l in 0..LAYERS {
-        line = line.kv(LAYER_NAMES[l], m.per_layer[l]);
+        line.kv(LAYER_NAMES[l], m.per_layer[l]);
     }
     line.log();
     exec::log_guards(&seat.exec, frame);
@@ -989,7 +1203,8 @@ fn log_harvester_death(victim: i64, killer_ty: i64) {
         let army = w.enemy_units().iter().filter(|e| e.armed).map(|e| util::dist2(e.cell, u.cell)).min().unwrap_or(i64::MAX);
         let mut nb = [0u8; 32];
         let killer = if killer_ty != 0 { vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(killer_ty).id(), &mut nb).unwrap_or("?") } else { "?" };
-        let line = Line::new()
+        let mut line = Line::new();
+        line
             .text("SC harv lost f=")
             .num(i64::from(seat.world.frame))
             .kv("seat", s as i64)
@@ -1062,10 +1277,11 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
     let t = &seat.world.types;
     let mut buf = [0u8; 32];
     for chunk in 0..t.len.div_ceil(8) {
-        let mut line = Line::new().text("SC types f=").num(i64::from(frame)).kv("seat", s as i64);
+        let mut line = Line::new();
+        line.text("SC types f=").num(i64::from(frame)).kv("seat", s as i64);
         for row in &t.rows[chunk * 8..(chunk * 8 + 8).min(t.len)] {
             let name = name_of(NameKind::TechnoType, TypeRef(row.ty).id(), &mut buf).unwrap_or("?");
-            line = line
+            line
                 .text(" ")
                 .text(name)
                 .text(":")
@@ -1082,7 +1298,8 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
         line.log();
     }
     let rf = &seat.refusals;
-    let mut line = Line::new()
+    let mut line = Line::new();
+    line
         .text("SC extra f=")
         .num(i64::from(frame))
         .kv("seat", s as i64)
@@ -1103,7 +1320,7 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
         }
         let (c, why, ty, n) = rf.keys[k];
         let name = if ty == 0 { "-" } else { name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?") };
-        line = line.num(i64::from(c)).text("/").num(i64::from(why)).text("/").text(name).text(":").num(i64::from(n)).text(",");
+        line.num(i64::from(c)).text("/").num(i64::from(why)).text("/").text(name).text(":").num(i64::from(n)).text(",");
     }
     line.log();
 }

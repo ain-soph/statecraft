@@ -18,12 +18,11 @@ pub fn say(frame: i32, seat: usize, house: i64, audience: Audience, trigger: &st
     #[cfg(feature = "play")]
     {
         let _ = (frame, seat, trigger, step);
-        match audience {
-            Audience::All => Line::new(),
-            Audience::Allies => Line::new().text("(to allies) "),
+        let mut line = Line::new();
+        if let Audience::Allies = audience {
+            line.text("(to allies) ");
         }
-        .text(text)
-        .say();
+        line.text(text).say();
     }
     #[cfg(not(feature = "play"))]
     Line::new()

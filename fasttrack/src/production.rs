@@ -272,9 +272,11 @@ struct Ore {
     /// p0/sc-port W1c: the frame the scan in progress started.
     started: i32,
     scans: i32,
+    /// ft/ops-bound: the first row of the strip in progress.
+    row: i64,
 }
 
-static mut ORE: Ore = Ore { val: [0; BLOCKS], stage: [0; BLOCKS], scanning: false, after: 0, next_scan: 0, started: 0, scans: 0 };
+static mut ORE: Ore = Ore { val: [0; BLOCKS], stage: [0; BLOCKS], scanning: false, after: 0, next_scan: 0, started: 0, scans: 0, row: 0 };
 
 fn ore() -> &'static mut Ore {
     // SAFETY: single-threaded module; no reference is kept across calls.
@@ -284,7 +286,20 @@ fn ore() -> &'static mut Ore {
 /// `find` pages `ore_step` reads a frame: 4 (r6), or 1 in the sc-port-1p
 /// variant (feature `ore_one_page`; DESIGN 2.4: the keep-or-rewrite test of
 /// this file runs with one page a frame).
-const ORE_PAGES: usize = if cfg!(feature = "ore_one_page") { 1 } else { 4 };
+#[cfg(feature = "ore_one_page")]
+const ORE_PAGES: usize = 1;
+
+/// ft/ops-bound: the scan reads the map in strips of `ORE_ROWS` rows of the
+/// grid's 256 columns (`Find::within`), and stops for the frame once a
+/// call used `ORE_OPS` of the engine's count (a page is at most ~12,000:
+/// 4 x 256 cells at 8 operations, its 64 results). A whole-map page could
+/// examine 16,384 cells: 4 of them took up to 231,000 operations in one
+/// frame (opsaudit `ore`). The cells past the grid (x or y from 256),
+/// which the block sums drop, are not read.
+#[cfg(not(feature = "ore_one_page"))]
+const ORE_ROWS: i64 = 4;
+#[cfg(not(feature = "ore_one_page"))]
+const ORE_OPS: i32 = 20_000;
 
 /// One step of the whole-map ore scan (a few `find` pages a frame), every
 /// `ore_scan_frames`; the finished scan replaces the published grid.
@@ -305,14 +320,24 @@ pub fn ore_step(frame: i32, from_start: bool) {
         o.scanning = true;
         o.started = frame;
         o.after = 0;
+        o.row = 0;
         o.stage = [0; BLOCKS];
         #[cfg(feature = "ore_one_page")]
         ore_audit::scan_started(frame);
     }
     let mut cells = [0i64; 64];
     let mut vals = [0i64; 64];
-    for _ in 0..ORE_PAGES {
+    #[cfg(not(feature = "ore_one_page"))]
+    let start = vera20k_sdk::budget_left();
+    #[cfg(feature = "ore_one_page")]
+    let pages = 0..ORE_PAGES;
+    #[cfg(not(feature = "ore_one_page"))]
+    let pages = core::iter::repeat(());
+    for _ in pages {
+        #[cfg(feature = "ore_one_page")]
         let mut find = Find::cells().where_prop(Prop::Ore, Op::Gt, 0);
+        #[cfg(not(feature = "ore_one_page"))]
+        let mut find = Find::cells().within(Cell::at(0, o.row as u16), (GRID as i64 * OB) as i32, ORE_ROWS as i32).where_prop(Prop::Ore, Op::Gt, 0);
         let Ok((n, next)) = find.page(&mut cells, o.after) else {
             o.scanning = false;
             o.next_scan = frame + 300;
@@ -332,6 +357,21 @@ pub fn ore_step(frame: i32, from_start: bool) {
                 ore_audit::add(c, vals[k]);
             }
         }
+        #[cfg(not(feature = "ore_one_page"))]
+        let next = if next != 0 {
+            next
+        } else {
+            // This strip is done: the next one, from its first cell.
+            o.row += ORE_ROWS;
+            o.after = 0;
+            if o.row < GRID as i64 * OB {
+                if start - vera20k_sdk::budget_left() >= ORE_OPS {
+                    return;
+                }
+                continue;
+            }
+            0
+        };
         if next == 0 {
             o.val = o.stage;
             o.scanning = false;
@@ -343,6 +383,10 @@ pub fn ore_step(frame: i32, from_start: bool) {
             return;
         }
         o.after = next;
+        #[cfg(not(feature = "ore_one_page"))]
+        if start - vera20k_sdk::budget_left() >= ORE_OPS {
+            return;
+        }
     }
 }
 
@@ -662,7 +706,8 @@ pub mod ore_audit {
         a.auditing = false;
         let blocks = o.val.iter().filter(|&&v| v > 0).count() as i64;
         let t = a.done;
-        let mut line = Line::new()
+        let mut line = Line::new();
+        line
             .text("SC ore scan")
             .kv("n", i64::from(a.n))
             .kv("f", i64::from(a.ended))
@@ -674,8 +719,8 @@ pub mod ore_audit {
             .kv("out_val", t.out_val)
             .kv("hash", i64::from(a.hash))
             .kv("diff", if a.has_ref { a.diff } else { -1 });
-        line = if a.first < 0 {
-            line.text(" first=-")
+        if a.first < 0 {
+            line.text(" first=-");
         } else {
             let b = a.first as usize;
             line.text(" first=")
@@ -685,8 +730,8 @@ pub mod ore_audit {
                 .text(":")
                 .num(i64::from(a.reference[b]))
                 .text("/")
-                .num(i64::from(a.corr[b]))
-        };
+                .num(i64::from(a.corr[b]));
+        }
         line.kv("logged_f", i64::from(frame)).log();
         let g = a.done_growth;
         Line::new()
@@ -753,7 +798,53 @@ pub struct Ask {
 const ASKS: usize = 8;
 const CANDS: usize = 48;
 
+// One frozen candidate list per construction queue. Retry scoring from
+// the first unconsumed cell, never replay a factory write.
+#[derive(Clone, Copy)]
+struct Placement {
+    ty: i64,
+    at: i32,
+    anchor: i64,
+    cells: [i64; 256],
+    more: bool,
+    pages: usize,
+    after: i64,
+    len: usize,
+    cursor: crate::commit::Cursor,
+    top: [(i64, i64); 8],
+    best: (i64, i64),
+}
+
+impl Placement {
+    const EMPTY: Self = Self {
+        ty: 0, at: 0, anchor: 0, cells: [0; 256], len: 0, more: false, pages: 0, after: 0,
+        cursor: crate::commit::Cursor::EMPTY, top: [(i64::MAX, 0); 8], best: (i64::MAX, 0),
+    };
+}
+
+pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
+    for kind in [K_BUILDING, K_DEFENSE] {
+        let k = kind as usize;
+        let job = &prod.placements[k];
+        if job.ty != 0 && crate::commit::room(250_000) {
+            let at = job.at;
+            if frame - at < 15 && prod.fq[k][0] == job.ty {
+                place(prod, world, me, kind, at);
+            } else {
+                prod.placements[k].ty = 0;
+            }
+            break;
+        }
+    }
+}
+
 pub struct Prod {
+    placements: [Placement; 2],
+    purchases: [(i64, i64); 6],
+    purchase_next: crate::commit::Cursor,
+    purchase_frame: i32,
+    tech_count: i32,
+    sale_next: Option<(i32, crate::commit::Cursor)>,
     pub on: bool,
     role_ty: [i64; B_ROLES],
     role_cost: [i32; B_ROLES],
@@ -787,6 +878,7 @@ pub struct Prod {
     pub j_skipped: i32,
     pub j_exit_blocked: i32,
     pub j_primary: i32,
+    j_primary_set: i64,
     pub j_exit_sold: i32,
     j_next_exit: i32,
     /// J-02: (power reserve, largest plant, defense drain); sales held by
@@ -862,6 +954,8 @@ pub struct Prod {
     air_raid_frame: i32,
     pub naval_ok: bool,
     next_naval_check: i32,
+    /// ft/ops-bound: `naval_reach` in steps ahead of its think.
+    naval: NavalJob,
     ore_avoid: [i32; BLOCKS],
     next_harv_check: i32,
     next_asks: i32,
@@ -975,6 +1069,17 @@ pub struct Prod {
 }
 
 impl Prod {
+    pub fn reset_primary(&mut self) {
+        self.j_primary_set = 0;
+        self.j_next_exit = 0;
+    }
+
+    pub fn ensure_primary(&mut self, me: House, factory: i64) -> Option<bool> {
+        prod_logic::ensure_primary(&mut self.j_primary_set, factory, || {
+            order(me, &Order::new(Command::TogglePrimaryFactory, 0, 0, &[Techno(factory)]))
+        })
+    }
+
     /// The type at the head of factory queue `kind` (0: none).
     pub fn queued(&self, kind: u8) -> i64 {
         self.fq[kind as usize][0]
@@ -1002,6 +1107,12 @@ impl Prod {
         fq: [[0; 4]; KINDS],
         ready_seen: [false; KINDS],
         place_fails: [0; 2],
+        placements: [Placement::EMPTY; 2],
+        purchases: [(0, 0); 6],
+        purchase_next: crate::commit::Cursor { next: 6 },
+        purchase_frame: 0,
+        tech_count: 0,
+        sale_next: None,
         last_place: 0,
         last_place_at: (0, 0),
         refused_at: [(0, 0); 8],
@@ -1011,6 +1122,7 @@ impl Prod {
         j_skipped: 0,
         j_exit_blocked: 0,
         j_primary: 0,
+        j_primary_set: 0,
         j_exit_sold: 0,
         j_next_exit: 0,
         j_power: (0, 0, 0),
@@ -1069,6 +1181,7 @@ impl Prod {
         air_raid_frame: 0,
         naval_ok: false,
         next_naval_check: 0,
+        naval: NavalJob::EMPTY,
         ore_avoid: [0; BLOCKS],
         next_harv_check: 0,
         next_asks: 0,
@@ -1303,7 +1416,7 @@ fn read_factories(prod: &mut Prod, me: House) {
 fn order(me: House, o: &Order) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    me.order(o).is_ok()
+    crate::commit::send(me, o).is_ok()
 }
 
 /// The nearest enemy base (its middle), or 0.
@@ -1417,7 +1530,9 @@ pub fn exit_check(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
     let mut blocked: [(i64, i64); 8] = [(0, 0); 8];
     let mut nb = 0;
     let mut free = 0i64;
+    let mut primary_present = false;
     for w in wfs {
+        primary_present |= w.handle == prod.j_primary_set;
         let (fw, fh) = foundation(w.ty);
         let exit = Rect { x0: cx(w.cell) + fw, y0: cy(w.cell) + 1, x1: cx(w.cell) + fw + 1, y1: cy(w.cell) + (fh / 2).max(1) };
         let blocker = blds.iter().find(|b| {
@@ -1434,19 +1549,33 @@ pub fn exit_check(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
         }
     }
     charge(COST_STEP * 4 * (blds.len() as i64));
+    // A full buffer may have omitted a live factory. A blocked exit
+    // alone also does not clear the engine's primary flag.
+    if !primary_present && blds.len() < world.own_bld.len() {
+        prod.j_primary_set = 0;
+    }
+    let mut attempted = false;
     for &(wf, b) in &blocked[..nb] {
         prod.j_exit_blocked += 1;
         let Some(bb) = blds.iter().find(|x| x.handle == b) else { continue };
         let role = class(bb.ty).role;
         let keep = type_info(bb.ty).has(F_YARD) || matches!(role, B_WARFACTORY | B_BARRACKS | B_REFINERY | B_SUPER | B_NAVAL_YARD | B_AIRFIELD);
         let what = if free != 0 {
-            let _ = order(me, &Order::new(Command::TogglePrimaryFactory, 0, 0, &[Techno(free)]));
-            prod.j_primary += 1;
-            "primary"
+            if attempted { continue; }
+            attempted = true;
+            match prod.ensure_primary(me, free) {
+                None => continue,
+                Some(true) => {
+                    prod.j_primary += 1;
+                    "primary"
+                }
+                Some(false) => "refused",
+            }
         } else if !keep {
-            let _ = order(me, &Order::sell(&[Techno(b)]));
-            prod.j_exit_sold += 1;
-            "sell"
+            if order(me, &Order::sell(&[Techno(b)])) {
+                prod.j_exit_sold += 1;
+                "sell"
+            } else { "refused" }
         } else {
             "stuck"
         };
@@ -1531,7 +1660,8 @@ fn wall_step(prod: &mut Prod, world: &WorldView, me: House, wfs: i32, frame: i32
                 prod.j_wall_sold += 1;
             }
         }
-        let line = Line::new()
+        let mut line = Line::new();
+        line
             .text("SC place wall_exits_sold f=")
             .num(i64::from(frame))
             .kv("n", prod.wall_ne as i64)
@@ -1541,7 +1671,7 @@ fn wall_step(prod: &mut Prod, world: &WorldView, me: House, wfs: i32, frame: i32
             .kv("posts", i64::from(prod.j_wall_posts))
             .kv("subs", i64::from(prod.j_wall_subs))
             .kv("mends", i64::from(prod.wall_mends));
-        m.log(line).log();
+        m.log(&mut line).log();
         prod.wall_ne = 0;
     }
 }
@@ -1565,6 +1695,7 @@ fn place_wall(prod: &mut Prod, me: House, ty: i64, frame: i32) {
         y1: corners.iter().map(|&c| cy(c)).max().unwrap_or(0),
     };
     while prod.wall_i < prod.wall_n {
+        if !crate::commit::room(65_000) { return; }
         let c = prod.wall_posts[prod.wall_i];
         prod.wall_i += 1;
         if !takes(c) {
@@ -1680,79 +1811,100 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     // its blast apart (not when placement keeps failing).
     let sw_gap = if crate::base::layout::is_key(ty, c.role) && !relaxed { crate::base::layout::enemy_sw_reach(world) } else { 0 };
     let mut gap_skips = 0;
-    let mut top = [(i64::MAX, 0i64); 8];
-    let radius = if reactor { radius.max(14) } else { radius };
-    let mut find = Find::cells()
-        .near(Cell(anchor), radius * 256)
-        .of_type(TypeRef(ty))
-        .seen_by(me)
-        .where_prop(Prop::Placeable, Op::Eq, 1);
-    let mut cells = [0i64; 64];
-    let mut after = 0;
-    let mut best = (i64::MAX, 0i64);
+    let mut job = core::mem::replace(&mut prod.placements[k], Placement::EMPTY);
+    if job.ty != ty || job.at != frame {
+        job = Placement { ty, at: frame, anchor, ..Placement::EMPTY };
+        job.more = true;
+    }
+    if job.more {
+        let radius = if reactor { radius.max(14) } else { radius };
+        let mut find = Find::cells().near(Cell(job.anchor), radius * 256)
+            .of_type(TypeRef(ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
+        while job.pages < 4 {
+            if !crate::commit::room(235_000) {
+                prod.placements[k] = job;
+                return;
+            }
+            let Ok((n, next)) = find.page(&mut job.cells[job.len..job.len + 64], job.after) else { break };
+            job.pages += 1;
+            job.len += n;
+            charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
+            if next == 0 { break; }
+            job.after = next;
+        }
+        job.more = false;
+    }
+    let anchor = job.anchor;
     let spread = matches!(c.role, B_DEFENSE | B_AA_DEFENSE | B_REFINERY) || ty == post.0;
     let o = ore();
-    for _ in 0..4 {
-        let Ok((n, next)) = find.page(&mut cells, after) else { break };
-        charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
-        for &raw in &cells[..n] {
-            if !crate::base::layout::site_ok(&keep, ty, c.role, raw, c.role == B_WARFACTORY, relaxed) || prod.refused_at.iter().any(|&r| r == (ty, raw)) {
-                prod.j_skipped += 1;
-                continue;
+    let mut top = job.top;
+    let mut best = job.best;
+    while job.cursor.next < job.len {
+        if !job.cursor.take(crate::commit::room(185_000)) {
+            job.top = top;
+            job.best = best;
+            prod.placements[k] = job;
+            return;
+        }
+        let raw = job.cells[job.cursor.next - 1];
+        if !crate::base::layout::site_ok(&keep, ty, c.role, raw, c.role == B_WARFACTORY, relaxed) || prod.refused_at.iter().any(|&r| r == (ty, raw)) {
+            prod.j_skipped += 1;
+            continue;
+        }
+        // J-07: sites lost twice kept off, lost once rebuilt, factories
+        // off where we keep losing; naval yards on the open sea.
+        let Some(lost_cost) = crate::base::sites::site_cost(world.me, raw, ty, c.role) else {
+            lost_skips += 1;
+            continue;
+        };
+        if c.role == B_NAVAL_YARD && !crate::base::sites::open_sea_ok(world, raw, ty, frame) {
+            continue;
+        }
+        // J-04: within the blast of another key building costs (the
+        // build area keeps buildings near each other, J-04 smoke: a
+        // hard 10-cell gap left no cell at all).
+        let gap_cost = if sw_gap > 0 {
+            let g = crate::base::layout::key_gap(&keep, ty, raw);
+            if g <= sw_gap {
+                gap_skips += 1;
             }
-            // J-07: sites lost twice kept off, lost once rebuilt, factories
-            // off where we keep losing; naval yards on the open sea.
-            let Some(lost_cost) = crate::base::sites::site_cost(world.me, raw, ty, c.role) else {
-                lost_skips += 1;
-                continue;
-            };
-            if c.role == B_NAVAL_YARD && !crate::base::sites::open_sea_ok(world, raw, ty, frame) {
-                continue;
+            (sw_gap + 1 - g).max(0) * 30
+        } else {
+            0
+        };
+        let d2 = dist2(raw, anchor);
+        // Others keep about 4 cells from the yard (room to pass) and
+        // off the ore.
+        let mut score = if spread { d2 } else { (d2 - 16).abs() };
+        if reactor {
+            // Each key building within 10 cells weighs as 10 cells off.
+            score = d2 + 100 * crate::base::layout::keys_near(world, raw, 10);
+        }
+        score += gap_cost + lost_cost;
+        let (bx, by) = (cx(raw) / OB, cy(raw) / OB);
+        if c.role != B_REFINERY && bx < GRID as i64 && by < GRID as i64 && o.val[(by as usize) * GRID + bx as usize] > 0 {
+            score += 200;
+        }
+        if tech {
+            // J-03: the 8 nearest go on to the danger check.
+            let mut at = top.len();
+            while at > 0 && score < top[at - 1].0 {
+                at -= 1;
             }
-            // J-04: within the blast of another key building costs (the
-            // build area keeps buildings near each other, J-04 smoke: a
-            // hard 10-cell gap left no cell at all).
-            let gap_cost = if sw_gap > 0 {
-                let g = crate::base::layout::key_gap(&keep, ty, raw);
-                if g <= sw_gap {
-                    gap_skips += 1;
-                }
-                (sw_gap + 1 - g).max(0) * 30
-            } else {
-                0
-            };
-            let d2 = dist2(raw, anchor);
-            // Others keep about 4 cells from the yard (room to pass) and
-            // off the ore.
-            let mut score = if spread { d2 } else { (d2 - 16).abs() };
-            if reactor {
-                // Each key building within 10 cells weighs as 10 cells off.
-                score = d2 + 100 * crate::base::layout::keys_near(world, raw, 10);
-            }
-            score += gap_cost + lost_cost;
-            let (bx, by) = (cx(raw) / OB, cy(raw) / OB);
-            if c.role != B_REFINERY && bx < GRID as i64 && by < GRID as i64 && o.val[(by as usize) * GRID + bx as usize] > 0 {
-                score += 200;
-            }
-            if tech {
-                // J-03: the 8 nearest go on to the danger check.
-                let mut at = top.len();
-                while at > 0 && score < top[at - 1].0 {
-                    at -= 1;
-                }
-                if at < top.len() {
-                    top.copy_within(at..7, at + 1);
-                    top[at] = (score, raw);
-                }
-            }
-            if score < best.0 {
-                best = (score, raw);
+            if at < top.len() {
+                top.copy_within(at..7, at + 1);
+                top[at] = (score, raw);
             }
         }
-        if next == 0 {
-            break;
+        if score < best.0 {
+            best = (score, raw);
         }
-        after = next;
+    }
+    if tech && !crate::commit::room(195_000) {
+        job.top = top;
+        job.best = best;
+        prod.placements[k] = job;
+        return;
     }
     if tech && best.1 != 0 {
         // ft/j-place J-03 (DESIGN §6-50): away from the approach and the
@@ -1860,6 +2012,7 @@ pub fn towers_status(prod: &Prod, s: usize, frame: i32) {
 /// here, the MCV's site scan whole, as before W1b.
 #[allow(clippy::too_many_arguments)]
 pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Exec, me: House, s: usize, frame: i32, split: bool) {
+    if prod.sale_next.is_some() || prod.purchase_next.next < 6 { return; }
     let p = p();
     // W1b: the think's `exec` work moved to `think_late`.
     let _ = exec;
@@ -1897,13 +2050,18 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         }
         if prod.fq[kind as usize][2] != 0 {
             prod.prof |= 1 << 0;
-            place(prod, world, me, kind, frame);
+            if crate::breaker::admit(200_000) {
+                place(prod, world, me, kind, frame);
+            }
         } else if prod.fq[kind as usize][0] == 0 {
             prod.place_fails[kind as usize] = 0;
         }
     }
 
     prof!("pt.place");
+    if !crate::breaker::admit(300_000) {
+        return;
+    }
     // The base as it stands (with what the building factories hold).
     let mut have = [0i32; B_ROLES];
     let mut yards = 0;
@@ -2006,6 +2164,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     }
 
     prof!("pt.mix");
+    if !crate::breaker::admit(230_000) {
+        return;
+    }
     // Ore and harvesters.
     let refineries: [i64; 16] = {
         let mut r = [0i64; 16];
@@ -2072,10 +2233,11 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     prod.guards = guards;
     let has_guard = prod.cands[..prod.cands_len].iter().any(|c| class(c.ty).guard);
     prod.guards_want = econ::home_guards_wanted(world.base_value, mix.en_air, i64::from(p.guard_per_base), p.guards_most, has_guard);
-    if frame >= prod.next_naval_check {
+    let naval_ready = prod.naval.think == frame && prod.naval.home == world.home && prod.naval.stage == 3;
+    if frame >= prod.next_naval_check && (!split || naval_ready || prod.role_ty[B_NAVAL_YARD as usize] == 0) {
         prod.next_naval_check = frame + 3000;
         prod.prof |= 1 << 7;
-        prod.naval_ok = prod.role_ty[B_NAVAL_YARD as usize] != 0 && naval_reach(world) != 0;
+        prod.naval_ok = prod.role_ty[B_NAVAL_YARD as usize] != 0 && naval_finish(&mut prod.naval, world, frame) != 0;
     }
     prod.harv_have = harvesters;
     prof!("pt.ore");
@@ -2086,11 +2248,16 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         (0, 0)
     } else if prod.pre_frame == frame {
         prod.pre_site
+    } else if split {
+        (0, 0)
     } else {
         best_site(world)
     };
     prod.pre_frame = 0;
     prof!("pt.site");
+    if !crate::breaker::admit(210_000) {
+        return;
+    }
 
     // Banked money while the war factories are busy (production-bound).
     let banked = prod.bank.step(prod.money, i64::from(p.bank_credits), frame);
@@ -2292,6 +2459,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     };
 
     prof!("pt.base");
+    if !crate::breaker::admit(180_000) {
+        return;
+    }
     expansion_tick(prod, world, yards, frame);
     prof!("pt.exptick");
 
@@ -2503,6 +2673,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         bids[2].priority = econ::expansion_priority(army_top, EXPAND_BID_FLOOR);
     }
     prof!("pt.bids");
+    if !crate::breaker::admit(140_000) {
+        return;
+    }
     // What is in production still costs its remainder.
     let mut committed = 0i64;
     for k in [K_BUILDING, K_DEFENSE, K_INFANTRY, K_VEHICLE, K_NAVAL, K_AIRCRAFT] {
@@ -2541,6 +2714,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     let model_on = model::ready(model::PROD);
     let rows = cfg!(not(feature = "play")) || model_on;
     let (tally, en_navy) = if rows { (own_tally(world), enemy_naval_def(world).0) } else { ([(0, 0); 11], 0) };
+    if !crate::commit::room(165_000) { return; }
     let mut qs = queues(
         prod,
         &QIn {
@@ -2583,6 +2757,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     if model_on {
         model_scores(&mut qs, s, bud.max(0));
     }
+    if !crate::commit::room(85_000) { return; }
     let mut picks = [PICK0; 6];
     prod_logic::allocate(&mut qs, bud, |q, queue, ch| {
         let mut xc = [crate::xp_logic::XCand { score: 0, ok: false, fav: false }; QCANDS + 1];
@@ -2605,9 +2780,13 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         &prod_log::Think { bi: &bi, mix: &mix, qs: &qs, picks: &picks, harvesters, committed, income, enemy_army },
         frame,
     );
+    prod.purchase_frame = frame;
+    prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
+    prod.purchases.fill((0, 0));
+    prod.purchase_next = crate::commit::Cursor::EMPTY;
     for (q, queue) in qs.iter().enumerate() {
         let Some(c) = queue.bought() else { continue };
-        let (kind, ty, cost) = (QKIND[q], c.ty, c.cost);
+        let (ty, cost) = (c.ty, c.cost);
         if ty == prod.mcv_ty
             && let Some((purpose, _)) = rq.mcv
         {
@@ -2617,30 +2796,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
                 prod.next_site = prod.expand_site;
             }
         }
-        if order(me, &Order::queue_production(TypeRef(ty))) {
-            prod.spent += cost;
-            crate::econ_e::note(&mut prod.e, kind, class(ty).role, ty == prod.harv_ty || ty == prod.mcv_ty, have[B_RADAR as usize] + have[B_AIRFIELD as usize], cost);
-            match kind {
-                K_BUILDING | K_DEFENSE => prod.started[class(ty).role as usize] += 1,
-                _ => {
-                    prod.units_started[kind as usize] += 1;
-                    if kind == K_VEHICLE {
-                        prod.spent_vehicles += cost;
-                    }
-                    if ty == prod.harv_ty {
-                        prod.harv_started += 1;
-                    } else if ty == prod.mcv_ty {
-                        prod.mcv_started += 1;
-                        prod.expands += i32::from(prod.next_mcv == MCV_EXPAND);
-                        prod.e.early_expands += i32::from(prod.next_mcv == MCV_EXPAND && prod.expand_why == crate::econ_e::WHY_EARLY);
-                    } else if let Some(a) = prod.asks.iter_mut().find(|a| a.ty == ty && a.count > 0 && a.until > frame) {
-                        a.count -= 1;
-                        prod.asked_started += 1;
-                    }
-                }
-            }
-        }
+        prod.purchases[q] = (ty, cost);
     }
+    drain(prod, world, me, s);
 
     prof!("pt.orders");
     // W1b: the idle harvesters' orders and the MCVs go on the next two
@@ -2658,7 +2816,8 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         } else {
             harvest_idle(prod, world, exec, frame, s);
         }
-        sell_dying(prod, world, me, s);
+        prod.sale_next = Some((world.frame, crate::commit::Cursor::EMPTY));
+        drain(prod, world, me, s);
     }
     if !split {
         // W1c: the MCVs now, the site scan's pages all on this frame (at
@@ -3717,6 +3876,46 @@ fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32,
     }
 }
 
+/// P0 continuation. Freeze selected types and costs before sending any.
+/// No yield between a host result and its accounting.
+pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
+    let frame = prod.purchase_frame;
+    while prod.purchase_next.next < 6 {
+        if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
+        let q = prod.purchase_next.next - 1;
+        let (ty, cost) = prod.purchases[q];
+        if ty == 0 { continue; }
+        let kind = QKIND[q];
+        if order(me, &Order::queue_production(TypeRef(ty))) {
+            prod.spent += cost;
+            crate::econ_e::note(&mut prod.e, kind, class(ty).role, ty == prod.harv_ty || ty == prod.mcv_ty, prod.tech_count, cost);
+            match kind {
+                K_BUILDING | K_DEFENSE => prod.started[class(ty).role as usize] += 1,
+                _ => {
+                    prod.units_started[kind as usize] += 1;
+                    if kind == K_VEHICLE {
+                        prod.spent_vehicles += cost;
+                    }
+                    if ty == prod.harv_ty {
+                        prod.harv_started += 1;
+                    } else if ty == prod.mcv_ty {
+                        prod.mcv_started += 1;
+                        prod.expands += i32::from(prod.next_mcv == MCV_EXPAND);
+                        prod.e.early_expands += i32::from(prod.next_mcv == MCV_EXPAND && prod.expand_why == crate::econ_e::WHY_EARLY);
+                    } else if let Some(a) = prod.asks.iter_mut().find(|a| a.ty == ty && a.count > 0 && a.until > frame) {
+                        a.count -= 1;
+                        prod.asked_started += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if prod.sale_next.is_some() && crate::commit::room(130_000) {
+        sell_dying(prod, world, me, s);
+    }
+}
+
 fn sell_dying(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
     use crate::base::layout as lay;
     let hp_pct = p().sell_hp_pct;
@@ -3726,7 +3925,14 @@ fn sell_dying(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
     // a kind; never a tank bunker.
     let yards = blds.iter().filter(|b| type_info(b.ty).has(F_YARD)).count();
     let def_power = blds.iter().any(|b| b.defense && lay::power_of(b.ty) < 0);
-    for b in blds {
+    let Some((version, cursor)) = prod.sale_next.as_mut() else { return };
+    if *version != world.frame {
+        *version = world.frame;
+        *cursor = crate::commit::Cursor::EMPTY;
+    }
+    while cursor.next < blds.len() {
+        if !cursor.take(crate::commit::room(150_000)) { return; }
+        let b = &blds[cursor.next - 1];
         if b.hp <= 0 {
             continue;
         }
@@ -3773,6 +3979,7 @@ fn sell_dying(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
             }
         }
     }
+    prod.sale_next = None;
 }
 
 /// MCVs (r4 fix; r4-mcv1: an expansion MCV stood on its ore field and was
@@ -4051,7 +4258,7 @@ fn placeable_step(prod: &mut Prod, world: &WorldView, me: House, anchor: i64, ra
 #[allow(clippy::too_many_arguments)]
 fn placeable_page(prod: &Prod, world: &WorldView, me: House, anchor: i64, radius: i64, from: i64, spare: bool, ss: &mut SiteScan) -> i64 {
     let mut find = Find::cells()
-        .near(Cell(anchor), (radius * 256) as i32)
+        .near(Cell(anchor), (radius.clamp(0, 32) * 256) as i32)
         .of_type(TypeRef(prod.yard_ty))
         .seen_by(me)
         .where_prop(Prop::Placeable, Op::Eq, 1);
@@ -4587,35 +4794,151 @@ fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: 
 
 // ---------------------------------------------- r5: naval reach, asks
 
-/// An enemy base a fleet launched near home could shell (a water zone
-/// within 14 cells of home with water in Dreadnought range of the base),
-/// else 0.
-fn naval_reach(world: &WorldView) -> i64 {
+/// ft/ops-bound: `naval_reach` as a job of single probes, so the think's
+/// check (every 3,000 frames: up to 255,000 operations in one frame on an
+/// 8-player map, opsaudit `pt.ore`) can run ahead on light frames of the
+/// same cycle (`naval_pre`) and the think finishes what is left. Same
+/// probes in the same order, the same result: the zone probes around home,
+/// then each enemy base's rings as `squad::logic::approach` (a ring's cell
+/// is probed only when nearer `from` than the ring's best so far).
+#[derive(Clone, Copy)]
+pub struct NavalJob {
+    /// The think frame it is for (0: none), and the snapshot's home.
+    think: i32,
+    home: i64,
+    /// 1: zone probes, 2: enemy bases, 3: done.
+    stage: u8,
+    /// Zone probe: ring index and direction.
+    zr: usize,
+    zk: usize,
+    zone: i64,
+    /// Enemy, ring radius, direction, the ring's best distance so far
+    /// (`found`: there is one).
+    e: usize,
+    r: i64,
+    d: usize,
+    found: bool,
+    best: i64,
+    result: i64,
+}
+
+impl NavalJob {
+    /// All zero: `Prod` (in the seats' static) stays out of the wasm data
+    /// segment.
+    const EMPTY: Self = Self { think: 0, home: 0, stage: 0, zr: 0, zk: 0, zone: 0, e: 0, r: 0, d: 0, found: false, best: 0, result: 0 };
+}
+
+/// `squad::logic::approach`'s directions (unit vectors x 100).
+const NAVAL_DIRS: [(i64, i64); 16] = [
+    (100, 0), (92, 38), (71, 71), (38, 92), (0, 100), (-38, 92), (-71, 71), (-92, 38),
+    (-100, 0), (-92, -38), (-71, -71), (-38, -92), (0, -100), (38, -92), (71, -71), (92, -38),
+];
+/// `naval_reach`'s `approach(base, 25, 8, ...)`: rings from 23 down while
+/// above 9.
+const NAVAL_R0: i64 = 23;
+const NAVAL_RMIN: i64 = 9;
+/// Operations of one ahead step (the engine's count, this call's own).
+const NAVAL_OPS: i32 = 40_000;
+
+/// One probe; false when the job is done.
+fn naval_probe(j: &mut NavalJob, world: &WorldView) -> bool {
     use crate::squad::{cell, push::water, xy};
-    if world.home == 0 {
-        return 0;
-    }
-    let mut zone = -2;
-    'probe: for r in [6i64, 10, 14] {
-        for k in 0..16 {
-            let a = k as f64 * core::f64::consts::PI / 8.0;
+    match j.stage {
+        1 => {
+            let r = [6i64, 10, 14][j.zr];
+            let a = j.zk as f64 * core::f64::consts::PI / 8.0;
             let (dx, dy) = ((r as f64 * libm_cos(a)) as i64, (r as f64 * libm_sin(a)) as i64);
-            let z = water(crate::util::cell_at(cx(world.home) + dx, cy(world.home) + dy));
+            let z = water(crate::util::cell_at(cx(j.home) + dx, cy(j.home) + dy));
             if z >= 0 {
-                zone = z;
-                break 'probe;
+                j.zone = z;
+                j.stage = 2;
+                j.e = 0;
+                j.r = NAVAL_R0;
+                j.d = 0;
+                j.found = false;
+                return true;
             }
+            j.zk += 1;
+            if j.zk == 16 {
+                j.zk = 0;
+                j.zr += 1;
+                if j.zr == 3 {
+                    j.stage = 3;
+                    j.result = 0;
+                    return false;
+                }
+            }
+            true
         }
-    }
-    if zone < 0 {
-        return 0;
-    }
-    for e in &world.enemies[..world.enemies_len] {
-        if e.base != 0 && crate::squad::logic::approach(xy(e.base), 25, 8, xy(world.home), |c| water(cell(c)) == zone).is_some() {
-            return e.base;
+        2 => {
+            while j.e < world.enemies_len && world.enemies[j.e].base == 0 {
+                j.e += 1;
+            }
+            if j.e >= world.enemies_len {
+                j.stage = 3;
+                j.result = 0;
+                return false;
+            }
+            let base = world.enemies[j.e].base;
+            let (t, from) = (xy(base), xy(j.home));
+            let (dx, dy) = NAVAL_DIRS[j.d];
+            let c = (t.0 + dx * j.r / 100, t.1 + dy * j.r / 100);
+            if c.0 >= 1 && c.1 >= 1 {
+                let dd = (c.0 - from.0) * (c.0 - from.0) + (c.1 - from.1) * (c.1 - from.1);
+                if (!j.found || dd < j.best) && water(cell(c)) == j.zone {
+                    j.found = true;
+                    j.best = dd;
+                }
+            }
+            j.d += 1;
+            if j.d == 16 {
+                j.d = 0;
+                if j.found {
+                    j.stage = 3;
+                    j.result = base;
+                    return false;
+                }
+                j.r -= 2;
+                if !(j.r > NAVAL_RMIN && j.r > 0) {
+                    j.e += 1;
+                    j.r = NAVAL_R0;
+                }
+            }
+            true
         }
+        _ => false,
     }
-    0
+}
+
+fn naval_start(j: &mut NavalJob, world: &WorldView, think: i32) {
+    *j = NavalJob { think, home: world.home, stage: if world.home == 0 { 3 } else { 1 }, ..NavalJob::EMPTY };
+}
+
+/// lib.rs, light phases before the think at `think` (split schedule): a
+/// step of the naval check that think will make (`NAVAL_OPS` at most).
+pub fn naval_pre(prod: &mut Prod, world: &WorldView, think: i32) {
+    if think < prod.next_naval_check || prod.role_ty[B_NAVAL_YARD as usize] == 0 {
+        return;
+    }
+    let j = &mut prod.naval;
+    if j.think != think || j.home != world.home {
+        naval_start(j, world, think);
+    }
+    let start = vera20k_sdk::budget_left();
+    while j.stage != 3 && start - vera20k_sdk::budget_left() < NAVAL_OPS {
+        naval_probe(j, world);
+    }
+}
+
+/// The think's naval check: the job ahead when it is this think's (same
+/// snapshot). Only the unsplit module may run the full search here.
+fn naval_finish(j: &mut NavalJob, world: &WorldView, frame: i32) -> i64 {
+    if j.think != frame || j.home != world.home {
+        naval_start(j, world, frame);
+    }
+    while j.stage != 3 && naval_probe(j, world) {}
+    j.think = 0;
+    j.result
 }
 
 fn libm_cos(a: f64) -> f64 {

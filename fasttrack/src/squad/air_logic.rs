@@ -82,6 +82,7 @@ impl Bounds {
         }
     }
 
+    #[cfg(test)]
     pub fn contains(&self, x: i64, y: i64) -> bool {
         Self::keys(x, y).into_iter().enumerate().all(|(k, v)| v >= self.lo[k] && v <= self.hi[k])
     }
@@ -130,9 +131,16 @@ impl AirMap {
     pub fn reset(&mut self, bounds: &Bounds) {
         self.fire.fill(0);
         self.n = 0;
-        for t in 0..NT {
-            let (x, y) = centre(t);
-            self.open[t] = bounds.contains(x, y);
+        // Intersect x, x+y and x-y intervals once per row.
+        self.open.fill(false);
+        for row in 0..TW {
+            let y = centre(row * TW).1;
+            if y < bounds.lo[1] || y > bounds.hi[1] { continue; }
+            let lo = bounds.lo[0].max(bounds.lo[2] - y).max(bounds.lo[3] + y);
+            let hi = bounds.hi[0].min(bounds.hi[2] - y).min(bounds.hi[3] + y);
+            let a = ((lo + TILE - 1 - TILE / 2).max(0) / TILE).min(TW as i64) as usize;
+            let b = ((hi + TILE - TILE / 2).max(0) / TILE).min(TW as i64) as usize;
+            if a < b { self.open[row * TW + a..row * TW + b].fill(true); }
         }
     }
 
@@ -1363,5 +1371,22 @@ mod tests {
         assert_eq!(chain_lost_memo(&f, &sky(&m), t, 0, &mut memo), Some(hot));
         let mid = usize::from(f.came[usize::from(f.came[t])]);
         assert_eq!(chain_lost_memo(&f, &sky(&m), mid, 0, &mut memo), chain_lost(&f, &sky(&m), mid, 0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn row_intersections_match_tile_test() {
+    let mut map = AirMap::EMPTY;
+    for d in 0..40 {
+        let mut b = Bounds::NONE;
+        b.add(d, 200);
+        b.add(270, 30 + d);
+        b.grow(d);
+        map.reset(&b);
+        for t in 0..NT {
+            let (x, y) = centre(t);
+            assert_eq!(map.open[t], b.contains(x, y));
+        }
     }
 }

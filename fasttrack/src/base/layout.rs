@@ -20,12 +20,13 @@ pub fn foot_debug(at: i64) {
     let mut v = [0i64; 16 * 7];
     let _ = get_many(&cells, &props, &mut v);
     for row in 0..4 {
-        let mut line = Line::new().text("SC foot x=").num(cx(at)).kv("y", cy(at)).kv("row", row as i64);
+        let mut line = Line::new();
+        line.text("SC foot x=").num(cx(at)).kv("y", cy(at)).kv("row", row as i64);
         for i in row * 4..row * 4 + 4 {
             let (c, r) = (cells[i], &v[i * 7..i * 7 + 7]);
-            line = line.text(" ").cell(c).text(":");
+            line.text(" ").cell(c).text(":");
             for (k, x) in r.iter().enumerate() {
-                line = line.num(if k == 6 { i64::from(*x != 0) } else { *x }).text(if k < 6 { "/" } else { "" });
+                line.num(if k == 6 { i64::from(*x != 0) } else { *x }).text(if k < 6 { "/" } else { "" });
             }
         }
         line.log();
@@ -41,11 +42,12 @@ pub fn cells_debug(tag: &str, cells: &[i64]) {
     let props = [Prop::LandType.0, Prop::Ore.0, Prop::Obstructed.0, Prop::Height.0, Prop::Overlay.0, Prop::Passable_Track.0];
     let mut v = [0i64; 8 * 6];
     let _ = get_many(cells, &props, &mut v[..cells.len() * 6]);
-    let mut line = Line::new().text("SC cells ").text(tag);
+    let mut line = Line::new();
+    line.text("SC cells ").text(tag);
     for (i, &c) in cells.iter().enumerate() {
-        line = line.text(" ").cell(c).text(":");
+        line.text(" ").cell(c).text(":");
         for k in 0..6 {
-            line = line.num(v[i * 6 + k]).text(if k < 5 { "/" } else { "" });
+            line.num(v[i * 6 + k]).text(if k < 5 { "/" } else { "" });
         }
     }
     line.log();
@@ -630,9 +632,9 @@ impl EdgeMap {
         n
     }
 
-    pub fn log(&self, mut line: Line) -> Line {
+    pub fn log<'a>(&self, line: &'a mut Line) -> &'a mut Line {
         for (k, name) in [" top=", " bottom=", " left=", " right="].iter().enumerate() {
-            line = line.text(name).text(core::str::from_utf8(&self.s[k][..self.len[k]]).unwrap_or("?"));
+            line.text(name).text(core::str::from_utf8(&self.s[k][..self.len[k]]).unwrap_or("?"));
         }
         line
     }

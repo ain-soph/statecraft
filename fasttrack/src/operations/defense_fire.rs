@@ -125,9 +125,18 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     let mut used = [0i64; MAX_TOWERS];
     let mut used_n = 0;
     if prism != 0 && blds.iter().any(|b| b.ty == prism) {
+        let mut towers = [(0, 0); crate::perception::MAX_OWN_BLD];
+        let mut n = 0;
+        for b in blds.iter().filter(|b| b.ty == prism && b.hp > 0) {
+            towers[n] = (b.handle, b.cell);
+            n += 1;
+        }
         for _ in 0..4 {
             let mut best = (0i64, 0i64, 0i64); // value, target, tower
-            for e in world.enemy_units() {
+            for (i, e) in world.enemy_units().iter().enumerate() {
+                if i % 8 == 0 && !crate::breaker::urgent(60_000) {
+                    return;
+                }
                 if e.air || e.category != Category::Vehicle as i8 || !e.armed || e.harvester {
                     continue;
                 }
@@ -135,17 +144,17 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
                     continue;
                 }
                 let mut tower = (i64::MAX, 0i64);
-                for b in blds.iter().filter(|b| b.ty == prism && b.hp > 0) {
-                    let d = dist2(b.cell, e.cell);
-                    if d > PRISM_CELLS * PRISM_CELLS || used[..used_n].contains(&b.handle) {
+                for &(handle, cell) in &towers[..n] {
+                    let d = dist2(cell, e.cell);
+                    if d > PRISM_CELLS * PRISM_CELLS || used[..used_n].contains(&handle) {
                         continue;
                     }
                     // A tower beside a main tower supports it.
                     let support = used[..used_n].iter().filter(|&&t| t > 0).any(|&t| {
-                        blds.iter().any(|m| m.handle == t && dist2(m.cell, b.cell) <= SUPPORT_CELLS * SUPPORT_CELLS)
+                        towers[..n].iter().any(|&(h, c)| h == t && dist2(c, cell) <= SUPPORT_CELLS * SUPPORT_CELLS)
                     });
                     if !support && d < tower.0 {
-                        tower = (d, b.handle);
+                        tower = (d, handle);
                     }
                 }
                 if tower.1 != 0 {
@@ -178,6 +187,9 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     let mut taken = [0i64; MAX_TOWERS];
     let mut taken_n = 0;
     for &(tower, cell) in &aa[..aa_n] {
+        if !crate::breaker::urgent(60_000) {
+            return;
+        }
         // Busy on a falling trooper already (still high): leave it.
         let cur = target_of(tower);
         if cur != 0 && st.sent[..st.sent_len].iter().any(|x| x.tower == tower && x.target == cur) && agl(cur) >= DROP_MIN_AGL {
@@ -185,13 +197,13 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
             taken_n += 1;
             continue;
         }
-        let mut find = Find::objects()
+        let scoped = || Find::objects()
             .near(Cell(cell), (AA_CELLS * 256) as i32)
             .seen_by(me)
             .where_prop(Prop::Category, Op::Eq, Category::Infantry as i64)
             .where_prop(Prop::Relation, Op::Eq, Relation::Enemy as i64);
         let mut page = [0i64; 24];
-        let Ok((n, _)) = find.page(&mut page, 0) else { continue };
+        let Some(n) = crate::util::nearby(scoped, &mut page) else { continue };
         charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
         let mut best = (0i64, 0i64);
         for &h in &page[..n] {

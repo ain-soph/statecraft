@@ -325,9 +325,35 @@ pub fn allocate<A: Copy>(qs: &mut [Queue<A>; QUEUES], money: i64, mut choose: im
     }
 }
 
+/// Command 24 toggles rather than assigns. None means no order was needed.
+/// Keep the last accepted handle through failed switches and blocked exits.
+pub fn ensure_primary(current: &mut i64, factory: i64, send: impl FnOnce() -> bool) -> Option<bool> {
+    if *current == factory {
+        return None;
+    }
+    let ok = send();
+    if ok {
+        *current = factory;
+    }
+    Some(ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_toggle_is_not_replayed_across_exit_checks() {
+        let mut current = 0;
+        assert_eq!(ensure_primary(&mut current, 41, || true), Some(true));
+        assert_eq!(ensure_primary(&mut current, 41, || panic!("duplicate toggle")), None);
+        assert_eq!(ensure_primary(&mut current, 52, || false), Some(false));
+        assert_eq!(ensure_primary(&mut current, 41, || panic!("lost primary")), None);
+        assert_eq!(ensure_primary(&mut current, 52, || true), Some(true));
+        assert_eq!(ensure_primary(&mut current, 52, || panic!("duplicate switch")), None);
+        assert_eq!(ensure_primary(&mut current, 41, || true), Some(true));
+        assert_eq!(current, 41);
+    }
 
     type Q = Queue<u8>;
 

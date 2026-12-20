@@ -376,6 +376,7 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
     st.states = [0; 4];
     let me_k = st.n;
     for i in 0..me_k {
+        if !crate::breaker::urgent(105_000) { return; }
         let kh = st.k[i].handle;
         let Some(u) = world.own_units().iter().find(|u| u.handle == kh && u.hp > 0) else { continue };
         let kp = xy(u.cell);

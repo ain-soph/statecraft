@@ -411,7 +411,7 @@ impl State {
         self.posts[..self.n].iter().any(|p| p.crew[..p.crew_n].contains(&h))
     }
 
-    fn log(&mut self, line: Line) {
+    fn log(&mut self, line: &Line) {
         if self.logged < LOG_MOST {
             self.logged += 1;
             line.log();
@@ -422,7 +422,7 @@ impl State {
     /// builds only (call sites are `cfg`'d too, so the play build has
     /// neither the strings nor the count).
     #[cfg(not(feature = "play"))]
-    fn rlog(&mut self, line: Line) {
+    fn rlog(&mut self, line: &Line) {
         if self.rlogged < RLOG_MOST {
             self.rlogged += 1;
             line.log();
@@ -486,7 +486,13 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     }
     sync_posts(st, world, frame);
     dog_posts(st, world, frame);
+    if !crate::breaker::admit(110_000) {
+        return;
+    }
     bind_crews(st, ops, world, frame);
+    if !crate::breaker::admit(100_000) {
+        return;
+    }
     reconcile_reactors(st, frame);
     fill(st, ops, world, prod, frame);
     #[cfg(not(feature = "play"))]
@@ -776,9 +782,10 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 fill_cands(st.seat, ops, world, &p, any, ty, frame);
                 let mut buf = [0u8; 32];
                 let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?");
-                let mut line = Line::new().text("SC post fill f=").num(i64::from(frame)).text(" tank at ").cell(p.site).text(" ty=");
-                line = line.text(name).kv("refill", i64::from(p.filled_once));
-                st.log(line);
+                let mut line = Line::new();
+                line.text("SC post fill f=").num(i64::from(frame)).text(" tank at ").cell(p.site).text(" ty=");
+                line.text(name).kv("refill", i64::from(p.filled_once));
+                st.log(&line);
             }
         }
         missing[p.kind as usize] += (want - have) as i32;
@@ -996,8 +1003,7 @@ fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32)
             st.pending_at = anchor_for(TANK, k);
             st.pending_since = frame;
             st.builds[TANK as usize] += 1;
-            let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("spare", spare);
-            st.log(line);
+            st.log(Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("spare", spare));
             return;
         }
         if prod.post_ok[BATTLE as usize] && frame >= crate::params::p().defense_frame && st.n < MAX_POSTS {
@@ -1018,8 +1024,7 @@ fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32)
                 st.pending_at = at;
                 st.pending_since = frame;
                 st.builds[BATTLE as usize] += 1;
-                let line = Line::new().text("SC post build f=").num(i64::from(frame)).text(" battle at ").cell(at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("cost", cost);
-                st.log(line);
+                st.log(Line::new().text("SC post build f=").num(i64::from(frame)).text(" battle at ").cell(at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("cost", cost));
                 return;
             }
         }
@@ -1148,13 +1153,14 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
         }
     }
     for &(kind, site, inside, pc) in &new_lines[..nl] {
-        let mut line = Line::new().text("SC post in f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[kind as usize]).text(" at ").cell(site).kv("inside", i64::from(inside)).kv("PassengerCount", pc);
+        let mut line = Line::new();
+        line.text("SC post in f=").num(i64::from(frame)).text(" ").text(KIND_NAMES[kind as usize]).text(" at ").cell(site).kv("inside", i64::from(inside)).kv("PassengerCount", pc);
         if kind == REACTOR {
             // The house's power output (each initiate inside: +100).
             charge(2 * COST_GET);
-            line = line.kv("house_power", get(House(world.me), Prop::PowerOutput).unwrap_or(-1)).kv("drain", get(House(world.me), Prop::PowerDrain).unwrap_or(-1));
+            line.kv("house_power", get(House(world.me), Prop::PowerOutput).unwrap_or(-1)).kv("drain", get(House(world.me), Prop::PowerDrain).unwrap_or(-1));
         }
-        st.log(line);
+        st.log(&line);
     }
 }
 

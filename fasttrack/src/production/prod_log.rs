@@ -608,7 +608,7 @@ fn econ_write(prod: &Prod, world: &WorldView, s: usize, frame: i32) {
 }
 
 /// Water around the base (16 probes at 6, 10, 14 cells), and whether it
-/// reaches an enemy base (as `naval_reach`).
+/// reaches an enemy base (as the production think's naval check).
 fn water(world: &WorldView) -> (bool, bool) {
     use crate::squad::{cell, push::water, xy};
     if world.home == 0 {

@@ -454,6 +454,11 @@ fn weapon_hits(weapon: &str) -> u8 {
 // -------------------------------------------------------------------- Log
 
 /// A log line without `core::fmt` (which the engine's load checks refuse).
+/// ft/ops-bound: the builder writes in place (`&mut self`): moving the
+/// 240-byte line through every call (`self` by value) took 8,245
+/// operations for an 11-field line, in place 4,187 (opsaudit bench, with
+/// the digits pushed as bytes and no character-boundary search unless the
+/// text is cut).
 pub struct Line {
     buf: [u8; 240],
     len: usize,
@@ -467,17 +472,29 @@ impl Line {
         }
     }
 
-    pub fn text(mut self, text: &str) -> Self {
-        let mut end = text.len().min(self.buf.len() - self.len);
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    pub fn text(&mut self, text: &str) -> &mut Self {
+        let room = self.buf.len() - self.len;
+        let mut end = text.len();
+        if end > room {
+            end = room;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
         }
-        self.buf[self.len..self.len + end].copy_from_slice(&text.as_bytes()[..end]);
-        self.len += end;
+        self.push(&text.as_bytes()[..end])
+    }
+
+    /// Bytes that fit (`text` cuts at a character boundary; digits are
+    /// ASCII).
+    fn push(&mut self, bytes: &[u8]) -> &mut Self {
+        let at = self.len;
+        let n = bytes.len().min(self.buf.len() - at);
+        self.buf[at..at + n].copy_from_slice(&bytes[..n]);
+        self.len = at + n;
         self
     }
 
-    pub fn num(self, value: i64) -> Self {
+    pub fn num(&mut self, value: i64) -> &mut Self {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
         let mut rest = value.unsigned_abs();
@@ -489,16 +506,18 @@ impl Line {
                 break;
             }
         }
-        let line = if value < 0 { self.text("-") } else { self };
-        line.text(core::str::from_utf8(&digits[at..]).unwrap_or("?"))
+        if value < 0 {
+            self.push(b"-");
+        }
+        self.push(&digits[at..])
     }
 
     /// `key=value`, with a leading space.
-    pub fn kv(self, key: &str, value: i64) -> Self {
+    pub fn kv(&mut self, key: &str, value: i64) -> &mut Self {
         self.text(" ").text(key).text("=").num(value)
     }
 
-    pub fn cell(self, cell: i64) -> Self {
+    pub fn cell(&mut self, cell: i64) -> &mut Self {
         self.num(cx(cell)).text(",").num(cy(cell))
     }
 
@@ -515,4 +534,22 @@ impl Line {
             log(text);
         }
     }
+}
+
+/// One owner-indexed page per house. Never issue a map-wide object scan.
+/// None means the caller cannot establish that an area is clear.
+pub fn nearby(mut query: impl FnMut() -> Find, out: &mut [i64]) -> Option<usize> {
+    let mut houses = [0i64; 16];
+    let (n, next) = Find::houses().page(&mut houses, 0).ok()?;
+    if next != 0 { return None; }
+    let mut used = 0;
+    for &house in &houses[..n] {
+        if !crate::commit::room(60_000) { return None; }
+        let (count, more) = query().owned_by(House(house)).page(&mut out[used..], 0).ok()?;
+        used += count;
+        if used == out.len() { break; }
+        if more != 0 { return None; }
+    }
+    out[..used].sort_unstable();
+    Some(used)
 }

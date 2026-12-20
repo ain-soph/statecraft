@@ -351,27 +351,28 @@ fn destroys(dmg: i64, hp: i64, frames: i64, me: i64) -> bool {
 
 /// Turns the repair on for yard `h` (hurt, under fire), once per yard
 /// until it is whole again.
-fn ensure_repair(e: &mut Ev, s: usize, me: House, h: i64, frame: i32) {
+fn ensure_repair(e: &mut Ev, s: usize, me: House, h: i64, frame: i32) -> bool {
     let pct = hp_pct(h);
     if e.repair_h == h {
         if pct >= 100 {
             e.repair_h = 0;
         }
-        return;
+        return true;
     }
     if pct >= 100 || pct <= 0 {
-        return;
+        return true;
     }
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    let _ = me.order(&Order::toggle_repair(&[Techno(h)]));
-    e.repair_h = h;
+    let ok = crate::commit::send(me, &Order::toggle_repair(&[Techno(h)])).is_ok();
+    if !crate::commit::accepted(&mut e.repair_h, h, ok) { return false; }
     e.repair_frame = frame;
     e.repairs += 1;
     if e.logs < LOG_MOST * 2 {
         e.logs += 1;
         Line::new().text("SC evade repair f=").num(i64::from(frame)).kv("seat", s as i64).kv("yard", h).kv("hp", i64::from(pct)).log();
     }
+    true
 }
 
 /// `Fire` of a jet: a shot at one of a seat's yards (the target object, or
@@ -403,7 +404,8 @@ pub fn on_air_fire(r: &EventRecord) {
         } else if r.other == 0 && on_map_cell(r.cell) {
             // A cell shot: the yard whose foundation holds it.
             charge(crate::exec::COST_FIND_PAGE);
-            let one = Find::objects().within(Cell(cell_at(cx(r.cell) - 3, cy(r.cell) - 3)), 4, 4).owned_by(House(e.me)).first();
+            let mut first = [0i64; 1];
+            let one = Find::objects().within(Cell(cell_at(cx(r.cell) - 3, cy(r.cell) - 3)), 4, 4).owned_by(House(e.me)).page(&mut first, 0).map_or(0, |_| first[0]);
             let h = one;
             if h != NO_HANDLE && h != 0 {
                 let ty = get(Techno(h), Prop::Type).unwrap_or(0);
@@ -496,7 +498,6 @@ pub fn fast(s: usize, me: House, frame: i32) {
             // Still unfolding (a pack-up now is refused): when it is done.
             return;
         }
-        e.inc_frame = 0;
         charge(COST_GET * 3);
         let (Ok(cell), Ok(ty), Ok(hp)) = (get(Techno(yard), Prop::Cell), get(Techno(yard), Prop::Type), get(Techno(yard), Prop::Health)) else { return };
         if get(Techno(yard), Prop::Owner).unwrap_or(0) != me.0 || hp <= 0 {
@@ -508,8 +509,9 @@ pub fn fast(s: usize, me: House, frame: i32) {
         let fc = if e.jet_fc_yard == yard && frame - e.jet_fc_frame <= 30 { e.jet_fc } else { 0 };
         let wave = e.shot_sum.max(fc);
         if !destroys(wave, hp, 30, me.0) {
+            if !ensure_repair(e, s, me, yard, frame) { return; }
+            e.inc_frame = 0;
             e.spot_skip += 1;
-            ensure_repair(e, s, me, yard, frame);
             if e.logs < LOG_MOST * 2 {
                 e.logs += 1;
                 Line::new().text("SC evade spot_skip f=").num(i64::from(frame)).kv("seat", s as i64).kv("yard", yard).kv("hp", hp).kv("shots", e.shot_sum).kv("fc", fc).log();
@@ -522,7 +524,8 @@ pub fn fast(s: usize, me: House, frame: i32) {
         charge(COST_ORDER);
         crate::exec::meter().orders += 1;
         let one = [Techno(yard)];
-        let _ = me.order(&Order::new(Command::UndeployBuilding, 0, 0, &one));
+        let ok = crate::commit::send(me, &Order::new(Command::UndeployBuilding, 0, 0, &one)).is_ok();
+        if !crate::commit::accepted(&mut e.inc_frame, 0, ok) { return; }
         e.state = S_SPOT;
         e.why = W_SPOT;
         e.yard = yard;
@@ -585,7 +588,7 @@ pub fn fast(s: usize, me: House, frame: i32) {
         e.projs = [0; 16];
         charge(COST_ORDER);
         crate::exec::meter().orders += 1;
-        let _ = me.order(&Order::deploy_mcv(&[Techno(e.mcv)]));
+        let _ = crate::commit::send(me, &Order::deploy_mcv(&[Techno(e.mcv)]));
         e.tries = 1;
         e.next_act = frame + SPOT_RETRY;
         spot_log(e, s, "spot_deploy", frame);
@@ -647,7 +650,7 @@ pub fn fast(s: usize, me: House, frame: i32) {
     }
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
-    let _ = me.order(&Order::deploy_mcv(&[Techno(e.mcv)]));
+    let _ = crate::commit::send(me, &Order::deploy_mcv(&[Techno(e.mcv)]));
     e.tries += 1;
     e.next_act = frame + SPOT_RETRY;
     spot_log(e, s, "spot_redeploy", frame);
@@ -698,7 +701,7 @@ fn mcv_micro(e: &mut Ev, s: usize, me: House, frame: i32) {
                 let to = cell_at(cx(mc) - dy * 3 * side / d, cy(mc) + dx * 3 * side / d);
                 charge(COST_ORDER);
                 crate::exec::meter().orders += 1;
-                let _ = me.order(&Order::new(Command::Move, to, 0, &[Techno(m)]));
+                let _ = crate::commit::send(me, &Order::new(Command::Move, to, 0, &[Techno(m)]));
                 e.sidesteps += 1;
                 if e.logs < LOG_MOST * 2 {
                     e.logs += 1;
@@ -729,9 +732,9 @@ fn mcv_micro(e: &mut Ev, s: usize, me: House, frame: i32) {
             // ft/cap2: the 6 cells the rule below means (the search was 3:
             // the first order went out at 3 cells and the drone stood in
             // the foundation before the MCV had turned).
-            let mut fd = Find::objects().near(Cell(mc), 6 * 256).of_type(TypeRef(drone_type()));
+            let scoped = || Find::objects().near(Cell(mc), 6 * 256).of_type(TypeRef(drone_type()));
             charge(crate::exec::COST_FIND_PAGE);
-            let Ok((nd, _)) = fd.page(&mut dr, 0) else { continue };
+            let Some(nd) = crate::util::nearby(scoped, &mut dr) else { continue };
             for &d in &dr[..nd] {
                 charge(COST_GET * 2);
                 if get(Techno(d), Prop::Owner).unwrap_or(0) == me.0 || get(Techno(d), Prop::Target).unwrap_or(0) != m {
@@ -755,7 +758,7 @@ fn mcv_micro(e: &mut Ev, s: usize, me: House, frame: i32) {
                     let to = away_from(mc, dc, 5);
                     charge(COST_ORDER);
                     crate::exec::meter().orders += 1;
-                    let _ = me.order(&Order::new(Command::Move, to, 0, &[Techno(m)]));
+                    let _ = crate::commit::send(me, &Order::new(Command::Move, to, 0, &[Techno(m)]));
                     e.drone_flees += 1;
                     e.drone_last = frame;
                     Line::new().text("SC evade drone_flee f=").num(i64::from(frame)).kv("seat", s as i64).kv("mcv", m).kv("drone", d).kv("reason", e.dep_refused.1).text(" from ").cell(mc).text(" to ").cell(to).log();
@@ -763,7 +766,7 @@ fn mcv_micro(e: &mut Ev, s: usize, me: House, frame: i32) {
                 }
                 charge(COST_ORDER);
                 crate::exec::meter().orders += 1;
-                let _ = me.order(&Order::deploy_mcv(&[Techno(m)]));
+                let _ = crate::commit::send(me, &Order::deploy_mcv(&[Techno(m)]));
                 let _ = z;
                 e.drone_deploys += 1;
                 e.drone_last = frame;
@@ -1120,6 +1123,7 @@ fn idle(e: &mut Ev, s: usize, me: House, world: &WorldView, frame: i32) {
     let mut fl: Option<Fliers> = None;
     let mut best: Option<(i64, i64, u8, i32, i64)> = None; // (pct, yard handle, why, eta, approach)
     for b in yards.iter().filter(|b| b.flags & F_YARD != 0 && b.hp > 0) {
+        if !crate::commit::room(155_000) { break; }
         let (armor, strength) = crate::base::threat::body(b.ty);
         let hp = i64::from(strength) * i64::from(b.hp) / 100;
         // User 12-19: "面对超级武器一般是不躲避的，只是维修。除非确定要被炸毁"
@@ -1199,7 +1203,7 @@ fn idle(e: &mut Ev, s: usize, me: House, world: &WorldView, frame: i32) {
     }
     let Some((pct, yard, why, eta, approach)) = best else { return };
     let Some(b) = yards.iter().find(|b| b.handle == yard) else { return };
-    pack(e, s, me, world, b.handle, b.ty, b.cell, why, frame);
+    if !pack(e, s, me, world, b.handle, b.ty, b.cell, why, frame) { return; }
     Line::new()
         .text("SC evade pack f=")
         .num(i64::from(frame))
@@ -1218,12 +1222,12 @@ fn idle(e: &mut Ev, s: usize, me: House, world: &WorldView, frame: i32) {
 
 /// Sends the pack-up of yard `yard` (also J-10's move).
 #[allow(clippy::too_many_arguments)]
-fn pack(e: &mut Ev, _s: usize, me: House, world: &WorldView, yard: i64, ty: i64, cell: i64, why: u8, frame: i32) {
+fn pack(e: &mut Ev, _s: usize, me: House, world: &WorldView, yard: i64, ty: i64, cell: i64, why: u8, frame: i32) -> bool {
     charge(COST_ORDER);
     crate::exec::meter().orders += 1;
     let one = [Techno(yard)];
-    let _ = me.order(&Order::new(Command::UndeployBuilding, 0, 0, &one));
-    e.state = S_PACK;
+    let ok = crate::commit::send(me, &Order::new(Command::UndeployBuilding, 0, 0, &one)).is_ok();
+    if !crate::commit::accepted(&mut e.state, S_PACK, ok) { return false; }
     e.why = why;
     e.yard = yard;
     e.yard_ty = ty;
@@ -1244,6 +1248,7 @@ fn pack(e: &mut Ev, _s: usize, me: House, world: &WorldView, yard: i64, ty: i64,
         }
     }
     e.packs += 1;
+    true
 }
 
 fn packing(e: &mut Ev, s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
@@ -1708,8 +1713,7 @@ pub fn relocate(s: usize, me: House, world: &WorldView, yard: i64, site: i64, fr
         return false;
     }
     let Some(b) = world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == yard) else { return false };
-    e.why = W_MOVE;
-    pack(e, s, me, world, b.handle, b.ty, b.cell, W_MOVE, frame);
+    if !pack(e, s, me, world, b.handle, b.ty, b.cell, W_MOVE, frame) { return false; }
     // `pack` sets the site to the yard's; the move's goes in once the MCV
     // shows (`packing` keeps `why`).
     e.dest = site;

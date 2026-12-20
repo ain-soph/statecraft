@@ -270,8 +270,8 @@ fn step(k: usize, frame: i32) {
             // No order of ours: only the Hunt watch.
             l.ordered = frame;
         } else {
-            order(&l, frame);
-            l.ordered = frame;
+            let ok = order(&l, frame);
+            if !crate::commit::accepted(&mut l.ordered, frame, ok) { return; }
             let delay = frame - l.at;
             s.delay_max = s.delay_max.max(delay);
             s.delay_sum += delay;
@@ -293,22 +293,22 @@ fn step(k: usize, frame: i32) {
         return;
     }
     if get(Techno(l.passenger), Prop::Mission).unwrap_or(-1) == Mission::Hunt as i64 {
-        s.hunts += 1;
         if l.target == -1 {
             l.command = Command::Guard;
             l.target = NO_HANDLE;
         }
-        order(&l, frame);
+        if !order(&l, frame) { return; }
+        s.hunts += 1;
         Line::new().text("SC crewev hunt f=").num(i64::from(frame)).kv("p", l.passenger).kv("landed_f", i64::from(l.at)).log();
     }
     s.landed[k] = Some(l);
 }
 
-fn order(l: &Landed, _frame: i32) {
+fn order(l: &Landed, _frame: i32) -> bool {
     charge(COST_ORDER);
     meter().orders += 1;
     let units = [Techno(l.passenger)];
-    let _ = House(l.house).order(&Order::new(l.command, l.target, 0, &units));
+    crate::commit::send(House(l.house), &Order::new(l.command, l.target, 0, &units)).is_ok()
 }
 
 pub fn status(frame: i32) {
