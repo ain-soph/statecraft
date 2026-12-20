@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 echo "== host tests"
-cargo test --workspace
+${SC_CARGO:-cargo} test --workspace
 
 echo "== eval/ unit tests (pair.py)"
 python3 -m unittest discover -s eval/tests
@@ -36,15 +36,15 @@ if grep -n '^\[profile\.[a-z]*\.package\.' Cargo.toml crates/*/Cargo.toml probes
 fi
 
 echo "== debug wasm build"
-cargo build --target wasm32-unknown-unknown --workspace
+${SC_CARGO:-cargo} build --target wasm32-unknown-unknown --workspace
 python3 scripts/check-wasm.py target/wasm32-unknown-unknown/debug/*.wasm
 
 echo "== release wasm build -> ${OUT:-out}/"
 scripts/build-wasm.sh
 
 echo "== fasttrack host tests and release bots"
-cargo test --locked --manifest-path fasttrack/tests/host/Cargo.toml
-cargo test --locked --manifest-path fasttrack/src/banter/test/Cargo.toml
+${SC_CARGO:-cargo} test --locked --manifest-path fasttrack/tests/host/Cargo.toml
+${SC_CARGO:-cargo} test --locked --manifest-path fasttrack/src/banter/test/Cargo.toml
 OUT="${OUT:-out}" fasttrack/build-bots.sh
 
 echo "check.sh: all passed"

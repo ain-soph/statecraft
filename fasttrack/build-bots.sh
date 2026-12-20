@@ -10,7 +10,10 @@
 # Both play the same game (the play build only skips the log work).
 # Each file is checked with the new repo's engine-free bot load check
 # (../scripts/check-wasm.py; CHECK_WASM overrides).
+# SC_CARGO (default cargo) runs the builds, e.g. a wrapper that takes a
+# shared build slot on a host other builds share.
 set -eu
+CARGO_CMD=${SC_CARGO:-cargo}
 OUT=${OUT:-$(dirname "$0")/../out}
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 cd "$(dirname "$0")"
@@ -28,9 +31,9 @@ else
 fi
 export SC_PORT_BUILD
 # One target directory per variant, so neither copies the other's artifact.
-cargo build --target wasm32-unknown-unknown --locked --release --features play --target-dir target/sc-fast
+$CARGO_CMD build --target wasm32-unknown-unknown --locked --release --features play --target-dir target/sc-fast
 cp "target/sc-fast/$REL" "$OUT/sc-fast.wasm.tmp"
-cargo build --target wasm32-unknown-unknown --locked --release --target-dir target/sc-fast-log
+$CARGO_CMD build --target wasm32-unknown-unknown --locked --release --target-dir target/sc-fast-log
 cp "target/sc-fast-log/$REL" "$OUT/sc-fast-log.wasm.tmp"
 for n in sc-fast sc-fast-log; do
     mv "$OUT/$n.wasm.tmp" "$OUT/$n.wasm"
