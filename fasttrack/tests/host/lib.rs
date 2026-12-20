@@ -61,3 +61,6 @@ pub mod bunker_entry;
 pub mod binding;
 #[path = "../../src/base/coverage.rs"]
 mod coverage;
+
+#[path = "../../src/squad/intercept.rs"]
+pub mod intercept;

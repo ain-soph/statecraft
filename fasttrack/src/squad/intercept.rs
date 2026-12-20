@@ -1,0 +1,244 @@
+//! Local S3 air buckets for one tactics pass. Each occupied cell has
+//! one representative per class, independent of the number of aircraft.
+use crate::shared_grid::{CELLS, block};
+
+pub const DISK: usize = 0;
+pub const ZEP: usize = 1;
+pub const OTHER: usize = 2;
+
+// Intersection of the weapon disk and a complete 8x8 tile. For
+// common ranges this replaces up to eight square roots per query.
+const fn disks<const N: usize>(r: i64) -> [u64; N] {
+    let mut masks = [0; N];
+    let side = 8 + 2 * r;
+    let mut i = 0;
+    while i < N {
+        let x = i as i64 % side - r;
+        let y = i as i64 / side - r;
+        let mut row = 0;
+        while row < 8 {
+            let d = r * r - (y - row) * (y - row);
+            if d >= 0 {
+                let w = d.isqrt();
+                let lo = if x - w < 0 { 0 } else { x - w };
+                let hi = if x + w > 7 { 7 } else { x + w };
+                if lo <= hi {
+                    masks[i] |= ((2u64 << hi) - (1u64 << lo)) << (row * 8);
+                }
+            }
+            row += 1;
+        }
+        i += 1;
+    }
+    masks
+}
+
+fn disk(r: i64) -> &'static [u64] {
+    static CLOSE: [u64; 144] = disks(2);
+    static SHORT: [u64; 400] = disks(6);
+    static MEDIUM: [u64; 784] = disks(10);
+    static LONG: [u64; 1024] = disks(12);
+    static SHIP: [u64; 1600] = disks(16);
+    match r {
+        2 => &CLOSE,
+        6 => &SHORT,
+        10 => &MEDIUM,
+        12 => &LONG,
+        16 => &SHIP,
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tile {
+    x: i64,
+    y: i64,
+    next: u16,
+    rows: u64,
+    index: [u16; 64],
+}
+
+pub struct Air<const N: usize> {
+    heads: [[u16; CELLS]; 3],
+    tiles: [Tile; N],
+    used: usize,
+    bounds: [(i64, i64, i64, i64); 3],
+}
+
+impl<const N: usize> Air<N> {
+    pub const EMPTY: Self = Self {
+        heads: [[0; CELLS]; 3],
+        tiles: [Tile {
+            x: 0,
+            y: 0,
+            next: 0,
+            rows: 0,
+            index: [0; 64],
+        }; N],
+        used: 0,
+        bounds: [(i64::MAX, i64::MAX, -1, -1); 3],
+    };
+
+    // S3 clamps outlying cells to its edge. Fold instead and check the
+    // original tile coordinates, so different map regions never alias.
+    fn bucket(&self, k: usize, x: i64, y: i64) -> (usize, usize) {
+        let side = crate::shared_grid::SIDE as i64 * 8;
+        let b = block(x % side, y % side);
+        let mut i = self.heads[k][b] as usize;
+        while i != 0 {
+            let t = &self.tiles[i - 1];
+            if t.x == x && t.y == y {
+                return (b, i);
+            }
+            i = t.next as usize;
+        }
+        (b, 0)
+    }
+
+    pub fn add(&mut self, k: usize, x: i64, y: i64, index: usize) {
+        let (tx, ty) = (x & !7, y & !7);
+        let (b, mut i) = self.bucket(k, tx, ty);
+        if i == 0 {
+            i = self.used + 1;
+            self.used = i;
+            let t = &mut self.tiles[i - 1];
+            t.x = tx;
+            t.y = ty;
+            t.next = self.heads[k][b];
+            self.heads[k][b] = i as u16;
+            let (x0, y0, x1, y1) = self.bounds[k];
+            self.bounds[k] = (tx.min(x0), ty.min(y0), tx.max(x1), ty.max(y1));
+        }
+        let t = &mut self.tiles[i - 1];
+        let bit = ((y - ty) * 8 + x - tx) as usize;
+        if t.rows & (1 << bit) == 0 {
+            t.rows |= 1 << bit;
+            t.index[bit] = index as u16;
+        }
+    }
+
+    /// Find an in-range representative. Inspect at most eight occupied
+    /// rows per tile, even when the entire roster overlaps.
+    pub fn find(&self, k: usize, x: i64, y: i64, r: i64) -> Option<usize> {
+        let (x0, y0, x1, y1) = self.bounds[k];
+        if x + r < x0 || y + r < y0 || x - r > x1 + 7 || y - r > y1 + 7 {
+            return None;
+        }
+        let masks = disk(r);
+        let left_tile = ((x - r) & !7).max(x0);
+        let right_tile = (x + r).min(x1);
+        let r2 = r * r;
+        let mut ty = ((y - r) & !7).max(y0);
+        while ty <= (y + r).min(y1) {
+            let mut tx = left_tile;
+            while tx <= right_tile {
+                let (_, i) = self.bucket(k, tx, ty);
+                if i != 0 {
+                    let t = &self.tiles[i - 1];
+                    let mut rows = t.rows;
+                    if !masks.is_empty() {
+                        let at = (y - ty + r) * (8 + 2 * r) + x - tx + r;
+                        let hits = rows & masks[at as usize];
+                        if hits != 0 {
+                            return Some(t.index[hits.trailing_zeros() as usize] as usize);
+                        }
+                        tx += 8;
+                        continue;
+                    }
+                    while rows != 0 {
+                        let row = rows.trailing_zeros() & !7;
+                        let dy = ty + i64::from(row / 8) - y;
+                        let left = r2 - dy * dy;
+                        if left >= 0 {
+                            let w = left.isqrt();
+                            let lo = (x - w - tx).clamp(0, 8);
+                            let hi = (x + w - tx + 1).clamp(0, 8);
+                            let hits = (rows >> row) & ((1u64 << hi) - (1u64 << lo));
+                            if hits != 0 {
+                                return Some(
+                                    t.index[(row + hits.trailing_zeros()) as usize] as usize,
+                                );
+                            }
+                        }
+                        rows &= !(255u64 << row);
+                    }
+                }
+                tx += 8;
+            }
+            ty += 8;
+        }
+        None
+    }
+}
+
+#[test]
+fn dense_bucket_keeps_late_discs_and_exact_reach() {
+    let mut a = Air::<480>::EMPTY;
+    for i in 0..478 {
+        a.add(OTHER, 7, 8, i);
+    }
+    a.add(DISK, 10, 12, 478);
+    a.add(DISK, 330, 332, 479);
+    assert_eq!(a.used, 3);
+    assert_eq!(a.find(OTHER, 7, 8, 0), Some(0));
+    assert_eq!(a.find(DISK, 7, 8, 5), Some(478));
+    assert_eq!(a.find(DISK, 7, 8, 4), None);
+    assert_eq!(a.find(DISK, 330, 332, 0), Some(479));
+    assert_eq!(a.find(ZEP, 7, 8, 8), None);
+}
+
+#[test]
+fn disk_and_fallback_queries_match_scalar_reach() {
+    let mut map = Air::<64>::EMPTY;
+    for i in 0..64 {
+        map.add(DISK, 80 + i as i64 % 8, 80 + i as i64 / 8, i);
+    }
+    for r in [2, 6, 7, 10, 12, 16] {
+        for y in 62i64..=105 {
+            for x in 62i64..=105 {
+                let expected = (0..64usize).find(|&i| {
+                    let dx = 80 + i as i64 % 8 - x;
+                    let dy = 80 + i as i64 / 8 - y;
+                    dx * dx + dy * dy <= r * r
+                });
+                assert_eq!(map.find(DISK, x, y, r), expected);
+            }
+        }
+    }
+}
+
+/// A live, in-range attack needs no new order unless a higher priority
+/// threat has appeared. Close Kirov movement is handled before this step.
+pub fn select(
+    ship: bool,
+    lock: Option<usize>,
+    mut find: impl FnMut(usize) -> Option<usize>,
+) -> Option<usize> {
+    for kind in [DISK, ZEP, OTHER] {
+        if lock == Some(kind) || (kind == OTHER && !ship) {
+            return None;
+        }
+        if let Some(i) = find(kind) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[test]
+fn valid_attack_avoids_reselection_unless_priority_changes() {
+    assert_eq!(select(true, Some(DISK), |_| panic!("retarget")), None);
+    assert_eq!(
+        select(false, Some(ZEP), |k| {
+            assert_eq!(k, DISK);
+            None
+        }),
+        None
+    );
+    assert_eq!(
+        select(false, Some(ZEP), |k| (k == DISK).then_some(44)),
+        Some(44)
+    );
+    assert_eq!(select(false, None, |k| (k == OTHER).then_some(3)), None);
+    assert_eq!(select(true, None, |k| (k == OTHER).then_some(3)), Some(3));
+}

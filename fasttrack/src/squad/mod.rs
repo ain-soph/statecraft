@@ -31,6 +31,7 @@ pub mod push;
 pub mod reserve;
 pub mod sniper;
 // ft/c-engage: target choice (C-03 and on).
+mod intercept;
 pub mod target;
 
 use vera20k_sdk::prelude::*;

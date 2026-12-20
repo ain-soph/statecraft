@@ -498,78 +498,95 @@ pub fn tactics(world: &WorldView, exec: &mut Exec, frame: i32, ops: &crate::oper
     }
 }
 
-/// C-06/C-07: every own unit that hits air (flak tracks, IFVs, rocketeers,
-/// Aegis cruisers) takes an enemy aircraft near it with an explicit
-/// Attack (the Aegis does not on its own, T15): a Floating Disc first
-/// (it drains the power), then a Kirov, then the nearest. A Kirov within
-/// `KIROV_CLOSE` cells is kited: the unit steps `PULL_CELLS` away
-/// from it and fires again from there.
+/// C-06/C-07: intervene for discs, Kirovs and Aegis. Other AA units
+/// keep the engine's automatic fire against ordinary aircraft.
 fn anti_air(world: &WorldView, exec: &mut Exec, frame: i32) {
-    let mut air = [(0i64, 0i64, 0u8); 32];
+    use super::intercept::{Air, DISK, OTHER, ZEP};
+    use crate::perception::MAX_EN;
+    use crate::util::{cx, cy};
+
+    let grid = crate::grid_build::get(world);
+    let mut fallback = [0u16; MAX_EN];
+    let air = if let Some(g) = &grid {
+        &g.air_idx[..g.air_n]
+    } else {
+        let mut n = 0;
+        for (i, e) in world.enemy_units().iter().enumerate() {
+            if e.air { fallback[n] = i as u16; n += 1; }
+        }
+        &fallback[..n]
+    };
+    if air.is_empty() { return; }
+    let disk = TypeRef::techno_type("DISK").map_or(0, |t| t.0);
+    let zep = TypeRef::techno_type("ZEP").map_or(0, |t| t.0);
+    let aegis = TypeRef::techno_type("AEGIS").map_or(0, |t| t.0);
+    charge(crate::exec::COST_GET * 3 + COST_STEP * (world.own_len + air.len()) as i64);
+    let ships = world.own_units().iter().any(|u| u.ty == aegis && u.hp > 0);
+    let special = air.iter().any(|&i| {
+        let e = &world.en[i as usize];
+        e.hp > 0 && (e.ty == disk || e.ty == zep)
+    });
+    if !special && !ships { return; }
+
+    let mut map = Air::<MAX_EN>::EMPTY;
+    let mut live = [(0i64, 0usize); MAX_EN];
     let mut n = 0;
-    for e in world.enemy_units() {
-        if e.air && e.hp > 0 && n < air.len() {
-            let kind = if is(e.ty, T_DISK) { 0 } else if is(e.ty, T_ZEP) { 1 } else { 2 };
-            air[n] = (e.handle, e.cell, kind);
-            n += 1;
-        }
+    for &i in air {
+        let e = &world.en[i as usize];
+        if e.hp <= 0 || e.cell == 0 { continue; }
+        let k = if e.ty == disk { DISK } else if e.ty == zep { ZEP } else if ships { OTHER } else { continue };
+        map.add(k, cx(e.cell), cy(e.cell), i as usize);
+        live[n] = (e.handle, i as usize);
+        n += 1;
     }
-    charge(COST_STEP * world.en_len as i64);
-    if n == 0 {
-        return;
-    }
+    if n == 0 { return; }
+    let live = &mut live[..n];
+    if !live.is_sorted() { live.sort_unstable(); }
+    let mut cached_range = (0, 0);
     for (i, u) in world.own_units().iter().enumerate() {
-        if i % 8 == 0 && !crate::breaker::urgent(70_000) {
-            return;
-        }
-        // Combat units only: `support` is unarmed, harvesters (the war miner
-        // is armed and hits air and ground) and the MCV. Since
-        // `logic::type_hits` an unarmed unit's `hits` is 0, so the hits
-        // check alone no longer lets the MCV through; `support` still keeps
-        // the war miner out (integration fixes 21c48c8, a336111, dba5803).
-        if u.hp <= 0 || u.carried || u.air || u.support || !crate::logic::can_hit(u.hits, true) || !claim::may_unit(u, claim::REFLEX) {
+        if i % 8 == 0 && !crate::breaker::urgent(70_000) { return; }
+        let ship = u.ty == aegis;
+        if (!special && !ship) || u.hp <= 0 || u.carried || u.air || u.support
+            || !crate::logic::can_hit(u.hits, true) {
             continue;
         }
-        // A unit whose operation is out (a marching attack) fires only at
-        // aircraft already in weapon reach: no chase off its route.
-        let busy = claim::class_of(u.handle) == claim::BUSY;
-        let reach = i64::from(stats(u.ty).range10.max(60) / 10) + if busy { 0 } else { 4 };
-        let mut best = (i64::MAX, 0usize);
-        for (k, a) in air[..n].iter().enumerate() {
-            let d = dist2(a.1, u.cell);
-            if d <= reach * reach {
-                let key = i64::from(a.2) * 1_000_000 + d;
-                if key < best.0 {
-                    best = (key, k);
-                }
+        let (x, y) = (cx(u.cell), cy(u.cell));
+        // A close bomber is a movement reflex even with a valid lock.
+        if let Some(j) = map.find(ZEP, x, y, KIROV_CLOSE) {
+            if !u.moving && claim::may_unit(u, claim::REFLEX) {
+                counters().kites += 1;
+                exec.issue(u.handle, Command::Move, away(u.cell, world.en[j].cell, PULL_CELLS), frame, false);
             }
-        }
-        if best.0 == i64::MAX {
             continue;
         }
-        let a = air[best.1];
+        if u.ty != cached_range.0 {
+            cached_range = (u.ty, i64::from(stats(u.ty).range10.max(60) / 10));
+        }
+        let range = cached_range.1;
+        let reach = range + if claim::class_of(u.handle) == claim::BUSY { 0 } else { 4 };
+        // Validate the engine's actual attack against the current visible
+        // air roster. A staged order can replace it in the upcoming flush.
+        let locked = if u.mission == Mission::Attack as i8 && !exec.ordered_now(u.handle, frame) {
+            charge(crate::exec::COST_GET);
+            let h = vera20k_sdk::get(Techno(u.handle), Prop::Target).unwrap_or(0);
+            live.binary_search_by_key(&h, |a| a.0).ok().and_then(|j| {
+                let e = &world.en[live[j].1];
+                (dist2(u.cell, e.cell) <= range * range).then_some(e.ty)
+            })
+        } else { None };
+        let lock = locked.map(|ty| if ty == disk { DISK } else if ty == zep { ZEP } else { OTHER });
+        let Some(j) = super::intercept::select(ship, lock, |k| map.find(k, x, y, reach)) else { continue };
+        let a = &world.en[j];
+        if !claim::may_unit(u, claim::REFLEX) { continue; }
         let c = counters();
-        if a.2 == 1 && dist2(a.1, u.cell) <= KIROV_CLOSE * KIROV_CLOSE && !u.moving {
-            c.kites += 1;
-            exec.issue(u.handle, Command::Move, away(u.cell, a.1, PULL_CELLS), frame, false);
-            continue;
-        }
-        if a.2 == 1 && u.moving && dist2(a.1, u.cell) <= KIROV_CLOSE * KIROV_CLOSE {
-            continue;
-        }
-        if a.2 == 0 {
+        if a.ty == disk {
             c.disk_orders += 1;
-            if c.disk_first < 0 {
-                c.disk_first = i64::from(frame);
-            }
+            if c.disk_first < 0 { c.disk_first = i64::from(frame); }
         }
         c.aa_orders += 1;
-        if is(u.ty, T_AEGIS) {
-            c.aegis_orders += 1;
-        }
-        exec.issue(u.handle, Command::Attack, a.0, frame, false);
+        if ship { c.aegis_orders += 1; }
+        exec.issue(u.handle, Command::Attack, a.handle, frame, false);
     }
-    charge(COST_STEP * (world.own_len * n) as i64);
 }
 
 // ------------------------------------------------- C-09 ungarrison
