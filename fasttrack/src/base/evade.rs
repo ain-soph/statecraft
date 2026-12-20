@@ -1522,6 +1522,44 @@ fn seen_box(world: &WorldView) -> Option<(i64, i64, i64, i64)> {
     (x1 != 0).then_some((x0, y0, x1, y1))
 }
 
+// Both searches keep the same armor for all destinations. Compute each
+// gun's rounded contribution once, including every overlapping gun.
+const OWN_CAP: usize = crate::perception::MAX_OWN + crate::perception::MAX_OWN_BLD;
+
+fn cover(world: &WorldView, from: i64, span: i64, armor: u8) -> super::coverage::Coverage<OWN_CAP> {
+    let mut map = super::coverage::Coverage::new((cx(from), cy(from)), span, AA_REACH + 1);
+    for u in world.own_units() {
+        if !u.carried && u.hits & HIT_AIR != 0 {
+            map.add(cx(u.cell), cy(u.cell), || arms(u.ty).aa_rate(armor) * i64::from(u.hp) / 100);
+        }
+    }
+    for b in &world.own_bld[..world.own_bld_len] {
+        if b.defense {
+            map.add(cx(b.cell), cy(b.cell), || arms(b.ty).aa_rate(armor) * i64::from(b.hp) / 100);
+        }
+    }
+    charge(COST_STEP * 3 * (world.own_len + world.own_bld_len) as i64);
+    map
+}
+
+// Equivalent to enemy_value_near(..., 100), summed before scoring.
+// Avoid constructing a new spatial candidate set for each direction.
+const EN_CAP: usize = crate::perception::MAX_EN + crate::perception::MAX_EN_BLD;
+
+fn danger(world: &WorldView, from: i64, span: i64, radius: i64) -> super::coverage::Coverage<EN_CAP> {
+    let mut map = super::coverage::Coverage::new((cx(from), cy(from)), span, radius);
+    for u in world.enemy_units().iter().filter(|u| u.armed) {
+        map.add(cx(u.cell), cy(u.cell), || i64::from(u.value));
+    }
+    for b in world.enemy_buildings().iter().filter(|b| b.defense) {
+        map.add(cx(b.cell), cy(b.cell), || {
+            let fire = world.enemies[b.owner as usize].fire_pct;
+            i64::from(b.cost) * i64::from(b.hp) / 100 * i64::from(fire) / 100
+        });
+    }
+    map
+}
+
 /// User 12-19: "躲避空艇的时候才是收起来然后一直跑，利用移动速度优势和飞艇绕
 /// 圈圈". The MCV's next cell (8 or 12 cells off, 16 directions) running
 /// round the Kirovs: away from them and never under one on the way,
@@ -1531,6 +1569,25 @@ fn seen_box(world: &WorldView) -> Option<(i64, i64, i64, i64)> {
 fn kirov_dest(e: &Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
     let fl = fliers(world, from);
     let bx = seen_box(world);
+    let mut threats = [0; AIR_MOST];
+    let mut n = 0;
+    let mut armor = 0;
+    for i in 0..fl.n {
+        if fl.cell[i] == 0 { continue; }
+        let weapon = arms(fl.ty[i]);
+        if weapon.ammo > 0 { continue; }
+        armor = weapon.armor; // same last eligible flier as the scalar loop
+        threats[n] = fl.cell[i];
+        n += 1;
+    }
+    let aa = cover(world, from, 12, armor);
+    let enemy = danger(world, from, 12, 8);
+    let mut buildings = super::coverage::Coverage::<{ crate::perception::MAX_EN_BLD }>::new(
+        (cx(from), cy(from)), 12, 14,
+    );
+    for b in world.enemy_buildings() {
+        buildings.add(cx(b.cell), cy(b.cell), || 1);
+    }
     let mut best = (i64::MIN, 0i64);
     for r in [8i64, 12] {
         for k in 0..16 {
@@ -1559,40 +1616,32 @@ fn kirov_dest(e: &Ev, world: &WorldView, from: i64, zone: i32) -> i64 {
             if zone >= 0 && z != zone {
                 continue;
             }
-            let mut nearest = 20i64;
-            let mut armor = 0u8;
-            for i in 0..fl.n {
-                if fl.cell[i] == 0 || arms(fl.ty[i]).ammo > 0 {
-                    continue;
-                }
-                armor = arms(fl.ty[i]).armor;
-                let kc = fl.cell[i];
-                nearest = nearest.min(dist(c, kc));
+            let mut nearest2 = 400i64;
+            for &kc in &threats[..n] {
+                nearest2 = nearest2.min(dist2(c, kc));
                 if path_near(from, c, kc, 4) {
                     score -= 20_000;
                 }
                 // Toward it: no (cosine of the run and the line from it).
                 let (vx, vy) = (cx(c) - cx(from), cy(c) - cy(from));
                 let (wx, wy) = (cx(from) - cx(kc), cy(from) - cy(kc));
-                let n = ((vx * vx + vy * vy) * (wx * wx + wy * wy)).isqrt().max(1);
-                let cos100 = (vx * wx + vy * wy) * 100 / n;
-                if cos100 < -30 {
+                let len2 = (vx * vx + vy * vy) * (wx * wx + wy * wy);
+                if super::coverage::toward_threat(vx * wx + vy * wy, len2) {
                     score -= 6000;
                 }
             }
-            score += nearest * 400;
-            let (eu, ed) = world.enemy_value_near(c, 8, 100);
-            score -= (eu + ed) / 2;
+            score += nearest2.isqrt() * 400;
+            score -= enemy.at(cx(c), cy(c)) / 2;
             // Lead it into our anti-air (J-11f: the MCV left the flak and
             // the Kirovs bombed it).
-            score += aa_near(world, c, armor).min(8000);
+            score += aa.at(cx(c), cy(c)).min(8000);
             // Round our base, not away from it (J-11a r2: a straight run
             // ended by the enemy yard, cornered there).
             let home = dist(c, e.site);
             if home > 12 {
                 score -= (home - 12) * 600;
             }
-            if world.enemy_buildings().iter().any(|b| dist2(b.cell, c) <= 14 * 14) {
+            if buildings.at(cx(c), cy(c)) > 0 {
                 score -= 8000;
             }
             score -= r * 20;
@@ -1638,6 +1687,8 @@ fn flee_dest(e: &Ev, world: &WorldView, from: i64, zone: i32, frame: i32) -> i64
     charge(COST_STEP * (world.own_bld_len + world.en_bld_len + world.own_len + world.en_len) as i64);
     let inside = |c: i64| x1 == 0 || (cx(c) >= x0 - 2 && cx(c) <= x1 + 2 && cy(c) >= y0 - 2 && cy(c) <= y1 + 2);
     let mut best = (i64::MIN, 0i64);
+    let aa = cover(world, from, far * 2, 0);
+    let enemy = danger(world, from, far * 2, 7);
     for scale in [far, far + far / 2, far * 2] {
         for (dx, dy) in DIRS {
             let c = cell_at(cx(from) + dx * scale / 10, cy(from) + dy * scale / 10);
@@ -1660,21 +1711,20 @@ fn flee_dest(e: &Ev, world: &WorldView, from: i64, zone: i32, frame: i32) -> i64
             // Away from the fliers, and not under one on the way (a slow
             // Kirov can be passed at a distance: J-11a, the MCV cornered at
             // the map edge).
-            let mut nearest = 20i64;
+            let mut nearest2 = 400i64;
             for i in 0..fl.n {
                 if fl.cell[i] == 0 {
                     continue;
                 }
-                nearest = nearest.min(dist(c, fl.cell[i]));
+                nearest2 = nearest2.min(dist2(c, fl.cell[i]));
                 if path_near(from, c, fl.cell[i], 4) {
                     score -= 20_000;
                 }
             }
-            score += nearest * 400;
-            let (eu, ed) = world.enemy_value_near(c, 7, 100);
-            score -= (eu + ed) / 5;
+            score += nearest2.isqrt() * 400;
+            score -= enemy.at(cx(c), cy(c)) / 5;
             score += world.own_value_near(c, 6, 100) / 20;
-            score += aa_near(world, c, 0) / 10;
+            score += aa.at(cx(c), cy(c)) / 10;
             // Nearer is quicker.
             score -= dist(c, from) * 50;
             if score > best.0 {

@@ -60,3 +60,5 @@ pub mod bunker_entry;
 #[cfg(test)]
 #[path = "../../src/operations/binding.rs"]
 pub mod binding;
+#[path = "../../src/base/coverage.rs"]
+mod coverage;
