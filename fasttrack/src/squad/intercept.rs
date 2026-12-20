@@ -117,6 +117,43 @@ impl<const N: usize> Air<N> {
         }
     }
 
+    /// Closest occupied cell, using the same floored distance as the
+    /// mother lane. Each occupied row contributes at most two neighbors.
+    pub fn nearest_floor(&self, k: usize, x: i64, y: i64, r: i64) -> Option<i64> {
+        let (x0, y0, x1, y1) = self.bounds[k];
+        let limit = (r + 1) * (r + 1);
+        let mut best = limit;
+        let mut ty = ((y - r) & !7).max(y0);
+        while ty <= (y + r).min(y1) {
+            let mut tx = ((x - r) & !7).max(x0);
+            while tx <= (x + r).min(x1) {
+                let (_, i) = self.bucket(k, tx, ty);
+                if i != 0 {
+                    let mut rows = self.tiles[i - 1].rows;
+                    let cut = (1u64 << (x - tx).clamp(0, 8)) - 1;
+                    while rows != 0 {
+                        let shift = rows.trailing_zeros() & !7;
+                        let bits = (rows >> shift) & 255;
+                        rows &= !(255 << shift);
+                        let dy = ty + i64::from(shift / 8) - y;
+                        if dy * dy >= best { continue; }
+                        let mut dx = r + 1;
+                        if bits & cut != 0 {
+                            dx = x - tx - i64::from(63 - (bits & cut).leading_zeros());
+                        }
+                        if bits & !cut != 0 {
+                            dx = dx.min(tx + i64::from((bits & !cut).trailing_zeros()) - x);
+                        }
+                        best = best.min(dx * dx + dy * dy);
+                    }
+                }
+                tx += 8;
+            }
+            ty += 8;
+        }
+        (best < limit).then(|| best.isqrt())
+    }
+
     pub fn overhead(&self, x: i64, y: i64) -> Option<usize> {
         self.find(ZEP, x, y, 2)
     }
@@ -278,4 +315,33 @@ fn overhead_is_inclusive_and_ignores_other_aircraft() {
     a.add(ZEP, 9, 7, 2);
     assert_eq!(a.overhead(7, 7), Some(2));
     assert_eq!(a.overhead(7, 8), None);
+}
+
+/// The small-flight counterpart of the tile query.
+pub fn flight_distance(points: &[(i64, i64)], x: i64, y: i64, r: i64) -> Option<i64> {
+    let d2 = points.iter().map(|&(a, b)| {
+        let (dx, dy) = (a - x, b - y);
+        dx * dx + dy * dy
+    }).min()?;
+    (d2 < (r + 1) * (r + 1)).then(|| d2.isqrt())
+}
+
+#[test]
+fn nearest_floor_matches_scalar_including_diagonal_fringe() {
+    let mut a = Air::<480>::EMPTY;
+    let points = [(7i64, 8i64), (9, 7), (9, 11), (15, 15), (327, 328)];
+    for i in 0..480 {
+        let (x, y) = points[i % points.len()];
+        a.add(OTHER, x, y, i);
+    }
+    for x in 0i64..30 {
+        for y in 0i64..30 {
+            let d = points.iter().map(|&(u,v)| ((x-u).pow(2)+(y-v).pow(2)).isqrt()).min();
+            let expected = d.filter(|&n| n <= 10);
+            assert_eq!(a.nearest_floor(OTHER, x, y, 10), expected);
+            assert_eq!(flight_distance(&points, x, y, 10), expected);
+        }
+    }
+    assert_eq!(a.nearest_floor(OTHER, 337, 329, 10), Some(10));
+    assert_eq!(a.nearest_floor(OTHER, 338, 328, 10), None);
 }

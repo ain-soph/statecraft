@@ -290,6 +290,60 @@ fn family(u: &crate::perception::OwnUnit) -> Option<usize> {
     Some(FAM_COAST)
 }
 
+/// The interceptor family depends on the aircraft owner, not on the
+/// individual launcher. Build it once per owner in a tactics pass.
+fn interceptors(world: &WorldView, owner: u8) -> Fam {
+    let mut ids = [0u16; crate::perception::MAX_EN];
+    let mut n = 0;
+    for (i, e) in world.enemy_units().iter().enumerate() {
+        if e.air && e.owner == owner && facts(e.ty).flags & T_SPAWNED != 0 {
+            ids[n] = i as u16;
+            n += 1;
+        }
+    }
+    // A small flight costs less to inspect directly than to initialize
+    // the tile table. Only the bounded path scans individual aircraft.
+    if n <= 8 {
+        let mut points = [(0, 0); 8];
+        for (p, &i) in points.iter_mut().zip(&ids[..n]) {
+            let c = world.en[i as usize].cell;
+            *p = (cx(c), cy(c));
+        }
+        return in_range(world, |x, y| {
+            crate::squad::intercept::flight_distance(&points[..n], x, y, ICPT_CELLS)
+        });
+    }
+    dense_interceptors(world, &ids[..n])
+}
+
+#[inline(never)]
+fn dense_interceptors(world: &WorldView, ids: &[u16]) -> Fam {
+    use crate::squad::intercept::{Air, OTHER};
+    let mut air = Air::<{ crate::perception::MAX_EN }>::EMPTY;
+    for &i in ids {
+        let cell = world.en[i as usize].cell;
+        air.add(OTHER, cx(cell), cy(cell), i as usize);
+    }
+    in_range(world, |x, y| air.nearest_floor(OTHER, x, y, ICPT_CELLS))
+}
+
+fn in_range(world: &WorldView, nearest: impl Fn(i64, i64) -> Option<i64>) -> Fam {
+    let mut f = Fam { dmin: i64::MAX, spd: i32::MAX, ..FAM_EMPTY };
+    for u in world.own_units() {
+        if u.hp <= 0 || u.carried || u.hits & HIT_AIR == 0 { continue; }
+        if let Some(d) = nearest(cx(u.cell), cy(u.cell)) {
+            f.n += 1;
+            f.val += i64::from(u.value);
+            f.dmin = f.dmin.min(d);
+            if d <= reach(u.ty) {
+                f.inr += 1;
+                f.vinr += i64::from(u.value);
+            }
+        }
+    }
+    f
+}
+
 /// Tactics pass, after the engagement lane: candidates per mother, the
 /// log, and the pick's attack orders.
 pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i32) {
@@ -298,6 +352,7 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
         return;
     }
     let home = world.home;
+    let mut by_owner = [None; crate::perception::MAX_ENEMIES];
     for k in 0..st.n {
         let m = st.m[k];
         // The mother's water body, read on first need (`hunter`).
@@ -356,20 +411,7 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
         // Intercepting what it launched: our units hitting air near its
         // spawned aircraft (C-06 fires them).
         if m.sp_n > 0 {
-            for u in world.own_units() {
-                if u.hp <= 0 || u.carried || u.hits & HIT_AIR == 0 {
-                    continue;
-                }
-                let near = world.enemy_units().iter().filter(|e| e.air && e.owner == m.owner && facts(e.ty).flags & T_SPAWNED != 0).map(|e| dist(e.cell, u.cell)).min().unwrap_or(i64::MAX);
-                if near <= ICPT_CELLS {
-                    let f = &mut fam[FAM_AA];
-                    f.n += 1;
-                    f.val += i64::from(u.value);
-                    f.dmin = f.dmin.min(near);
-                    f.inr += i32::from(near <= reach(u.ty));
-                    f.vinr += if near <= reach(u.ty) { i64::from(u.value) } else { 0 };
-                }
-            }
+            fam[FAM_AA] = *by_owner[m.owner as usize].get_or_insert_with(|| interceptors(world, m.owner));
         }
         charge(COST_STEP * 4 * (world.own_len + world.own_bld_len) as i64 + COST_STEP * (world.own_len * world.en_len) as i64 / 8);
         // The rule's pick (defaults): of the families this module orders
