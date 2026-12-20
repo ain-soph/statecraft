@@ -195,8 +195,15 @@ pub fn is_jet(ty: i64) -> bool {
 }
 
 /// A-04. Never interrupt a landed jet on an airport apron.
-pub fn repair(u: &crate::perception::OwnUnit, world: &WorldView, exec: &mut Exec, frame: i32) -> bool {
-    if u.hp >= 100 || world.depot == 0 || !is_jet(u.ty) {
+pub fn repair(underway: bool, u: &crate::perception::OwnUnit, world: &WorldView, exec: &mut Exec, frame: i32) -> bool {
+    if world.depot == 0 || !is_jet(u.ty) || u.hp >= 100 {
+        return false;
+    }
+    let sortie = state(super::march::current()).is_some_and(|st| {
+        charge(COST_STEP * st.n as i64);
+        st.jets[..st.n].iter().any(|j| j.handle == u.handle && (j.strike != 0 || j.leg != L_IDLE))
+    });
+    if !crate::logic::jet_patient(u.hp, underway, u.mission == Mission::Attack as i8, sortie) {
         return false;
     }
     charge(2 * COST_GET);

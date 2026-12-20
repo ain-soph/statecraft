@@ -518,6 +518,7 @@ impl Ops {
     /// Damaged units leave their squads to repair; repaired ones rejoin.
     pub fn repairs(&mut self, world: &WorldView, exec: &mut Exec, frame: i32) {
         let p = p();
+        let mut scan_left = 96;
         for e in self.roster[..self.len].iter_mut() {
             let u = &world.own[e.idx as usize];
             // ft/d-defense: a bunker's unit stays in it.
@@ -528,7 +529,8 @@ impl Ops {
                 if e.repair_until != 0 && frame >= e.repair_until {
                     e.repair_rest = frame + p.repair_timeout;
                 }
-                if frame < e.repair_rest || !crate::squad::air::repair(u, world, exec, frame) {
+                if frame < e.repair_rest
+                    || !crate::squad::air::repair(e.repair_until != 0, u, world, exec, frame) {
                     e.repair_until = 0;
                 } else if e.repair_until == 0 {
                     e.repair_until = frame + p.repair_timeout;
@@ -571,8 +573,9 @@ impl Ops {
                     }
                 }
                 RepairStep::None => {
-                    if matches!(e.op, OP_PUSH | OP_POOL | OP_HOME | OP_EMERGENCY | OP_FRONT | OP_ATTACK | OP_HARASS | OP_RESERVE)
-                        && crate::tactics::step_back(world, u, exec, frame) {
+                    if matches!(e.op, OP_POOL | OP_HOME | OP_EMERGENCY | OP_RESERVE | OP_ATTACK)
+                        && crate::tactics::step_back(world, u, exec, frame, &mut scan_left,
+                            e.op == OP_ATTACK && self.ops[OP_ATTACK as usize].squad.commit_until > frame) {
                         continue;
                     }
                     // ft/i-special: a car bomb team or a raid keeps its units.

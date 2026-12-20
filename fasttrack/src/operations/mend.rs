@@ -29,6 +29,7 @@ use vera20k_sdk::get;
 
 use super::{OP_MEND, OP_POOL, Ops};
 use crate::exec::{COST_FIND_PAGE, COST_FIND_ROW, COST_GET, COST_STEP, Exec, charge};
+use crate::logic::{MEND_PCT, ShoreVisit};
 use crate::perception::{OwnUnit, WorldView};
 use crate::squad::crew_events::{aboard, may_board};
 use crate::squad::kinds::{kind, type_named};
@@ -38,8 +39,7 @@ use crate::util::{F_DEPOT, Line, cell_at, cx, cy, dist, dist2, type_info};
 const MAX_MEDICS: usize = 2;
 /// Damaged vehicles per medic wanted.
 const PER_MEDIC: i32 = 3;
-/// A vehicle under this health (percent) is a patient; mended at `DONE`.
-pub const MEND_PCT: i32 = 75;
+
 const DONE: i32 = 95;
 /// Medics look this far for patients and engineers (cells).
 pub const REACH: i64 = 40;
@@ -57,9 +57,10 @@ struct Medic {
     since: i32,
     patient: i64,
     patient_hp: i32,
+    shore: ShoreVisit,
 }
 
-const MEDIC_EMPTY: Medic = Medic { ifv: 0, eng: 0, step: 0, since: 0, patient: 0, patient_hp: 0 };
+const MEDIC_EMPTY: Medic = Medic { ifv: 0, eng: 0, step: 0, since: 0, patient: 0, patient_hp: 0, shore: ShoreVisit::EMPTY };
 
 pub struct State {
     house: i64,
@@ -273,7 +274,7 @@ fn add(st: &mut State, ops: &mut Ops, ifv: i64, eng: i64, step: u8, frame: i32) 
     if st.n >= MAX_MEDICS {
         return;
     }
-    st.medics[st.n] = Medic { ifv, eng, step, since: frame, patient: 0, patient_hp: 0 };
+    st.medics[st.n] = Medic { ifv, eng, step, since: frame, patient: 0, patient_hp: 0, shore: ShoreVisit::EMPTY };
     st.n += 1;
     st.formed += 1;
     set_op(ops, ifv, OP_MEND, frame);
@@ -391,10 +392,18 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
     if m.patient != 0 {
         match unit(world, m.patient) {
             Some(p) => {
+                let ship = kind(p.ty).naval;
+                if ship && p.hp > m.patient_hp {
+                    m.shore.start(frame);
+                }
                 st.healed += (p.hp - m.patient_hp).max(0);
                 m.patient_hp = p.hp;
                 if p.hp >= DONE.min(crate::params::p().repair_done_pct) {
                     st.mended += 1;
+                    m.patient = 0;
+                } else if ship && m.shore.expire(p.handle, frame) {
+                    exec.hold(p.handle, frame);
+                    Line::new().text("SC mend timeout f=").num(i64::from(frame)).kv("p", p.handle).log();
                     m.patient = 0;
                 }
             }
@@ -423,7 +432,8 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
         if u.handle == m.ifv || !patient(u, under) || others.contains(&u.handle) || dist2(u.cell, v.cell) > REACH * REACH {
             continue;
         }
-        if kind(u.ty).naval && (berth(u.cell, v.cell).is_none() || crosses(foes, from, from)) {
+        if kind(u.ty).naval && (!m.shore.accepts(u.handle, u.hp, m.patient == u.handle, frame)
+            || berth(u.cell, v.cell).is_none() || crosses(foes, from, from)) {
             continue;
         }
         let to = (cx(u.cell), cy(u.cell));
@@ -444,8 +454,10 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
     charge(COST_STEP * 40 * world.own_len as i64);
     match best {
         Some((_, p, way)) => {
-            if p != m.patient {
+            let new_patient = p != m.patient;
+            if new_patient {
                 m.patient = p;
+                m.shore.start(frame);
                 m.patient_hp = unit(world, p).map_or(0, |u| u.hp);
                 Line::new()
                     .text("SC mend patient f=")
@@ -462,9 +474,11 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
                     st.orders += 1;
                     exec.issue(m.ifv, Command::Attack, p, frame, false);
                 } else if let Some(c) = berth(pc, v.cell) {
-                    exec.issue(p, Command::Move, c, frame, false);
+                    if new_patient || !unit(world, p).is_some_and(|u| u.moving) {
+                        exec.issue(p, Command::Move, c, frame, true);
+                    }
                 }
-                exec.hold(p, frame + 15);
+                exec.hold(p, ShoreVisit::hold_until(frame, crate::params::p().tactics_frames));
             } else if way == (cx(pc), cy(pc)) {
                 st.orders += 1;
                 exec.issue(m.ifv, Command::Attack, p, frame, false);

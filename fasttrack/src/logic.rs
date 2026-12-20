@@ -864,6 +864,52 @@ impl Carried {
     }
 }
 
+pub const MEND_PCT: i32 = 75;
+
+/// A new patient must be wounded enough. Finish a trip already in progress.
+pub fn jet_patient(hp: i32, underway: bool, attacking: bool, sortie: bool) -> bool {
+    hp > 0 && hp < 100 && (underway || hp < MEND_PCT) && !attacking && !sortie
+}
+
+pub fn pull_candidate(hp: i32, repair: i32, pull: i32, can_repair: bool, committed: bool) -> bool {
+    !committed && hp > 0 && hp < pull && (hp >= repair || !can_repair)
+}
+
+/// A shore patient has 600 frames to show health progress. Exclude a
+/// stalled ship for 900 frames while the medic handles another patient.
+#[derive(Clone, Copy)]
+pub struct ShoreVisit {
+    deadline: i32,
+    skipped: i64,
+    retry: i32,
+}
+
+impl ShoreVisit {
+    pub const EMPTY: Self = Self { deadline: 0, skipped: 0, retry: 0 };
+
+    pub fn hold_until(frame: i32, cadence: i32) -> i32 {
+        // Late tactics can run one frame after the main squad pass.
+        frame + cadence.max(3) + 2
+    }
+
+    pub fn start(&mut self, frame: i32) {
+        self.deadline = frame + 600;
+    }
+
+    pub fn expire(&mut self, ship: i64, frame: i32) -> bool {
+        if frame < self.deadline {
+            return false;
+        }
+        self.skipped = ship;
+        self.retry = frame + 900;
+        true
+    }
+
+    pub fn accepts(&self, ship: i64, hp: i32, current: bool, frame: i32) -> bool {
+        (current || hp < MEND_PCT) && (ship != self.skipped || frame >= self.retry)
+    }
+}
+
 /// Where a unit stands in its repair trip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairStep {
@@ -1350,6 +1396,39 @@ mod tests {
         assert!(!c.blocks(10, 4));
         c.clear();
         assert!(!c.blocks(9, 4));
+    }
+
+    #[test]
+    fn jet_repair_preserves_strikes_and_finishes_existing_trips() {
+        assert!(jet_patient(50, false, false, false));
+        assert!(!jet_patient(75, false, false, false));
+        assert!(jet_patient(96, true, false, false));
+        assert!(!jet_patient(100, true, false, false));
+        assert!(!jet_patient(30, false, true, false));
+        assert!(!jet_patient(30, false, false, true));
+    }
+
+    #[test]
+    fn local_pull_respects_repair_and_commitment() {
+        assert!(pull_candidate(44, 40, 45, true, false));
+        assert!(!pull_candidate(45, 40, 45, false, false));
+        assert!(!pull_candidate(39, 40, 45, true, false));
+        assert!(pull_candidate(32, 40, 45, false, false));
+        assert!(!pull_candidate(44, 40, 45, false, true));
+    }
+
+    #[test]
+    fn stranded_ship_releases_medic_until_retry() {
+        let mut v = ShoreVisit::EMPTY;
+        assert!(ShoreVisit::hold_until(30, 45) > 76);
+        v.start(30);
+        assert!(!v.expire(7, 629));
+        assert!(v.expire(7, 630));
+        assert!(!v.accepts(7, 30, false, 1529));
+        assert!(v.accepts(8, 30, false, 631));
+        assert!(!v.accepts(8, 75, false, 631));
+        assert!(v.accepts(8, 80, true, 631));
+        assert!(v.accepts(7, 30, false, 1530));
     }
 
     #[test]

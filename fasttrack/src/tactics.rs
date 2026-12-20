@@ -1009,22 +1009,51 @@ pub fn may_reengage(sq: &Squad, world: &WorldView, at: i64) -> bool {
 }
 
 /// H17 applies even before a squad has selected a focus target.
-pub fn step_back(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32) -> bool {
+pub fn step_back(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, left: &mut usize, committed: bool) -> bool {
     use crate::squad::target::{self, health, shot, stats};
     use vera20k_sdk::get;
-    if u.air || !u.armed || u.hp >= target::PULL_PCT || u.carried {
+    if u.air || !u.armed || u.carried || u.category != Category::Vehicle as i8 || u.hp >= target::PULL_PCT {
+        return false;
+    }
+    let repair = p().repair_pct;
+    let can_repair = u.hp < repair && (world.depot != 0
+        || crate::operations::mend::medic_near(world.me, world, u.cell, u.zone).is_some());
+    if !crate::logic::pull_candidate(u.hp, repair, target::PULL_PCT, can_repair, committed) {
         return false;
     }
     if target::pulled(u.handle, frame) {
         return true;
     }
-    charge(COST_STEP * 6 * world.enemy_units().len() as i64);
-    let Some(t) = world.enemy_units().iter().filter(|e| e.armed && dist2(e.cell, u.cell) <= 64)
-        .min_by_key(|e| dist2(e.cell, u.cell)) else { return false };
-    charge(crate::exec::COST_GET * 2);
+    let n = world.en_len.min(32).min(*left);
+    if n == 0 {
+        return false;
+    }
+    *left -= n;
+    charge(COST_STEP * 6 * n as i64 + crate::exec::COST_GET * 2);
     let mine = get(Techno(u.handle), Prop::Target).unwrap_or(0);
-    if mine != 0 && get(Techno(u.handle), Prop::TargetInRange).unwrap_or(0) != 0
-        && world.enemy_units().iter().any(|e| e.handle == mine && health(&stats(e.ty), e.hp) <= shot(&stats(u.ty), &stats(e.ty))) {
+    let firing = mine != 0 && get(Techno(u.handle), Prop::TargetInRange).unwrap_or(0) != 0;
+    let mut nearest = None;
+    let mut range = 65;
+    // If the current target is outside the bounded sample, preserve the shot.
+    let mut keep = firing;
+    // Rotate handle-ordered pages so a large enemy roster cannot hide
+    // the same nearby threat on every tactics pass.
+    let pages = world.en_len.div_ceil(32);
+    let start = (frame / p().tactics_frames.max(3)) as usize % pages * 32;
+    for e in &world.enemy_units()[start..(start + n).min(world.en_len)] {
+        if firing && e.handle == mine {
+            keep = health(&stats(e.ty), e.hp) <= shot(&stats(u.ty), &stats(e.ty));
+        }
+        if e.armed && e.hp > 0 && !e.cloaked {
+            let d = dist2(e.cell, u.cell);
+            if d < range {
+                range = d;
+                nearest = Some(e);
+            }
+        }
+    }
+    let Some(t) = nearest else { return false };
+    if keep {
         target::counters().pull_kept += 1;
         exec.hold(u.handle, frame + 15);
         return true;
