@@ -56,3 +56,4 @@
 | `fasttrack/src/base/shore.rs` | statecraft-draft `ce50636`:`src/base/shore.rs` | 原样 |
 | `fasttrack/src/base/sites.rs` | statecraft-draft `ce50636`:`src/base/sites.rs` | 原样 |
 | `fasttrack/src/base/threat.rs` | statecraft-draft `ce50636`:`src/base/threat.rs` | 原样 |
+| `fasttrack/src/botlog.rs` | statecraft-draft `ce50636`:`src/botlog.rs` | 原样 |
