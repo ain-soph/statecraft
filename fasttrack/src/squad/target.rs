@@ -501,10 +501,7 @@ pub fn tactics(world: &WorldView, exec: &mut Exec, frame: i32, ops: &crate::oper
 /// C-06/C-07: intervene for discs, Kirovs and Aegis. Other AA units
 /// keep the engine's automatic fire against ordinary aircraft.
 fn anti_air(world: &WorldView, exec: &mut Exec, frame: i32) {
-    use super::intercept::{Air, DISK, OTHER, ZEP};
     use crate::perception::MAX_EN;
-    use crate::util::{cx, cy};
-
     let grid = crate::grid_build::get(world);
     let mut fallback = [0u16; MAX_EN];
     let air = if let Some(g) = &grid {
@@ -517,6 +514,19 @@ fn anti_air(world: &WorldView, exec: &mut Exec, frame: i32) {
         &fallback[..n]
     };
     if air.is_empty() { return; }
+    // Bound scratch initialization by roster size, never truncate it.
+    match air.len() {
+        1..=32 => intercept_air::<32>(world, exec, frame, air),
+        33..=128 => intercept_air::<128>(world, exec, frame, air),
+        _ => intercept_air::<MAX_EN>(world, exec, frame, air),
+    }
+}
+
+#[inline(never)]
+fn intercept_air<const N: usize>(world: &WorldView, exec: &mut Exec, frame: i32, air: &[u16]) {
+    use super::intercept::{Air, DISK, OTHER, ZEP};
+    use crate::util::{cx, cy};
+
     let disk = TypeRef::techno_type("DISK").map_or(0, |t| t.0);
     let zep = TypeRef::techno_type("ZEP").map_or(0, |t| t.0);
     let aegis = TypeRef::techno_type("AEGIS").map_or(0, |t| t.0);
@@ -528,8 +538,8 @@ fn anti_air(world: &WorldView, exec: &mut Exec, frame: i32) {
     });
     if !special && !ships { return; }
 
-    let mut map = Air::<MAX_EN>::EMPTY;
-    let mut live = [(0i64, 0usize); MAX_EN];
+    let mut map = Air::<N>::EMPTY;
+    let mut live = [(0i64, 0usize); N];
     let mut n = 0;
     for &i in air {
         let e = &world.en[i as usize];

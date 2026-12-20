@@ -64,3 +64,6 @@ mod coverage;
 
 #[path = "../../src/squad/intercept.rs"]
 pub mod intercept;
+
+#[path = "../../src/refusals.rs"]
+pub mod refusals;

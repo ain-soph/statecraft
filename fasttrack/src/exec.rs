@@ -176,12 +176,12 @@ pub struct Exec {
     /// ft/e-macro: live targets the engine refused an Attack on as
     /// ILLEGAL_TARGET (map D smoke: 59 on swimming Navy SEALs), not
     /// attacked again until the frame given.
+    banned_until: i32,
     banned: [(i64, i32); 16],
     banned_at: usize,
     /// ft/c-engage C-01: refused orders (unit, target, command), and the
     /// targets refused as illegal for every unit a while.
-    refused: [Refusal; REFUSALS],
-    ref_next: usize,
+    refused: refusals::History,
     bad: [(i64, i32); BAD],
     bad_next: usize,
     /// Guardrail 1: (unit, amphibious transport) pairs already sent `Enter`.
@@ -197,6 +197,7 @@ pub struct Exec {
     pub ff_allowed: i64,
     /// C-10: units held by the engagement lane until a frame: other
     /// layers' (unforced) orders skip them meanwhile.
+    holds_until: i32,
     holds: [(i64, i32); HOLDS],
     holds_next: usize,
     pub hold_skips: i64,
@@ -213,10 +214,10 @@ impl Exec {
         buckets: [BUCKET_EMPTY; BUCKETS],
         used: 0,
         carried: crate::logic::Carried::EMPTY,
-        banned: [(0, 0); 16],
+        banned_until: 0,
+    banned: [(0, 0); 16],
         banned_at: 0,
-        refused: [REFUSAL_EMPTY; REFUSALS],
-        ref_next: 0,
+        refused: refusals::History::EMPTY,
         bad: [(0, 0); BAD],
         bad_next: 0,
         amph: [(0, 0); AMPH],
@@ -225,13 +226,15 @@ impl Exec {
         allies_next: 0,
         ff_dropped: 0,
         ff_allowed: 0,
-        holds: [(0, 0); HOLDS],
+        holds_until: 0,
+    holds: [(0, 0); HOLDS],
         holds_next: 0,
         hold_skips: 0,
     };
 
     /// ft/e-macro: no Attack on `target` until `until`.
     pub fn ban(&mut self, target: i64, until: i32) {
+        self.banned_until = self.banned_until.max(until);
         if let Some(b) = self.banned.iter_mut().find(|b| b.0 == target) {
             b.1 = until;
             return;
@@ -242,7 +245,7 @@ impl Exec {
 
     /// Whether `target` is banned at `frame`.
     pub fn banned(&self, target: i64, frame: i32) -> bool {
-        self.banned.iter().any(|b| b.0 == target && b.1 > frame)
+        frame < self.banned_until && self.banned.iter().any(|b| b.0 == target && b.1 > frame)
     }
 
     /// Notes which own units ride in a transport (each tactics pass).
@@ -352,7 +355,7 @@ impl Exec {
         // C-01: an order refused twice for this unit and target is not
         // sent again (one retry; the F2 smoke re-sent a refused Attack on
         // a terror drone every 30 frames, 239 times).
-        if target != 0 && self.refusals(handle, target, command, frame) >= RETRIES + 1 {
+        if target != 0 && self.refused.count(handle, target, command, frame) >= RETRIES + 1 {
             meter().refuse_skips += 1;
             return;
         }
@@ -573,22 +576,11 @@ pub const G_NUKE_SELL: usize = 4;
 
 /// Retries after a refusal of the same order (unit, target, command).
 const RETRIES: u8 = 1;
-/// How long a refusal is remembered, frames.
-const REFUSE_MEMORY: i32 = 1800;
-const REFUSALS: usize = 64;
 const BAD: usize = 16;
 const AMPH: usize = 32;
 
-#[derive(Clone, Copy)]
-struct Refusal {
-    unit: i64,
-    target: i64,
-    command: i32,
-    n: u8,
-    frame: i32,
-}
-
-const REFUSAL_EMPTY: Refusal = Refusal { unit: 0, target: 0, command: 0, n: 0, frame: 0 };
+#[path = "refusals.rs"]
+mod refusals;
 
 /// `RefuseReason::ILLEGAL_TARGET`: the target cannot be attacked at all
 /// now (the F2 smoke: a terror drone inside one of our vehicles).
@@ -610,21 +602,7 @@ impl Exec {
                 }
             }
         }
-        if let Some(r) = self.refused.iter_mut().find(|r| r.unit == unit && r.target == target && r.command == command) {
-            r.n = r.n.saturating_add(1);
-            r.frame = frame;
-            return;
-        }
-        self.refused[self.ref_next] = Refusal { unit, target, command, n: 1, frame };
-        self.ref_next = (self.ref_next + 1) % REFUSALS;
-    }
-
-    /// Refusals of this order within `REFUSE_MEMORY`.
-    fn refusals(&self, unit: i64, target: i64, command: i32, frame: i32) -> u8 {
-        self.refused
-            .iter()
-            .find(|r| r.unit == unit && r.target == target && r.command == command && frame - r.frame < REFUSE_MEMORY)
-            .map_or(0, |r| r.n)
+        self.refused.note(unit, target, command, frame);
     }
 
     /// Whether `target` was refused as an illegal Attack target within the
@@ -825,6 +803,7 @@ impl Exec {
     /// C-10: keeps other layers' unforced orders off `handle` until
     /// `until` (the lane's own orders to it go out forced).
     pub fn hold(&mut self, handle: i64, until: i32) {
+        self.holds_until = self.holds_until.max(until);
         match self.holds.iter().position(|h| h.0 == handle) {
             Some(k) => self.holds[k].1 = until,
             None => {
@@ -835,6 +814,6 @@ impl Exec {
     }
 
     fn held(&self, handle: i64, frame: i32) -> bool {
-        self.holds.iter().any(|h| h.0 == handle && frame < h.1)
+        frame < self.holds_until && self.holds.iter().any(|h| h.0 == handle && frame < h.1)
     }
 }
