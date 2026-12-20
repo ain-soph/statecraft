@@ -57,7 +57,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `tok/<词表>` | 词表里的一个词（≤8 字符） | 原样 | 词表最长词 |
 | `list` | 1..=8 个 i32 | 逗号分隔 | 95 |
 
-每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 153、`ft` 148。
+每种记录的最坏长度（所有值取最宽）由 schema 算出，两边测试都断言 ≤160；目前最长的是 `ec` 159、`oc` 155、`cd` 154、`ft` 148、`cx` 147。
 
 ## 3. 记录
 
@@ -69,6 +69,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `dec` | decide | `what:tok/what from:i? to:i? why:tok/dwhy?` | 战略层改设定：紧急等级、战略档位、profile、进攻性、兵力份额等 |
 | `tk` | decide | `th:n cand:n pre:n pick:n keep:n cost:u` | 每次行动思考（多选求解，DESIGN §3.3）：思考号、生成候选数、公式预筛后进完整打分的数、新选中数、保留的运行中行动数、本次自计量 op（宿主公式） |
 | `cd` | decide | `th:n k:n fam:tok/fam tgt:pt? net:i adj:i? ps:pm lo:u dur:n sel:b rej:tok/rej?` | 预筛后的每个候选一行：名次、战术族、目标格、净值（§3.2，含模型修正）、模型修正量（无模型写 `-`）、成功概率、预计我方损失值、预计持续帧、是否选中、**放弃原因**（选中写 `-`） |
+| `cx` | decide | `th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u` | 紧跟同一 `th`、`k` 的 `cd`（FASTTRACK D1 加）：候选做什么（`act`）、兵力（单位数、价值）、该族本次思考的预算和出价优先级、到目标的帧数、目标附近的敌方固定防御价值和敌方单位价值。`cd` 是规则分，`cx` 是它旁边的模型输入 |
 | `oo` | core | `op:n th:n? fam:tok/fam tgt:pt? n:n val:u eta:n?` | 行动开始：行动号、选中它的思考号（求解器之外的行动写 `-`）、族、目标、兵数、兵值、预计到达帧数 |
 | `oc` | core | `op:n res:tok/res dur:u eng:n ctc:u lo:u ko:u lc:n kc:n goal:pm? why:tok/why?` | **行动结果行**：结果、历时、交战数、接触帧、我方损失值、击毁敌方值、我方损失数、击毁数、目标完成度（千分比；族没有目标时 `-`）、原因 |
 | `pr` | learn | `op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm` | 交战预测（行动开始时必写；之后的思考可再写）：真接触概率、接触条件下我方损失比例、敌方损失比例、持续帧数，以及规则基线（兰彻斯特）的两个比例 |
@@ -83,18 +84,21 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 
 | 词表 | 词 |
 | --- | --- |
-| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push` |
+| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push`，再加 FASTTRACK §4.2 括号里的族名 `sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint`（超过 8 字母的缩写：guardrail → `guardrl`、prism-mirage → `prism`、ungarrison → `ungarr`）。新词只加在末尾，旧词序号不变 |
+| `act`（`cx`） | `go hold retr other`：思考的候选是 `go`（该族按它的兵力去它的目标）；交战决策的两个候选是 `hold`（继续打）和 `retr`（撤） |
 | `rej`（放弃原因） | `low budget res excl prereq timing cap risk hold other` |
 | `res`（行动结果） | `done fail wiped retr rway noc cancel recall merge`；`rway` = 途中撤退（未接触就撤），`noc` = 无接触结束 |
 | `why` | `goal timeout ratio urgent budget tgone nounits other` |
 | `end`（交战结束） | `gap retr wiped clear opend` |
 | `src` | `rule model clamp off`（§4.3：规则、规则 × 夹紧后的模型修正、修正撞夹紧、模型跳过取规则值） |
-| `g` | `fo fe ho he cr rg df rf ot`（§6） |
+| `g` | `fo fe ho he cr rg df rf ot`（§6 预测器特征），`go ge gs`（思考级局势摘要，§6 末） |
 | `what` / `dwhy` | `urg lvl prof aggr share tech expand other` / `threat econ loss gain timer ini other` |
 | `code` / `erat` | `refused invalid notfound readfail oob format invariant other` / `order read find write tick init event log other` |
 | `kind` / `task` | `soft near scan defer init` / `percep infl decide prod ore orders log other` |
 
 ID 都是 `n`（每局从 1 递增即可，回绕前一局用不完）：`th` 思考号、`op` 行动号、`eng` 交战号；同一座位内唯一。
+`op=0` 不是行动：`ft op=0` 是思考级特征（§6 末）。`RECORDS` 里后加的记录排在末尾（`cx`），已有记录的序号
+（`err code=format a=`）不变。
 
 ## 4. 每帧行数、日志缺口、op 成本
 
@@ -197,6 +201,21 @@ T9 用的列：
 | `df` 固定防御与地形 | `dpg dpa dtg dta choke water land fire`：路径上和目标处的对地/对空防御价值，隘口数，渡水（0/1），登陆（0/1），可达射击格比例 | 固定防御、地形 | 价值；可达射击格千分比 |
 | `rf` 援军 | `ro3 ro6 ro9 re3 re6 re9`：双方 300/600/900 帧内可到达的价值 | 援军 | 价值 |
 | `ot` 其他 | `veto vete mulo mule stale`：双方老兵比例，双方难度倍率，信息陈旧度 | 其他 | 千分比；倍率 ×1000；帧 |
+
+schema 的 `const pred_groups 9`：前 9 组是预测器特征，`labels` 的 `feat_complete` 只看这 9 组。
+
+**思考级特征**（FASTTRACK D1）：每次思考（`tk`）之后写 `ft op=0 th=<同一思考>`，三组，局势摘要，字段仿 sim-bench
+PROBE 行（bot 看得到的部分；敌方的钱不读）：
+
+| 组 | 元素 | 单位 |
+| --- | --- | --- |
+| `go` 我方 | `cash army armyn def base bldn harv air`：钱，机动部队价值，机动作战单位数，固定防御价值，基地价值，建筑数，矿车数，空军价值 | 价值 = 造价 |
+| `ge` 敌方合计 | `n army armyn def base bldn harv air`：存活敌方家数，其余同 `go`（没有钱） | 同上 |
+| `gs` 战略状态 | `lvl thr teta reach aggr home atk inf`：紧急等级 0–3，威胁价值，威胁到家帧数（没有写 -1），能及时到家的敌方价值，进攻性 %，守家份额 %，进攻份额 %，整体劣势 0/1 | |
+
+`python3 eval/botlog.py decisions LOG...`：每个 `tk` 一个 JSON 对象：`tk` 的字段，`cands`（同 `th` 的 `cd`，按日志顺序，
+并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`（同 `th` 的 `ft op=0`），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
+还没结束是 `null`），`pr`（同 `th` 的 `pr`）。这是 D3 转换器的输入。
 
 `cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记
 按对方当前护甲构成（各护甲种类的血量占比）加权求和后的一个数，每个方向两项（全部、射程内）。需要矩阵时由能力表和

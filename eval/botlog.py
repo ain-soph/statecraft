@@ -6,6 +6,10 @@
                                                                (de-duplicated), no-contact and en-route-retreat
                                                                operations, log gaps, faults (DESIGN §8.5 T9)
     python3 eval/botlog.py labels  LOG... [--horizon 900]      engagement-predictor labels, one JSON object a line
+    python3 eval/botlog.py decisions LOG...                    decision log (FASTTRACK D1): one JSON object per
+                                                               `tk` with its candidates (`cd` + `cx`), think-level
+                                                               features (`ft op=0`), the operations it started
+                                                               (`oo th=`) with their `oc`, and its `pr` lines
 
 A LOG is one sim-bench output. Bot lines reach it as U1's `module_log tick=N <file> (seat L): <body>` (vera20k
 6fe0d88f4e; L is the engine's launch seat); the `bot seat=N ... launch_seat=L` end line maps L to the --bot seat N.
@@ -85,6 +89,8 @@ class Schema:
                     self.groups[rest[0]] = rest[1].split(' ')
         self.max_line = self.consts['max_line']
         self.list_max = self.consts['list_max']
+        # The engagement predictor's feature groups (the first `pred_groups`; the later ones are think-level).
+        self.pred_groups = list(self.groups)[:self.consts.get('pred_groups', len(self.groups))]
 
     @staticmethod
     def _field(text):
@@ -451,6 +457,8 @@ def summarize(run, schema=SCHEMA):
         row['err'] = tags['err']
         row['bud'] = tags['bud']
         row['pr'] = tags['pr']
+        row['tk'] = tags['tk']
+        row['cd'] = tags['cd']
         row['ops_p99'] = ops_d.get('p99', bot.get('ops_p99', '-'))
         row['ops_max'] = ops_d.get('max', bot.get('ops_max', '-'))
         row['flags'] = ','.join(flags) or '-'
@@ -537,9 +545,54 @@ def labels(run, horizon=None, schema=SCHEMA):
                 ('file', os.path.basename(run['path'])), ('seat', key), ('op', op), ('th', r['th']), ('t', t),
                 ('src', r['src']),
                 ('pred', OrderedDict((k, r[k]) for k in ('pc', 'lo', 'ko', 'dur', 'blo', 'bko'))),
-                ('feat', f), ('feat_complete', set(f) == set(schema.groups)),
+                ('feat', f), ('feat_complete', set(schema.pred_groups) <= set(f)),
                 ('label', lab), ('censored', bool(why)), ('why_censored', why),
             ]))
+    return out
+
+
+def decisions(run, schema=SCHEMA):
+    """The decision log (FASTTRACK D1), one dict per `tk` record of each seat: `th`, `t`, the tk fields, `cands`
+    (each `cd` with the same th, in log order, merged with the `cx` of the same (th, k); `cx` None when it was
+    lost), `feat` (the think-level `ft op=0` groups of this th), `ops` (operations whose `oo th=` is this th:
+    the oo and oc fields, `oc` None while open) and `pr` (the `pr` lines with this th). A think id is unique per
+    seat within a run; a `tk` that comes again with the same th (id wrap) starts a new decision."""
+    out = []
+    for key, seat in run['seats'].items():
+        ops = operations(seat)
+        cur = {}
+        rows = []
+        for r in seat.recs:
+            th = r.f.get('th') if r.tag != 'tk' else r['th']
+            if r.tag == 'tk':
+                d = OrderedDict([('file', os.path.basename(run['path'])), ('seat', key), ('th', r['th']),
+                                 ('t', r.t)])
+                d.update((k, v) for k, v in r.f.items() if k != 'th')
+                d['cands'], d['feat'], d['ops'], d['pr'] = [], OrderedDict(), [], []
+                cur[r['th']] = d
+                rows.append(d)
+            elif th is None or th not in cur:
+                continue
+            elif r.tag == 'cd':
+                c = OrderedDict((k, v) for k, v in r.f.items() if k != 'th')
+                c['cx'] = None
+                cur[th]['cands'].append(c)
+            elif r.tag == 'cx':
+                for c in cur[th]['cands']:
+                    if c['k'] == r['k'] and c['cx'] is None:
+                        c['cx'] = OrderedDict((k, v) for k, v in r.f.items() if k not in ('th', 'k'))
+                        break
+            elif r.tag == 'ft' and r['op'] == 0:
+                cur[th]['feat'][r['g']] = list(r['v'])
+            elif r.tag == 'oo':
+                close = ops.get(r['op'], {}).get('close')
+                cur[th]['ops'].append(OrderedDict([
+                    ('op', r['op']), ('t', r.t), ('fam', r['fam']), ('tgt', r['tgt']), ('n', r['n']),
+                    ('val', r['val']), ('eta', r['eta']),
+                    ('oc', None if close is None else OrderedDict([('t', close.t)] + list(close.f.items())))]))
+            elif r.tag == 'pr':
+                cur[th]['pr'].append(OrderedDict([('t', r.t)] + list(r.f.items())))
+        out.extend(rows)
     return out
 
 
@@ -556,6 +609,8 @@ def main(argv=None):
     lb = sub.add_parser('labels', help='engagement-predictor labels (JSON lines)')
     lb.add_argument('logs', nargs='+')
     lb.add_argument('--horizon', type=int, default=None)
+    dc = sub.add_parser('decisions', help='decision log: thinks with candidates, features, results (JSON lines)')
+    dc.add_argument('logs', nargs='+')
     args = ap.parse_args(argv)
 
     if args.cmd == 'check':
@@ -587,6 +642,11 @@ def main(argv=None):
         if args.json:
             with open(args.json, 'w') as fh:
                 json.dump(rows, fh, indent=1)
+        return 0
+    if args.cmd == 'decisions':
+        for path in args.logs:
+            for d in decisions(read_run(path)):
+                print(json.dumps(d, separators=(',', ':')))
         return 0
     for path in args.logs:
         for lab in labels(read_run(path), args.horizon):

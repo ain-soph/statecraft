@@ -31,8 +31,9 @@ class SchemaAndLines(unittest.TestCase):
         self.assertEqual(s.version, 'SC1')
         self.assertEqual(s.max_line, 160)
         self.assertEqual(list(s.recs), ['hi', 'dec', 'tk', 'cd', 'oo', 'oc', 'pr', 'ft', 'eo', 'ec', 'err', 'bud',
-                                        'gap'])
+                                        'gap', 'cx'])
         self.assertEqual(list(s.groups), s.vocabs['g'])
+        self.assertEqual(s.pred_groups, list(FEATS))
 
     def test_worst_case_fits(self):
         for tag in botlog.SCHEMA.recs:
@@ -439,6 +440,48 @@ class Regressions(Base):
         b.out.append('module_log tick=500 (the log is full: older lines of this frame may be lost)')
         (lab,) = self.labels_of(b)
         self.assertEqual(lab['why_censored'], ['log gap'])
+
+
+class Decisions(Base):
+    """FASTTRACK D1: thinks (tk) with their candidates (cd + cx), think-level features (ft op=0), the operations
+    they started (oo th=) and their results, and fight decisions with their pr."""
+
+    def test_decisions(self):
+        b = Lines()
+        b.sc(93, 'tk', 'th=1 cand=2 pre=2 pick=1 keep=0 cost=24000')
+        b.sc(93, 'cd', 'th=1 k=1 fam=main tgt=50,50 net=60 adj=- ps=615 lo=200 dur=300 sel=1 rej=-')
+        b.sc(93, 'cx', 'th=1 k=1 act=go n=10 val=1000 bud=1200 pri=100 eta=300 def=300 en=200')
+        b.sc(93, 'cd', 'th=1 k=2 fam=harass tgt=- net=-100 adj=- ps=0 lo=0 dur=0 sel=0 rej=res')
+        # The second candidate's cx was lost: cands keep cx None.
+        for g, v in (('go', '1,2,3,4,5,6,7,8'), ('ge', '1,2,3,4,5,6,7,8'), ('gs', '1,2,3,4,5,6,7,8')):
+            b.sc(93, 'ft', f'op=0 th=1 g={g} v={v}')
+        b.sc(99, 'oo', 'op=1 th=1 fam=main tgt=50,50 n=10 val=1000 eta=300')
+        b.sc(99, 'pr', 'op=1 th=1 src=rule pc=1000 lo=200 ko=1000 dur=0 blo=200 bko=1000')
+        b.sc(400, 'tk', 'th=2 cand=2 pre=2 pick=1 keep=1 cost=24000')
+        b.sc(400, 'cd', 'th=2 k=1 fam=main tgt=60,60 net=-20 adj=- ps=400 lo=0 dur=0 sel=1 rej=-')
+        b.sc(400, 'cx', 'th=2 k=1 act=retr n=7 val=700 bud=0 pri=100 eta=- def=0 en=900')
+        b.sc(400, 'pr', 'op=1 th=2 src=rule pc=1000 lo=1000 ko=600 dur=0 blo=1000 bko=600')
+        b.sc(600, 'oc', 'op=1 res=retr dur=501 eng=0 ctc=0 lo=300 ko=100 lc=3 kc=1 goal=0 why=ratio')
+        one, two = botlog.decisions(self.run_of(b))
+        self.assertEqual((one['th'], one['t'], one['cand'], one['pick']), (1, 93, 2, 1))
+        self.assertEqual([c['k'] for c in one['cands']], [1, 2])
+        self.assertEqual(one['cands'][0]['cx']['act'], 'go')
+        self.assertEqual(one['cands'][0]['cx']['def'], 300)
+        self.assertIsNone(one['cands'][1]['cx'])
+        self.assertEqual(list(one['feat']), ['go', 'ge', 'gs'])
+        (op,) = one['ops']
+        self.assertEqual((op['op'], op['oc']['res'], op['oc']['t']), (1, 'retr', 600))
+        self.assertEqual(len(one['pr']), 1)
+        self.assertEqual(two['cands'][0]['cx']['act'], 'retr')
+        self.assertEqual(two['ops'], [])
+        self.assertEqual(two['pr'][0]['lo'], 1000)
+        # The think-level ft lines are not a prediction's features.
+        (lab, _) = botlog.labels(self.run_of(b))
+        self.assertEqual(lab['feat'], {})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(botlog.main(['decisions', self.write('\n'.join(b.out + end_lines()) + '\n')]), 0)
+        self.assertEqual(len(buf.getvalue().splitlines()), 2)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ const	engine_log_kept	256
 const	lines_per_frame	31
 const	contact_gap	90
 const	label_horizon	900
+const	pred_groups	9
 class	core	1
 class	decide	2
 class	learn	4
@@ -25,19 +26,21 @@ rec	ec	core	eng:n op:n end:tok/end dur:u ctc:u lo:u ko:u lc:n kc:n join:n jval:u
 rec	err	core	code:tok/code at:tok/erat a:i? b:i?
 rec	bud	core	kind:tok/kind used:u lim:u task:tok/task n:n
 rec	gap	core	lost:u from:u to:u
-vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push
+rec	cx	decide	th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u
+vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint
 vocab	rej	low budget res excl prereq timing cap risk hold other
 vocab	res	done fail wiped retr rway noc cancel recall merge
 vocab	why	goal timeout ratio urgent budget tgone nounits other
 vocab	end	gap retr wiped clear opend
 vocab	src	rule model clamp off
-vocab	g	fo fe ho he cr rg df rf ot
+vocab	g	fo fe ho he cr rg df rf ot go ge gs
 vocab	what	urg lvl prof aggr share tech expand other
 vocab	dwhy	threat econ loss gain timer ini other
 vocab	code	refused invalid notfound readfail oob format invariant other
 vocab	erat	order read find write tick init event log other
 vocab	kind	soft near scan defer init
 vocab	task	percep infl decide prod ore orders log other
+vocab	act	go hold retr other
 group	fo	at ai aa sg hl hp hpin n
 group	fe	at ai aa sg hl hp hpin n
 group	ho	at ai aa sg hl
@@ -47,3 +50,6 @@ group	rg	r50o r90o r50e r90e inro inre
 group	df	dpg dpa dtg dta choke water land fire
 group	rf	ro3 ro6 ro9 re3 re6 re9
 group	ot	veto vete mulo mule stale
+group	go	cash army armyn def base bldn harv air
+group	ge	n army armyn def base bldn harv air
+group	gs	lvl thr teta reach aggr home atk inf

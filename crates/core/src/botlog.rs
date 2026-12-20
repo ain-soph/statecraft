@@ -476,6 +476,61 @@ vocab! {
         Sniper = "sniper",
         /// sc-port `push`.
         Push = "push",
+        // FASTTRACK section 4.2 family names (the words in brackets; the
+        // ones longer than 8 letters shortened). Appended: the words above
+        // keep their indices.
+        /// Superweapons (FASTTRACK 4.2 item 2; DESIGN's `super`).
+        Sw = "sw",
+        /// Ivan bombs (item 3).
+        Ivan = "ivan",
+        /// Defence buildings' focus fire (item 4).
+        Deffire = "deffire",
+        /// Tank bunker and battle bunker posts (item 5).
+        Bunker = "bunker",
+        /// IFV crews (item 6).
+        Crew = "crew",
+        /// Home guard reserve (item 7).
+        Guard = "guard",
+        /// Disguised units (item 8).
+        Disguise = "disguise",
+        /// Vehicle or building theft (item 9).
+        Steal = "steal",
+        /// Forward build after a capture (item 10).
+        Fwdbuild = "fwdbuild",
+        /// Aegis attack (item 11).
+        Aegis = "aegis",
+        /// Anti-air kiting (item 12).
+        Aakite = "aakite",
+        /// Fighting retreat (item 13).
+        Retreat = "retreat",
+        /// Execution guardrails (item 14, `guardrail`).
+        Guardrl = "guardrl",
+        /// Garrisons (item 15).
+        Garrison = "garrison",
+        /// Prism and mirage push (item 17, `prism-mirage`).
+        Prism = "prism",
+        /// Clearing garrisoned buildings (item 18, `ungarrison`).
+        Ungarr = "ungarr",
+        /// Siege chopper swarm (item 19).
+        Schp = "schp",
+        /// Dog posts (item 20a).
+        Dogpost = "dogpost",
+        /// Tower cap (item 20b).
+        Towercap = "towercap",
+        /// Waypoint marches (item 21).
+        Waypoint = "waypoint",
+    }
+}
+
+vocab! {
+    /// What a candidate does (`cx act=`): a think's candidates `go` (run
+    /// the family's operation at its target with its force); a fight's
+    /// `hold` (keep fighting) and `retr` (fall back).
+    Act = "act" {
+        Go = "go",
+        Hold = "hold",
+        Retr = "retr",
+        Other = "other",
     }
 }
 
@@ -599,11 +654,22 @@ vocab! {
         Rf = "rf",
         /// Other.
         Ot = "ot",
+        /// Think-level (`op=0`) global summary, own side (the sim-bench
+        /// PROBE line's macro fields as the bot sees them).
+        Go = "go",
+        /// Think-level global summary, enemies together.
+        Ge = "ge",
+        /// Think-level strategy state.
+        Gs = "gs",
     }
 }
 
+/// The first `PRED_GROUPS` feature groups are the engagement predictor's
+/// (a `pr` with all of them is complete); the rest are think-level.
+pub const PRED_GROUPS: usize = 9;
+
 /// Elements of each feature group, in [`FeatGroup`] order.
-pub const FEAT_ELEMENTS: [&[&str]; 9] = [
+pub const FEAT_ELEMENTS: [&[&str]; 12] = [
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl", "hp", "hpin", "n"],
     &["at", "ai", "aa", "sg", "hl"],
@@ -615,6 +681,9 @@ pub const FEAT_ELEMENTS: [&[&str]; 9] = [
     &["dpg", "dpa", "dtg", "dta", "choke", "water", "land", "fire"],
     &["ro3", "ro6", "ro9", "re3", "re6", "re9"],
     &["veto", "vete", "mulo", "mule", "stale"],
+    &["cash", "army", "armyn", "def", "base", "bldn", "harv", "air"],
+    &["n", "army", "armyn", "def", "base", "bldn", "harv", "air"],
+    &["lvl", "thr", "teta", "reach", "aggr", "home", "atk", "inf"],
 ];
 
 impl FeatGroup {
@@ -792,6 +861,30 @@ record! {
 }
 
 record! {
+    /// `cx`: the force and the target of a candidate (`cd` with the same
+    /// `th` and `k`, written right after it): model inputs beside the
+    /// rule's score.
+    CandForce = "cx", class::DECIDE;
+    th: u16,
+    k: u16,
+    act: Act,
+    /// Own units of the candidate's force.
+    n: u16,
+    /// Their value (credits).
+    val: u32,
+    /// The family's value budget this think (0: none).
+    bud: u32,
+    /// The family's bid priority (percent).
+    pri: i32,
+    /// Frames to the target; `-` without one.
+    eta: Option<u16>,
+    /// Enemy static defence value near the target.
+    def: u32,
+    /// Enemy unit value near the target.
+    en: u32,
+}
+
+record! {
     /// `oo`: an operation starts.
     OpOpen = "oo", class::CORE;
     /// Operation id.
@@ -936,8 +1029,9 @@ record! {
     to: u32,
 }
 
-/// The whole schema, in the order of the documentation.
-pub static RECORDS: [&RecSpec; 13] = [
+/// The whole schema, in the order of the documentation (later additions
+/// at the end).
+pub static RECORDS: [&RecSpec; 14] = [
     &Hi::SPEC,
     &Decision::SPEC,
     &Think::SPEC,
@@ -951,10 +1045,13 @@ pub static RECORDS: [&RecSpec; 13] = [
     &Fault::SPEC,
     &Budget::SPEC,
     &Gap::SPEC,
+    // Appended (FASTTRACK D1): the indices above (`err code=format a=`)
+    // stay.
+    &CandForce::SPEC,
 ];
 
 /// Every vocabulary, for the schema file.
-pub static VOCABS: [&Vocab; 13] = [
+pub static VOCABS: [&Vocab; 14] = [
     &Fam::VOCAB,
     &Reject::VOCAB,
     &OpRes::VOCAB,
@@ -968,6 +1065,7 @@ pub static VOCABS: [&Vocab; 13] = [
     &ErrAt::VOCAB,
     &BudKind::VOCAB,
     &Task::VOCAB,
+    &Act::VOCAB,
 ];
 
 /// The schema entry for `tag`.
@@ -1626,6 +1724,7 @@ pub fn write_schema(out: &mut impl FnMut(&str)) {
         ("lines_per_frame", u64::from(DEFAULT_LINES_PER_FRAME)),
         ("contact_gap", u64::from(CONTACT_GAP_FRAMES)),
         ("label_horizon", u64::from(LABEL_HORIZON_FRAMES)),
+        ("pred_groups", PRED_GROUPS as u64),
     ] {
         out("const\t");
         out(name);
