@@ -52,3 +52,4 @@
 | `fasttrack/src/banter/triggers.rs` | statecraft-draft `ce50636`:`src/banter/triggers.rs` | 原样 |
 | `fasttrack/src/base/evade.rs` | statecraft-draft `ce50636`:`src/base/evade.rs` | 原样 |
 | `fasttrack/src/base/layout.rs` | statecraft-draft `ce50636`:`src/base/layout.rs` | 原样 |
+| `fasttrack/src/base/mod.rs` | statecraft-draft `ce50636`:`src/base/mod.rs` | 原样 |
