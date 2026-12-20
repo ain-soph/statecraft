@@ -163,6 +163,7 @@ pub fn fire_pct(human: bool) -> i32 {
 static mut BACK: WorldView = WorldView::EMPTY;
 #[derive(Default)]
 struct Scan {
+    initial: bool,
     initialized: bool,
     pages: crate::breaker::Pages,
     speed_sum: i64,
@@ -175,6 +176,13 @@ struct Scan {
     enemy: usize,
     center: (i64, i64, i64, i64),
     en_from: usize,
+}
+
+impl Scan {
+    fn room(&self, cost: i32) -> bool {
+        (!self.initial || crate::breaker::initial_slice_room(vera20k_sdk::budget_left()))
+            && crate::breaker::urgent(cost)
+    }
 }
 
 static mut SCAN: Option<Scan> = None;
@@ -191,7 +199,7 @@ impl FullMap {
         let slot = unsafe { &mut *(&raw mut SCAN) };
         let scan = slot.get_or_insert_with(|| {
             *back = *world;
-            Scan::default()
+            Scan { initial: !world.sensed && crate::breaker::active(), ..Scan::default() }
         });
         if !scan.own_done {
             if !Self::read_own(back, frame, scan) { return false; }
@@ -301,7 +309,7 @@ impl FullMap {
                 .owned_by(me)
                 .where_prop(Prop::Category, Op::Le, Category::Building as i64);
             while !scan.pages.done {
-                if !crate::breaker::urgent(105_000) {
+                if !scan.room(105_000) {
                     return false;
                 }
                 let page = page_buf();
@@ -410,7 +418,7 @@ impl FullMap {
                 }
                 scan.pages.advance(next);
             }
-            if !crate::breaker::urgent(125_000) {
+            if !scan.room(125_000) {
                 return false;
             }
             if scan.pax_n > 0 {
@@ -475,7 +483,7 @@ impl FullMap {
             let (mut bx, mut by, mut bn, mut yard) = scan.center;
             let en_from = scan.en_from;
             while !scan.pages.done {
-                if !crate::breaker::urgent(105_000) {
+                if !scan.room(105_000) {
                     return false;
                 }
                 let page = page_buf();

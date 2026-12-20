@@ -182,6 +182,33 @@ mod tests {
     }
 }
 
+/// Initial perception has no previous roster for pressure() or phase-29
+/// prefetch. Leave half the frame plus room for the next warm page or
+/// own-unit finalization. The normal urgent checks still apply.
+pub fn initial_slice_room(left: i32) -> bool {
+    left >= 250_000 + 40_000
+}
+
+#[cfg(test)]
+#[test]
+fn initial_slice_defers_without_advancing_the_page() {
+    let mut pages = Pages::default();
+    pages.advance(96);
+    let mut seen = 0;
+    for left in [289_999, 290_000] {
+        if initial_slice_room(left) {
+            assert_eq!(pages.after, 96);
+            assert!(!pages.done);
+            seen += 1;
+            pages.advance(0);
+        } else {
+            assert_eq!(left, 289_999);
+        }
+    }
+    assert_eq!(seen, 1);
+    assert!(pages.done);
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Pages {
     pub after: i64,
