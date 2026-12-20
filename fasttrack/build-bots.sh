@@ -11,15 +11,16 @@
 # Each file is checked with the new repo's engine-free bot load check
 # (../scripts/check-wasm.py; CHECK_WASM overrides).
 set -eu
+OUT=${OUT:-$(dirname "$0")/../out}
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 cd "$(dirname "$0")"
-OUT=${OUT:-../out}
 CHECK=${CHECK_WASM:-../scripts/check-wasm.py}
 REL=wasm32-unknown-unknown/release/statecraft.wasm
 mkdir -p "$OUT"
 # Build id of the SC1 `hi` line: the source commit, so the same commit
 # always gives the same bytes. A tree with uncommitted changes in what the
 # build reads gets 00000000 (and a warning).
-if [ -n "$(git status --porcelain --untracked-files=no -- src Cargo.toml Cargo.lock vendor .cargo)" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no -- src Cargo.toml Cargo.lock vendor ../.cargo)" ]; then
     echo "build-bots.sh: uncommitted changes, build id 00000000" >&2
     SC_PORT_BUILD=00000000
 else
@@ -27,9 +28,9 @@ else
 fi
 export SC_PORT_BUILD
 # One target directory per variant, so neither copies the other's artifact.
-cargo build --target wasm32-unknown-unknown --release --features play --target-dir target/sc-fast
+cargo build --target wasm32-unknown-unknown --locked --release --features play --target-dir target/sc-fast
 cp "target/sc-fast/$REL" "$OUT/sc-fast.wasm.tmp"
-cargo build --target wasm32-unknown-unknown --release --target-dir target/sc-fast-log
+cargo build --target wasm32-unknown-unknown --locked --release --target-dir target/sc-fast-log
 cp "target/sc-fast-log/$REL" "$OUT/sc-fast-log.wasm.tmp"
 for n in sc-fast sc-fast-log; do
     mv "$OUT/$n.wasm.tmp" "$OUT/$n.wasm"

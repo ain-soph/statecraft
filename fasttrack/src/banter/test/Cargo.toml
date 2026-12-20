@@ -1,7 +1,4 @@
-# Host unit tests of the banter logic (no SDK, no engine):
-#   cd src/banter/test && cargo test --target "$(rustc -vV | sed -n 's/^host: //p')"
-# (the crate's .cargo/config.toml makes wasm32 the default target, so the
-# host target is named explicitly).
+# Run cargo test from this directory.
 [package]
 name = "banter-test"
 version = "0.0.0"

@@ -3,12 +3,15 @@
 VERA20K（红警 2 / 尤里的复仇引擎）的电脑对手 bot：一个 `vera:sim@1.0` bot 模块（RFC 0001 §6j），玩家在遭遇战里把
 它放到一个电脑座位上。设计见 `~/workspace/new-ai/DESIGN.md` v1.0；工作规则见 [AGENTS.md](AGENTS.md)。
 
-现在是 P0 骨架：bot 认领自己的座位（读 `SeatHouse`）后空转，逻辑从 R3 起陆续搬入和重写。
+可对局的 bot 用 `fasttrack/build-bots.sh` 构建。默认输出到 `out/`，可用 `OUT` 指定目录。
+`sc-fast.wasm` 开启 `play`，只保留台词；`sc-fast-log.wasm` 不启用额外特性，记录决策。
+根工作区的 `statecraft.wasm` 仍是 P0 座位骨架。
 
 ## 结构（单座位双 crate，DESIGN §2.3）
 
 | 路径 | 内容 |
 | --- | --- |
+| `fasttrack/` | 独立 Cargo 工作区，含实战 bot、宿主测试和配套 SDK。运行 `scripts/check.sh` 一并验收。 |
 | `Cargo.toml` | workspace；release/dev profile；`members = ["crates/*", "probes/*"]` |
 | `.cargo/config.toml` | wasm32 的 MVP 特性表（RFC 0001 §3），不设默认 target |
 | `crates/core/` | `statecraft-core`：纯逻辑，不依赖 SDK，`no_std`（测试除外），宿主 `cargo test` |

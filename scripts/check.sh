@@ -42,4 +42,9 @@ python3 scripts/check-wasm.py target/wasm32-unknown-unknown/debug/*.wasm
 echo "== release wasm build -> ${OUT:-out}/"
 scripts/build-wasm.sh
 
+echo "== fasttrack host tests and release bots"
+cargo test --locked --manifest-path fasttrack/tests/host/Cargo.toml
+cargo test --locked --manifest-path fasttrack/src/banter/test/Cargo.toml
+OUT="${OUT:-out}" fasttrack/build-bots.sh
+
 echo "check.sh: all passed"

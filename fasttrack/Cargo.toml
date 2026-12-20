@@ -38,11 +38,6 @@ opsprof = []
 # status or per-type lines (`Line::log` does nothing). Builds without it
 # (sc-fast-log.wasm) keep every line, for data collection.
 play = []
-# ft/t3-sw: headless superweapon smoke builds only, never shipped. At
-# scenario start the bot gives its own house 30,000 credits and
-# InstantProduction (RFC 0001 6j allows a bot these on its own house) and
-# builds its lab at once, so its superweapons stand within minutes.
-swtest = []
 # ft/t1-air: a `SC air pos` line per pass of each air strike (its jets'
 # legs, cells and anti-air fire), for the T1 smoke test only.
 airtrace = []

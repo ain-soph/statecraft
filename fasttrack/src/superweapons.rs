@@ -663,33 +663,11 @@ pub fn held(handle: i64, frame: i32) -> bool {
 }
 
 /// At scenario start: the launch trigger (every house's superweapons, for
-/// the curtains and shields); `swtest` builds also give the house money
-/// and instant production (headless smoke only).
-pub fn start(house: i64) {
+/// the curtains and shields).
+pub fn start(_house: i64) {
     let ok = Trigger::on(Event::SUPER_WEAPON_LAUNCHED).enqueue(KEY_LAUNCH).done().is_ok();
-    test_cheats(house);
     Line::new().text("SC sw domain on").kv("trigger", i64::from(ok)).log();
 }
-
-#[cfg(feature = "swtest")]
-fn test_cheats(house: i64) {
-    if house == 0 {
-        return;
-    }
-    // (Not IgnorePrerequisites: every type buildable at once made the
-    // production think read them all in one frame, past the budget.) The
-    // lab comes with the opening instead of at frame 15000.
-    let me = House(house);
-    let money = Action::add_money(me, 30_000).is_ok();
-    let instant = vera20k_sdk::set(me, Prop::InstantProduction, 1).is_ok();
-    let params = crate::params::p_mut();
-    params.lab_frame = 0;
-    params.lab_credits = 0;
-    Line::new().text("SC sw test cheats").kv("money", i64::from(money)).kv("instant", i64::from(instant)).log();
-}
-
-#[cfg(not(feature = "swtest"))]
-fn test_cheats(_house: i64) {}
 
 // ------------------------------------------------------------ Events
 
