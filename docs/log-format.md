@@ -204,8 +204,9 @@ T9 用的列：
 
 schema 的 `const pred_groups 9`：前 9 组是预测器特征，`labels` 的 `feat_complete` 只看这 9 组。
 
-**思考级特征**（FASTTRACK D1）：每次思考（`tk`）之后写 `ft op=0 th=<同一思考>`，三组，局势摘要，字段仿 sim-bench
-PROBE 行（bot 看得到的部分；敌方的钱不读）：
+**思考级特征**（FASTTRACK D1）：某次思考（`tk`）之后写 `ft op=0 th=<这次思考>`，三组，局势摘要，字段仿 sim-bench
+PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考都写（每行约 6,000 op）：sc-fast 每 900 帧写一次（FASTTRACK §6），
+读的一方取同一座位在该决策之前（含同帧）最近的一份：
 
 | 组 | 元素 | 单位 |
 | --- | --- | --- |
@@ -214,7 +215,7 @@ PROBE 行（bot 看得到的部分；敌方的钱不读）：
 | `gs` 战略状态 | `lvl thr teta reach aggr home atk inf`：紧急等级 0–3，威胁价值，威胁到家帧数（没有写 -1），能及时到家的敌方价值，进攻性 %，守家份额 %，进攻份额 %，整体劣势 0/1 | |
 
 `python3 eval/botlog.py decisions LOG...`：每个 `tk` 一个 JSON 对象：`tk` 的字段，`cands`（同 `th` 的 `cd`，按日志顺序，
-并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`（同 `th` 的 `ft op=0`），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
+并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`/`feat_t`（该决策之前最近的一份 `ft op=0` 和它的帧），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
 还没结束是 `null`），`pr`（同 `th` 的 `pr`）。这是 D3 转换器的输入。
 
 `cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记

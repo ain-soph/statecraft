@@ -474,6 +474,8 @@ class Decisions(Base):
         self.assertEqual(len(one['pr']), 1)
         self.assertEqual(two['cands'][0]['cx']['act'], 'retr')
         self.assertEqual(two['ops'], [])
+        # No summary at th 2: the latest one (th 1's) stands.
+        self.assertEqual((list(two['feat']), two['feat_t']), (['go', 'ge', 'gs'], 93))
         self.assertEqual(two['pr'][0]['lo'], 1000)
         # The think-level ft lines are not a prediction's features.
         (lab, _) = botlog.labels(self.run_of(b))

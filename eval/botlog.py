@@ -554,21 +554,32 @@ def labels(run, horizon=None, schema=SCHEMA):
 def decisions(run, schema=SCHEMA):
     """The decision log (FASTTRACK D1), one dict per `tk` record of each seat: `th`, `t`, the tk fields, `cands`
     (each `cd` with the same th, in log order, merged with the `cx` of the same (th, k); `cx` None when it was
-    lost), `feat` (the think-level `ft op=0` groups of this th), `ops` (operations whose `oo th=` is this th:
-    the oo and oc fields, `oc` None while open) and `pr` (the `pr` lines with this th). A think id is unique per
-    seat within a run; a `tk` that comes again with the same th (id wrap) starts a new decision."""
+    lost), `feat` (the seat's latest think-level summary, `ft op=0`, written at or before this decision: the
+    writer need not write one every think; `feat_t` its frame, None before the first), `ops` (operations whose
+    `oo th=` is this th: the oo and oc fields, `oc` None while open) and `pr` (the `pr` lines with this th). A
+    think id is unique per seat within a run; a `tk` that comes again with the same th (id wrap) starts a new
+    decision."""
     out = []
     for key, seat in run['seats'].items():
         ops = operations(seat)
         cur = {}
         rows = []
+        # The latest summary: (frame, th) of its lines and the groups.
+        last = {'key': None, 't': None, 'g': OrderedDict()}
         for r in seat.recs:
+            if r.tag == 'ft' and r['op'] == 0:
+                if last['key'] != (r.t, r['th']):
+                    last = {'key': (r.t, r['th']), 't': r.t, 'g': OrderedDict()}
+                last['g'][r['g']] = list(r['v'])
+                if r['th'] in cur and cur[r['th']]['t'] == r.t:
+                    cur[r['th']]['feat'], cur[r['th']]['feat_t'] = last['g'], last['t']
+                continue
             th = r.f.get('th') if r.tag != 'tk' else r['th']
             if r.tag == 'tk':
                 d = OrderedDict([('file', os.path.basename(run['path'])), ('seat', key), ('th', r['th']),
                                  ('t', r.t)])
                 d.update((k, v) for k, v in r.f.items() if k != 'th')
-                d['cands'], d['feat'], d['ops'], d['pr'] = [], OrderedDict(), [], []
+                d['cands'], d['feat'], d['feat_t'], d['ops'], d['pr'] = [], last['g'], last['t'], [], []
                 cur[r['th']] = d
                 rows.append(d)
             elif th is None or th not in cur:
@@ -582,8 +593,6 @@ def decisions(run, schema=SCHEMA):
                     if c['k'] == r['k'] and c['cx'] is None:
                         c['cx'] = OrderedDict((k, v) for k, v in r.f.items() if k not in ('th', 'k'))
                         break
-            elif r.tag == 'ft' and r['op'] == 0:
-                cur[th]['feat'][r['g']] = list(r['v'])
             elif r.tag == 'oo':
                 close = ops.get(r['op'], {}).get('close')
                 cur[th]['ops'].append(OrderedDict([
