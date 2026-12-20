@@ -46,6 +46,16 @@ pub fn order(event: &str, m: &Mark) {
         .log();
 }
 
+pub fn deny(m: &Mark, h: i64, reason: &str) {
+    start("deny", m.seq, m.ask_id, m.plan_id, m.role, m.owner)
+        .kv("h", h)
+        .kv("ty", m.ty)
+        .kv("site", m.site)
+        .text(" reason=")
+        .text(reason)
+        .log();
+}
+
 pub fn birth(b: Birth, m: Option<Mark>) {
     let Some(m) = m else {
         if b.attempts >= 2 {

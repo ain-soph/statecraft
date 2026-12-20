@@ -279,8 +279,24 @@ impl Ops {
                 return;
             };
             if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
+            #[cfg(not(feature = "play"))]
+            let mut reason = "binding";
             e.publish_birth(m.owner, m.plan_id, m.role, world.frame, || match m.owner {
-                OP_POST => bunker::attach_birth(seat, b.h, b.ty, m.site, m.role, u.zone),
+                OP_POST => {
+                    let result = bunker::attach_birth(seat, b.h, b.ty, m.site, m.role, u.zone);
+                    #[cfg(not(feature = "play"))]
+                    if let Err(ref refusal) = result {
+                        use bunker::PostRefusal::*;
+                        reason = match refusal {
+                            Missing => "missing",
+                            Zone => "zone",
+                            OtherCrew => "crew",
+                            Type => "type",
+                            Full => "full",
+                        };
+                    }
+                    result.is_ok()
+                }
                 OP_AA => air_defense::attach_birth(seat, u, world.frame),
                 _ => true,
             });
@@ -290,7 +306,7 @@ impl Ops {
                 e.ask_id = m.ask_id;
                 crate::earmark_log::member("attach",e,e.op,0);
             } else {
-                crate::earmark_log::order("deny", &m);
+                crate::earmark_log::deny(&m, b.h, reason);
             }
             if u.support && e.plan_id != 0 && !detached.store(*e) {
                 #[cfg(not(feature = "play"))]

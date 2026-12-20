@@ -1397,21 +1397,37 @@ pub(super) fn is_vat(ty: i64) -> bool {
     ty != 0 && tys().cloning.contains(&ty)
 }
 
+pub(super) enum PostRefusal {
+    Missing,
+    Zone,
+    OtherCrew,
+    Type,
+    Full,
+}
+
 /// Register before the next bind_crews pass, including a waiting crew.
-pub(super) fn attach_birth(s: usize, h: i64, ty: i64, site: i64, role: u8, zone: i32) -> bool {
+pub(super) fn attach_birth(
+    s: usize, h: i64, ty: i64, site: i64, role: u8, zone: i32,
+) -> Result<(), PostRefusal> {
     let st = state(s);
-    let Some(i) = st.posts[..st.n].iter().position(|p| p.key == site && p.kind == role) else { return false };
+    let i = st.posts[..st.n].iter().position(|p| p.key == site && p.kind == role)
+        .ok_or(PostRefusal::Missing)?;
     let p = &st.posts[i];
-    if zone >= 0 && p.zone >= 0 && zone != p.zone { return false; }
-    if st.crew_has(h) { return p.crew[..p.crew_n].contains(&h); }
+    if zone >= 0 && p.zone >= 0 && zone != p.zone {
+        return Err(PostRefusal::Zone);
+    }
+    if st.crew_has(h) {
+        return p.crew[..p.crew_n].contains(&h).then_some(()).ok_or(PostRefusal::OtherCrew);
+    }
     let cap = match p.kind {
         TANK if p.bunker != 0 && fill_rank(ty).is_some() => 1,
         DOG if ty == st.dog_ty => want_dogs(st),
         BATTLE | REACTOR if crew_of(p.kind).0 == ty => crew_of(p.kind).1,
-        _ => return false,
+        _ => return Err(PostRefusal::Type),
     };
     let p = &mut st.posts[i];
     post_logic::register(&mut p.crew, &mut p.crew_n, cap, h)
+        .then_some(()).ok_or(PostRefusal::Full)
 }
 
 pub(super) fn forget(s: usize, h: i64) {

@@ -365,6 +365,16 @@ mod tests {
     }
 
     #[test]
+    fn odd_vacancy_does_not_authorize_a_second_crew_member() {
+        let mut crew = [11, 12, 0, 0];
+        let mut used = 2;
+        assert_eq!(dedicated(REACTOR, 1, true), 1);
+        assert!(register(&mut crew, &mut used, 3, 13));
+        assert!(!register(&mut crew, &mut used, 3, 14));
+        assert_eq!((crew, used), ([11, 12, 13, 0], 3));
+    }
+
+    #[test]
     fn trainings_round_up() {
         assert_eq!(trainings(REACTOR, 5, true), 3);
         assert_eq!(trainings(REACTOR, 4, true), 2);
