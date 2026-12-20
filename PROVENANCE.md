@@ -65,3 +65,4 @@
 | `fasttrack/src/engage_log_off.rs` | statecraft-draft `ce50636`:`src/engage_log_off.rs` | 原样 |
 | `fasttrack/src/exec.rs` | statecraft-draft `ce50636`:`src/exec.rs` | 原样 |
 | `fasttrack/src/explore.rs` | statecraft-draft `ce50636`:`src/explore.rs` | 原样 |
+| `fasttrack/src/feat_logic.rs` | statecraft-draft `ce50636`:`src/feat_logic.rs` | 原样 |
