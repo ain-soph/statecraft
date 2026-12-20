@@ -520,6 +520,8 @@ impl Ops {
     pub fn repairs(&mut self, world: &WorldView, exec: &mut Exec, frame: i32) {
         let p = p();
         let mut scan_left = 96;
+        // Yard lines first: a ship dropped this pass gets no Enter below.
+        mend::yard_tick(world, exec, frame);
         for e in self.roster[..self.len].iter_mut() {
             if !crate::breaker::urgent(70_000) {
                 return;
@@ -547,11 +549,18 @@ impl Ops {
             }
             e.return_until = 0;
             let refused = self.enter_refused.refused(u.handle, frame, p.repair_refused_frames);
-            match crate::logic::repair_step(e.repair_until, u.hp, frame, p.repair_done_pct) {
+            // A ship at a yard's berth stays until the yard has finished
+            // it (cheap and quick there; taking it off at 85% left the
+            // berth to the next ship with 14% to go, K-03-ship).
+            let done_pct = if mend::at_berth(world.me, u) { 100 } else { p.repair_done_pct };
+            match crate::logic::repair_step(e.repair_until, u.hp, frame, done_pct) {
                 RepairStep::Away => mend::send(world, u, exec, frame, refused), // ft/k-crew K-03
                 // A single medic services its queue serially. Allow one
                 // extra half-timeout only for patients already beside it.
-                RepairStep::TimedOut if !e.queue_extended && mend::queued(world, u) => {
+                // A yard line moves one ship at a time; its own stall check
+                // (`mend::yard_tick`) bounds the wait, so ships in it extend
+                // again.
+                RepairStep::TimedOut if (!e.queue_extended || mend::in_yard(world.me, u.handle)) && mend::queued(world, u) => {
                     e.queue_extended = true;
                     e.repair_until = frame + p.repair_timeout / 2;
                 }
@@ -561,6 +570,7 @@ impl Ops {
                     e.repair_until = 0;
                     e.repair_rest = if u.hp < p.repair_done_pct { frame + p.repair_timeout } else { 0 };
                     mend::back(world.me, u.hp >= p.repair_done_pct); // ft/k-crew K-03
+                    mend::yard_leave(world.me, u);
                     exec.forget(u.handle, frame);
                     if world.home != 0 && !crate::squad::kinds::kind(u.ty).naval {
                         e.op = OP_HOME;
@@ -585,7 +595,7 @@ impl Ops {
                     // ft/i-special: a car bomb team or a raid keeps its units.
                     if needs_repair(u) && frame >= e.repair_rest
                         && !matches!(e.op, OP_EMERGENCY | OP_IVAN | OP_STEAL)
-                        && !crate::squad::kinds::kind(u.ty).naval
+                        && mend::wants_trip(world, u)
                     {
                         e.repair_until = frame + p.repair_timeout;
                         mend::send(world, u, exec, frame, refused); // ft/k-crew K-03

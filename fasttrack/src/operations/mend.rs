@@ -18,7 +18,7 @@
 //! K-03 (row 36, parked notes §3): the repair round trip. A unit under
 //! `repair_pct` (40) goes, in this order, to a medic within `REACH` cells
 //! (it moves to it; the medic takes it as a patient), to the service
-//! depot (vehicles) or shoreline medic (ships) it can reach, while we have money
+//! depot (vehicles), shipyard or shoreline medic (ships) it can reach, while we have money
 //! to pay, else to a Yuri grinder when the refund beats what is left of
 //! it, else home. Each pass decides again from the unit as it is now
 //! (`send` keeps no state of its own); mended units go to the home guard
@@ -29,7 +29,7 @@ use vera20k_sdk::get;
 
 use super::{OP_MEND, OP_POOL, Ops};
 use crate::exec::{COST_FIND_PAGE, COST_FIND_ROW, COST_GET, COST_STEP, Exec, charge};
-use crate::logic::{MEND_PCT, ShoreVisit};
+use crate::logic::{LAND_SPAN, MEND_PCT, SHORE_SPAN, ShoreVisit, Skips, YardFate, YardSeen, yard_fate, yard_head_pass, yard_head, yard_usable};
 use crate::perception::{OwnUnit, WorldView};
 use crate::squad::crew_events::{aboard, may_board};
 use crate::squad::kinds::{kind, type_named};
@@ -150,6 +150,9 @@ pub fn medic_near(house: i64, world: &WorldView, cell: i64, zone: i32) -> Option
 }
 
 pub fn queued(world: &WorldView, u: &OwnUnit) -> bool {
+    if kind(u.ty).naval {
+        return in_yard(world.me, u.handle);
+    }
     u.category == Category::Vehicle as i8 && medic_near(world.me, world, u.cell, u.zone)
         .and_then(|h| unit(world, h))
         .is_some_and(|m| m.handle != u.handle && dist2(m.cell, u.cell) <= 4)
@@ -394,16 +397,20 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
         match unit(world, m.patient) {
             Some(p) => {
                 let ship = kind(p.ty).naval;
-                if ship && p.hp > m.patient_hp {
-                    m.shore.start(frame);
+                // Progress resets the clock, ships and land patients alike
+                // (a land patient could hold a medic forever).
+                if p.hp > m.patient_hp {
+                    m.shore.start(frame, if ship { SHORE_SPAN } else { LAND_SPAN });
                 }
                 st.healed += (p.hp - m.patient_hp).max(0);
                 m.patient_hp = p.hp;
                 if p.hp >= DONE.min(crate::params::p().repair_done_pct) {
                     st.mended += 1;
                     m.patient = 0;
-                } else if ship && m.shore.expire(p.handle, frame) {
-                    exec.hold(p.handle, frame);
+                } else if m.shore.expire(p.handle, frame) {
+                    if ship {
+                        exec.hold(p.handle, frame);
+                    }
                     Line::new().text("SC mend timeout f=").num(i64::from(frame)).kv("p", p.handle).log();
                     m.patient = 0;
                 }
@@ -430,7 +437,8 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
         st.exposed += 1;
     }
     for u in world.own_units() {
-        if u.handle == m.ifv || !patient(u, under) || others.contains(&u.handle) || dist2(u.cell, v.cell) > REACH * REACH {
+        if u.handle == m.ifv || !patient(u, under) || others.contains(&u.handle) || dist2(u.cell, v.cell) > REACH * REACH
+            || m.shore.skipped(u.handle, frame) || in_yard(world.me, u.handle) {
             continue;
         }
         if kind(u.ty).naval && (!m.shore.accepts(u.handle, u.hp, m.patient == u.handle, frame)
@@ -458,7 +466,7 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
             let new_patient = p != m.patient;
             if new_patient {
                 m.patient = p;
-                m.shore.start(frame);
+                m.shore.start(frame, if unit(world, p).is_some_and(|u| kind(u.ty).naval) { SHORE_SPAN } else { LAND_SPAN });
                 m.patient_hp = unit(world, p).map_or(0, |u| u.hp);
                 Line::new()
                     .text("SC mend patient f=")
@@ -532,6 +540,12 @@ pub struct Trips {
     pub yard: i32,
     /// cap1: ships left on their Enter (on the way in or docked).
     pub yard_kept: i32,
+    /// Passes a ship waited its turn in a yard line;
+    /// ships taken off a yard that lost power (or fell); ships dropped
+    /// for no progress at the berth.
+    pub yard_wait: i32,
+    pub yard_dropped: i32,
+    pub yard_stalled: i32,
     pub grind: i32,
     pub home: i32,
     pub broke: i32,
@@ -541,7 +555,7 @@ pub struct Trips {
     pub back_timeout: i32,
 }
 
-static mut TRIPS: [(i64, Trips); SEATS] = [(0, Trips { medic: 0, depot: 0, yard: 0, yard_kept: 0, grind: 0, home: 0, broke: 0, unreachable: 0, back_mended: 0, back_timeout: 0 }); SEATS];
+static mut TRIPS: [(i64, Trips); SEATS] = [(0, Trips { medic: 0, depot: 0, yard: 0, yard_kept: 0, yard_wait: 0, yard_dropped: 0, yard_stalled: 0, grind: 0, home: 0, broke: 0, unreachable: 0, back_mended: 0, back_timeout: 0 }); SEATS];
 
 fn trips(house: i64) -> &'static mut Trips {
     // SAFETY: single-threaded module; callers keep no reference across calls.
@@ -630,9 +644,11 @@ pub fn home(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32) {
 /// lately).
 pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused: bool) {
     let t = trips(world.me);
-    // Shore orders belong to work(), including unarmed transports.
-    // Shipyards remain disabled until the engine can finish the trip.
+    // Ships: a running, powered yard of ours (`Enter`, one at a time);
+    // with none, the shoreline medic (`work`, including unarmed
+    // transports) has them.
     if kind(u.ty).naval {
+        yard_trip(world, u, exec, frame, t);
         return;
     }
     // 1. A medic near (vehicles on land).
@@ -698,6 +714,308 @@ pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused
     home(world, u, exec, frame);
 }
 
+// ------------------------------------------- Shipyards
+
+/// Yards that repair ships (`UnitRepair=yes`, `Naval=yes`,
+/// `NumberOfDocks=1`). Only `Enter` gets a ship serviced: a ship parked
+/// beside the yard is not repaired.
+const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
+/// Ships per yard: the one at the berth and those waiting their turn.
+const YARD_LINE: usize = 3;
+const YARD_SLOTS: usize = 8;
+/// The berth: `DockingOffset0` of a 4x4 yard, (+3,+1) from its cell.
+const BERTH: (i64, i64) = (3, 1);
+/// Waiting ships stay this far from the berth (cells), out of the way.
+const WAIT_CELLS: i64 = 5;
+
+#[derive(Clone, Copy)]
+struct YardSlot {
+    ship: i64,
+    yard: i64,
+    /// Holds the Enter (the head of its yard's line).
+    entered: bool,
+    /// Last Enter sent; last health gain (or the Enter) and the health then.
+    sent: i32,
+    since: i32,
+    hp: i32,
+}
+
+const SLOT_EMPTY: YardSlot = YardSlot { ship: 0, yard: 0, entered: false, sent: 0, since: 0, hp: 0 };
+
+struct Yards {
+    house: i64,
+    /// In join order (removal keeps the order: a line stays fair).
+    slots: [YardSlot; YARD_SLOTS],
+    n: usize,
+    skips: Skips,
+}
+
+static mut YARDS: [Yards; SEATS] = [const { Yards { house: 0, slots: [SLOT_EMPTY; YARD_SLOTS], n: 0, skips: Skips::EMPTY } }; SEATS];
+
+fn yards(house: i64) -> &'static mut Yards {
+    // SAFETY: single-threaded module; callers keep no reference across calls.
+    let all = unsafe { &mut *(&raw mut YARDS) };
+    let k = all.iter().position(|y| y.house == house).or_else(|| all.iter().position(|y| y.house == 0)).unwrap_or(0);
+    all[k].house = house;
+    &mut all[k]
+}
+
+impl Yards {
+    fn find(&self, ship: i64) -> Option<usize> {
+        self.slots[..self.n].iter().position(|s| s.ship == ship)
+    }
+
+    fn remove(&mut self, k: usize) {
+        self.slots.copy_within(k + 1..self.n, k);
+        self.n -= 1;
+        self.slots[self.n] = SLOT_EMPTY;
+    }
+
+    fn line(&self, yard: i64) -> usize {
+        self.slots[..self.n].iter().filter(|s| s.yard == yard).count()
+    }
+
+    fn head(&self, yard: i64) -> Option<i64> {
+        let mut order = [(0i64, false); YARD_SLOTS];
+        let mut n = 0;
+        for s in self.slots[..self.n].iter().filter(|s| s.yard == yard) {
+            order[n] = (s.ship, s.entered);
+            n += 1;
+        }
+        yard_head(&order[..n])
+    }
+}
+
+/// A ship of ours in a yard line (waiting or at the berth): the medic
+/// leaves it alone.
+pub fn in_yard(house: i64, ship: i64) -> bool {
+    yards(house).find(ship).is_some()
+}
+
+fn berth_of(yard_cell: i64) -> i64 {
+    cell_at(cx(yard_cell) + BERTH.0, cy(yard_cell) + BERTH.1)
+}
+
+/// Whether our yard `b` services ships now.
+fn yard_up(b: &crate::perception::Building, low_power: bool) -> bool {
+    if b.hp <= 0 || !named(b.ty, SHIPYARDS) {
+        return false;
+    }
+    charge(COST_GET);
+    let online = get(Techno(b.handle), Prop::Online).unwrap_or(0) != 0;
+    yard_usable(b.hp, online, low_power)
+}
+
+fn low_power(house: i64) -> bool {
+    charge(COST_GET);
+    get(House(house), Prop::LowPower).unwrap_or(0) != 0
+}
+
+/// The nearest yard of ours that services ships now and whose berth
+/// lies in ship `u`'s water: (handle, cell).
+fn yard_for(world: &WorldView, u: &OwnUnit) -> Option<(i64, i64)> {
+    use crate::squad::push::water;
+    let zone = water(u.cell);
+    if !(0..65535).contains(&zone) {
+        return None;
+    }
+    let low = low_power(world.me);
+    world.own_bld[..world.own_bld_len]
+        .iter()
+        .filter(|b| yard_up(b, low) && water(berth_of(b.cell)) == zone)
+        .min_by_key(|b| (dist2(b.cell, u.cell), b.handle))
+        .map(|b| (b.handle, b.cell))
+}
+
+/// A ship of ours at a yard's berth now (holds the Enter and is on it).
+pub fn at_berth(house: i64, u: &OwnUnit) -> bool {
+    let y = yards(house);
+    y.find(u.handle).is_some_and(|k| y.slots[k].entered) && u.mission == Mission::Enter as i8
+}
+
+/// Whether a damaged unit should leave its squad for a repair trip: a
+/// ship only when a yard can take it (else the shoreline medic finds it
+/// where it is, as before).
+pub fn wants_trip(world: &WorldView, u: &OwnUnit) -> bool {
+    if !kind(u.ty).naval {
+        return true;
+    }
+    let y = yards(world.me);
+    if y.find(u.handle).is_some() {
+        return true;
+    }
+    if y.skips.skipped(u.handle, world.frame) {
+        return false;
+    }
+    charge(COST_GET);
+    get(House(world.me), Prop::Money).unwrap_or(0) > 0 && yard_for(world, u).is_some()
+}
+
+/// A unit back from its trip (`Repaired`/`TimedOut`): out of the yard
+/// line unless it sits at the berth (the yard finishes it, `yard_tick`
+/// drops it when it leaves).
+pub fn yard_leave(house: i64, u: &OwnUnit) {
+    let y = yards(house);
+    if let Some(k) = y.find(u.handle) {
+        if !(y.slots[k].entered && u.mission == Mission::Enter as i8) {
+            y.remove(k);
+        }
+    }
+}
+
+/// Every tactics pass, before any repair order (`Ops::repairs`): drop
+/// ships gone, done, stalled, out of money, or whose yard fell or lost
+/// power (cancelling their Enter so they do not sit at a dead berth).
+/// `yard_trip` then only orders the line that is left.
+pub fn yard_tick(world: &WorldView, exec: &mut Exec, frame: i32) {
+    let y = yards(world.me);
+    if y.n == 0 {
+        return;
+    }
+    let t = trips(world.me);
+    let low = low_power(world.me);
+    charge(COST_GET);
+    let money = get(House(world.me), Prop::Money).unwrap_or(0);
+    let done = crate::params::p().repair_done_pct;
+    let mut k = 0;
+    while k < y.n {
+        let s = y.slots[k];
+        let u = unit(world, s.ship).copied();
+        let (hp, docking) = u.map_or((0, false), |u| (u.hp, u.mission == Mission::Enter as i8));
+        if s.entered && hp > s.hp {
+            y.slots[k].hp = hp;
+            y.slots[k].since = frame;
+        }
+        let seen = YardSeen {
+            alive: u.is_some(),
+            entered: s.entered,
+            docking,
+            yard_up: world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == s.yard).is_some_and(|b| yard_up(b, low)),
+            money,
+            hp,
+            done_pct: done,
+            sent: s.sent,
+            since: y.slots[k].since,
+            frame,
+        };
+        let fate = yard_fate(&seen);
+        let stop = match fate {
+            YardFate::Keep => {
+                k += 1;
+                continue;
+            }
+            YardFate::Gone | YardFate::Done => false,
+            YardFate::Off { stop } => {
+                t.yard_dropped += 1;
+                #[cfg(not(feature = "play"))]
+                Line::new().text("SC mend yard off f=").num(i64::from(frame)).kv("ship", s.ship).kv("yard", s.yard).log();
+                stop
+            }
+            YardFate::Broke { stop } => {
+                t.broke += 1;
+                stop
+            }
+            YardFate::Stall { stop } => {
+                t.yard_stalled += 1;
+                y.skips.add(s.ship, frame);
+                #[cfg(not(feature = "play"))]
+                Line::new().text("SC mend yard stall f=").num(i64::from(frame)).kv("ship", s.ship).kv("hp", i64::from(hp)).log();
+                stop
+            }
+        };
+        if stop {
+            exec.issue(s.ship, Command::Stop, 0, frame, true);
+        }
+        y.remove(k);
+    }
+    charge(COST_STEP * 20 * y.n as i64);
+}
+
+/// Ship `u`'s repair trip: join the line of the nearest working yard
+/// (while we have money to pay);
+/// the head gets one `Enter` (sent again only if it lost it), the rest
+/// wait a few cells off the berth. No yard (or its line full): nothing
+/// here, the shoreline medic has it.
+fn yard_trip(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, t: &mut Trips) {
+    let y = yards(world.me);
+    let k = match y.find(u.handle) {
+        Some(k) => k,
+        None => {
+            if y.skips.skipped(u.handle, frame) || y.n == YARD_SLOTS {
+                return;
+            }
+            // Each paid step costs (8 HP for at least $1): no money, no trip.
+            charge(COST_GET);
+            if get(House(world.me), Prop::Money).unwrap_or(0) <= 0 {
+                t.broke += 1;
+                return;
+            }
+            let Some((b, _)) = yard_for(world, u) else { return };
+            if y.line(b) >= YARD_LINE {
+                return;
+            }
+            y.slots[y.n] = YardSlot { ship: u.handle, yard: b, entered: false, sent: 0, since: frame, hp: u.hp };
+            y.n += 1;
+            #[cfg(not(feature = "play"))]
+            Line::new().text("SC mend yard join f=").num(i64::from(frame)).kv("ship", u.handle).kv("yard", b).kv("hp", i64::from(u.hp)).log();
+            y.n - 1
+        }
+    };
+    let s = y.slots[k];
+    let Some(yb) = world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == s.yard) else { return };
+    let berth = berth_of(yb.cell);
+    if y.head(s.yard) == Some(u.handle) {
+        t.yard += 1;
+        if u.mission == Mission::Enter as i8 {
+            // a fresh Enter took a docked ship off the berth.
+            t.yard_kept += 1;
+            y.slots[k].entered = true;
+            return;
+        }
+        // Checked again right before the order (money, power, stall):
+        // `yard_tick` cleared the line this pass, this is the last gate.
+        charge(COST_GET);
+        let seen = YardSeen {
+            alive: true,
+            entered: s.entered,
+            docking: false,
+            yard_up: yard_up(yb, low_power(world.me)),
+            money: get(House(world.me), Prop::Money).unwrap_or(0),
+            hp: u.hp,
+            done_pct: crate::params::p().repair_done_pct,
+            sent: s.sent,
+            since: s.since,
+            frame,
+        };
+        if yard_head_pass(&seen).1 {
+            if !s.entered {
+                y.slots[k].since = frame;
+                y.slots[k].hp = u.hp;
+            }
+            y.slots[k].entered = true;
+            y.slots[k].sent = frame;
+            exec.issue(u.handle, Command::Enter, s.yard, frame, true);
+        }
+        return;
+    }
+    // Waiting: a few cells off the berth, on its side, in the same water.
+    t.yard_wait += 1;
+    if u.moving || dist2(u.cell, berth) <= (WAIT_CELLS + 2) * (WAIT_CELLS + 2) {
+        return;
+    }
+    use crate::squad::push::water;
+    let zone = water(u.cell);
+    let spot = crate::util::toward(berth, u.cell, WAIT_CELLS);
+    let (dx, dy) = (cx(spot) - cx(berth), cy(spot) - cy(berth));
+    let goal = [0i64, 1, -1, 2, -2]
+        .into_iter()
+        .map(|r| cell_at(cx(berth) + dx - r * dy / 2, cy(berth) + dy + r * dx / 2))
+        .find(|&c| water(c) == zone);
+    if let Some(c) = goal {
+        exec.issue(u.handle, Command::Move, c, frame, false);
+    }
+}
+
 pub fn trips_status(house: i64, frame: i32) {
     if cfg!(feature = "play") {
         return;
@@ -713,6 +1031,9 @@ pub fn trips_status(house: i64, frame: i32) {
         .kv("depot", i64::from(t.depot))
         .kv("yard", i64::from(t.yard))
         .kv("yard_kept", i64::from(t.yard_kept))
+        .kv("yard_wait", i64::from(t.yard_wait))
+        .kv("yard_dropped", i64::from(t.yard_dropped))
+        .kv("yard_stalled", i64::from(t.yard_stalled))
         .kv("grind", i64::from(t.grind))
         .kv("home", i64::from(t.home))
         .kv("broke", i64::from(t.broke))

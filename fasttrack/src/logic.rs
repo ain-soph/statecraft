@@ -961,39 +961,166 @@ pub fn pull_candidate(hp: i32, repair: i32, pull: i32, can_repair: bool, committ
     !committed && hp > 0 && hp < pull && (hp >= repair || !can_repair)
 }
 
-/// A shore patient has 600 frames to show health progress. Exclude a
-/// stalled ship for 900 frames while the medic handles another patient.
+/// Patients a medic or a yard gave up on, each until its retry frame.
+/// Several slots, so dropping a second stalled unit does not readmit
+/// the first before its retry (a single slot was overwritten). A full
+/// list replaces the entry that retries soonest.
+#[derive(Clone, Copy)]
+pub struct Skips {
+    slots: [(i64, i32); SKIP_SLOTS],
+}
+
+pub const SKIP_SLOTS: usize = 4;
+/// Frames a dropped patient stays skipped.
+pub const SKIP_FRAMES: i32 = 900;
+
+impl Skips {
+    pub const EMPTY: Self = Self { slots: [(0, 0); SKIP_SLOTS] };
+
+    pub fn add(&mut self, h: i64, frame: i32) {
+        let retry = frame + SKIP_FRAMES;
+        let k = self.slots.iter().position(|s| s.0 == h)
+            .or_else(|| self.slots.iter().position(|s| s.0 == 0 || s.1 <= frame))
+            .unwrap_or_else(|| (0..SKIP_SLOTS).min_by_key(|&i| (self.slots[i].1, i)).unwrap_or(0));
+        self.slots[k] = (h, retry);
+    }
+
+    pub fn skipped(&self, h: i64, frame: i32) -> bool {
+        h != 0 && self.slots.iter().any(|s| s.0 == h && frame < s.1)
+    }
+}
+
+/// Shore (ship) patients have 600 frames, land patients 900 (the medic
+/// drives up to `REACH` cells first), to show health progress; a
+/// stalled one is skipped (`Skips`) while the medic takes another.
 #[derive(Clone, Copy)]
 pub struct ShoreVisit {
     deadline: i32,
-    skipped: i64,
-    retry: i32,
+    skips: Skips,
 }
 
+pub const SHORE_SPAN: i32 = 600;
+pub const LAND_SPAN: i32 = 900;
+
 impl ShoreVisit {
-    pub const EMPTY: Self = Self { deadline: 0, skipped: 0, retry: 0 };
+    pub const EMPTY: Self = Self { deadline: 0, skips: Skips::EMPTY };
 
     pub fn hold_until(frame: i32, cadence: i32) -> i32 {
         // Late tactics can run one frame after the main squad pass.
         frame + cadence.max(3) + 2
     }
 
-    pub fn start(&mut self, frame: i32) {
-        self.deadline = frame + 600;
+    pub fn start(&mut self, frame: i32, span: i32) {
+        self.deadline = frame + span;
     }
 
-    pub fn expire(&mut self, ship: i64, frame: i32) -> bool {
+    pub fn expire(&mut self, patient: i64, frame: i32) -> bool {
         if frame < self.deadline {
             return false;
         }
-        self.skipped = ship;
-        self.retry = frame + 900;
+        self.skips.add(patient, frame);
         true
     }
 
-    pub fn accepts(&self, ship: i64, hp: i32, current: bool, frame: i32) -> bool {
-        (current || hp < MEND_PCT) && (ship != self.skipped || frame >= self.retry)
+    pub fn skipped(&self, patient: i64, frame: i32) -> bool {
+        self.skips.skipped(patient, frame)
     }
+
+    pub fn accepts(&self, ship: i64, hp: i32, current: bool, frame: i32) -> bool {
+        (current || hp < MEND_PCT) && !self.skipped(ship, frame)
+    }
+}
+
+/// A yard repairs one ship at a time (`NumberOfDocks=1`).
+/// The ship at the head of a yard's queue is the one with the Enter
+/// order; the rest wait their turn. `order` is the queue, in the order
+/// the ships joined; `entered[k]` whether ship k holds the Enter. The
+/// head: the ship already entered, else the first that joined.
+pub fn yard_head(order: &[(i64, bool)]) -> Option<i64> {
+    order.iter().find(|s| s.1).or_else(|| order.first()).map(|s| s.0)
+}
+
+/// Frames the head ship has to gain health, from its Enter or its last
+/// gain (a trip to the berth and the first paid step fit; a full repair
+/// takes about 900 frames of steady gains).
+pub const YARD_STALL: i32 = 900;
+/// Frames before a head that lost its Enter gets it again.
+pub const YARD_REISSUE: i32 = 150;
+
+/// What a yard line does with one of its ships this pass, decided before
+/// any order goes out (so a ship dropped this pass gets no Enter first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YardFate {
+    Keep,
+    /// Gone (dead): out of the line, nothing to say.
+    Gone,
+    /// Its turn is over (mended and off the berth, or mended waiting).
+    Done,
+    /// The yard fell, is off or short of power; `stop`: cancel its Enter.
+    Off { stop: bool },
+    /// No money to pay the next step; `stop` as above.
+    Broke { stop: bool },
+    /// No health gained for `YARD_STALL` frames at the berth.
+    Stall { stop: bool },
+}
+
+/// One ship of a yard line as seen this pass (`since`: frame of its last
+/// health gain or its Enter, already updated for this pass's gain).
+#[derive(Clone, Copy)]
+pub struct YardSeen {
+    pub alive: bool,
+    pub entered: bool,
+    pub docking: bool,
+    pub yard_up: bool,
+    pub money: i64,
+    pub hp: i32,
+    pub done_pct: i32,
+    pub sent: i32,
+    pub since: i32,
+    pub frame: i32,
+}
+
+pub fn yard_fate(s: &YardSeen) -> YardFate {
+    let stop = s.entered && s.docking;
+    if !s.alive {
+        YardFate::Gone
+    } else if !s.yard_up {
+        YardFate::Off { stop }
+    } else if s.money <= 0 {
+        YardFate::Broke { stop }
+    } else if s.entered {
+        if !s.docking && s.frame - s.sent >= YARD_REISSUE && s.hp >= s.done_pct {
+            YardFate::Done
+        } else if s.frame - s.since >= YARD_STALL {
+            YardFate::Stall { stop: s.docking }
+        } else {
+            YardFate::Keep
+        }
+    } else if s.hp >= s.done_pct {
+        YardFate::Done
+    } else {
+        YardFate::Keep
+    }
+}
+
+/// Whether the head of a line gets an Enter now: not while it is on its
+/// way in or docked, else the first time or after `YARD_REISSUE` frames.
+pub fn yard_enter(entered: bool, sent: i32, docking: bool, frame: i32) -> bool {
+    !docking && (!entered || frame - sent >= YARD_REISSUE)
+}
+
+/// One pass for the head: the line is cleared first, then only a kept
+/// head may get its Enter.
+pub fn yard_head_pass(s: &YardSeen) -> (YardFate, bool) {
+    let fate = yard_fate(s);
+    (fate, fate == YardFate::Keep && yard_enter(s.entered, s.sent, s.docking, s.frame))
+}
+
+/// Whether a yard may service ships: standing, powered on (the
+/// building's online latch, which the engine's dock admission tests) and
+/// the house not short of power.
+pub fn yard_usable(hp: i32, online: bool, low_power: bool) -> bool {
+    hp > 0 && online && !low_power
 }
 
 /// Where a unit stands in its repair trip.
@@ -1507,7 +1634,7 @@ mod tests {
     fn stranded_ship_releases_medic_until_retry() {
         let mut v = ShoreVisit::EMPTY;
         assert!(ShoreVisit::hold_until(30, 45) > 76);
-        v.start(30);
+        v.start(30, SHORE_SPAN);
         assert!(!v.expire(7, 629));
         assert!(v.expire(7, 630));
         assert!(!v.accepts(7, 30, false, 1529));
@@ -1515,6 +1642,86 @@ mod tests {
         assert!(!v.accepts(8, 75, false, 631));
         assert!(v.accepts(8, 80, true, 631));
         assert!(v.accepts(7, 30, false, 1530));
+    }
+
+    #[test]
+    fn land_patient_expires_after_its_span() {
+        let mut v = ShoreVisit::EMPTY;
+        v.start(100, LAND_SPAN);
+        assert!(!v.expire(5, 999));
+        assert!(v.expire(5, 1000));
+        assert!(v.skipped(5, 1899));
+        assert!(!v.skipped(5, 1900));
+    }
+
+    #[test]
+    fn skips_keep_several_patients() {
+        let mut s = Skips::EMPTY;
+        s.add(1, 0);
+        s.add(2, 10);
+        // A second drop does not readmit the first (old single slot did).
+        assert!(s.skipped(1, 20) && s.skipped(2, 20));
+        s.add(3, 20);
+        s.add(4, 30);
+        // Full: the entry that retries soonest (1) makes room.
+        s.add(5, 40);
+        assert!(!s.skipped(1, 41) && s.skipped(2, 41) && s.skipped(5, 41));
+        // The same patient again refreshes its slot.
+        s.add(2, 50);
+        assert!(s.skipped(2, 50 + SKIP_FRAMES - 1) && !s.skipped(2, 50 + SKIP_FRAMES));
+        // Expired slots are reused before live ones.
+        s.add(6, 1000);
+        assert!(s.skipped(6, 1001) && !s.skipped(2, 1001));
+        assert!(!s.skipped(0, 0));
+    }
+
+    fn seen() -> YardSeen {
+        YardSeen { alive: true, entered: true, docking: false, yard_up: true, money: 500, hp: 40,
+            done_pct: 85, sent: 100, since: 100, frame: 100 + YARD_REISSUE }
+    }
+
+    #[test]
+    fn queued_ship_gets_no_enter_once_money_runs_out() {
+        // With money the head that lost its Enter gets it again.
+        assert_eq!(yard_head_pass(&seen()), (YardFate::Keep, true));
+        // Broke after it joined: out of the line, no Enter; a docked one
+        // is stopped.
+        let broke = YardSeen { money: 0, ..seen() };
+        assert_eq!(yard_head_pass(&broke), (YardFate::Broke { stop: false }, false));
+        let docked = YardSeen { money: 0, docking: true, ..seen() };
+        assert_eq!(yard_head_pass(&docked), (YardFate::Broke { stop: true }, false));
+        // A waiting ship (never entered) is let go too, nothing to stop.
+        let waiting = YardSeen { money: 0, entered: false, ..seen() };
+        assert_eq!(yard_head_pass(&waiting), (YardFate::Broke { stop: false }, false));
+    }
+
+    #[test]
+    fn stalled_head_is_cleared_before_any_enter() {
+        // Due for a fresh Enter and stalled in the same pass: cleared, no Enter.
+        let stalled = YardSeen { since: 100, frame: 100 + YARD_STALL, sent: 100, ..seen() };
+        assert!(yard_enter(true, stalled.sent, false, stalled.frame));
+        assert_eq!(yard_head_pass(&stalled), (YardFate::Stall { stop: false }, false));
+        // Power gone in the same pass: off, no Enter.
+        let off = YardSeen { yard_up: false, ..seen() };
+        assert_eq!(yard_head_pass(&off), (YardFate::Off { stop: false }, false));
+        // Docked and gaining: kept, no Enter (a fresh one took it off).
+        let docked = YardSeen { docking: true, ..seen() };
+        assert_eq!(yard_head_pass(&docked), (YardFate::Keep, false));
+        // Mended and off the berth: done.
+        let mended = YardSeen { hp: 100, ..seen() };
+        assert_eq!(yard_head_pass(&mended).0, YardFate::Done);
+        assert_eq!(yard_head_pass(&YardSeen { alive: false, ..seen() }), (YardFate::Gone, false));
+    }
+
+    #[test]
+    fn yard_queue_head_and_power() {
+        assert_eq!(yard_head(&[]), None);
+        assert_eq!(yard_head(&[(4, false), (9, false)]), Some(4));
+        assert_eq!(yard_head(&[(4, false), (9, true)]), Some(9));
+        assert!(yard_usable(100, true, false));
+        assert!(!yard_usable(100, false, false));
+        assert!(!yard_usable(100, true, true));
+        assert!(!yard_usable(0, true, false));
     }
 
     #[test]
