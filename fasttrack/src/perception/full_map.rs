@@ -164,6 +164,7 @@ static mut BACK: WorldView = WorldView::EMPTY;
 #[derive(Default)]
 struct Scan {
     initial: bool,
+    first: bool,
     units: Changes,
     buildings: Changes,
     own: Changes,
@@ -234,7 +235,11 @@ impl FullMap {
         let slot = unsafe { &mut *(&raw mut SCAN) };
         let scan = slot.get_or_insert_with(|| {
             *back = *world;
-            Scan { initial: !world.sensed && crate::breaker::active(), ..Scan::default() }
+            // On first publication every row is new. Invalidate all
+            // three sets once instead of comparing against empty rows.
+            let first = !world.sensed;
+            let dirty = if first { Changes([!0; 8]) } else { Changes::default() };
+            Scan { initial: first && crate::breaker::active(), first, own: dirty, units: dirty, buildings: dirty, ..Scan::default() }
         });
         if !scan.own_done {
             if !Self::read_own(back, frame, scan) { return false; }
@@ -436,8 +441,7 @@ impl FullMap {
                             scan.harv[scan.harv_n] = handle;
                             scan.harv_n += 1;
                         }
-                        let old = &pending_own(world.grid_seat).published[world.own_len];
-                        world.own[world.own_len] = OwnUnit {
+                        let new = OwnUnit {
                             handle,
                             ty,
                             cell,
@@ -455,18 +459,21 @@ impl FullMap {
                             gun,
                             carried: r[8] != 0,
                         };
-                        let new = &world.own[world.own_len];
-                        if old.handle != new.handle
-                            || old.ty != new.ty
-                            || old.cell != new.cell
-                            || old.gun != new.gun
-                            || old.hits != new.hits
-                            || old.air != new.air
-                            || old.support != new.support
-                            || (old.hp > 0) != (new.hp > 0)
-                        {
-                            scan.own.mark(world.own_len);
+                        if !scan.first {
+                            let old = &pending_own(world.grid_seat).published[world.own_len];
+                            if old.handle != new.handle
+                                || old.ty != new.ty
+                                || old.cell != new.cell
+                                || old.gun != new.gun
+                                || old.hits != new.hits
+                                || old.air != new.air
+                                || old.support != new.support
+                                || (old.hp > 0) != (new.hp > 0)
+                            {
+                                scan.own.mark(world.own_len);
+                            }
                         }
+                        world.own[world.own_len] = new;
                         world.own_len += 1;
                         world.army_value += value;
                     }
@@ -566,8 +573,7 @@ impl FullMap {
                         let armed = info.has(F_ARMED);
                         if category == Category::Building as i64 {
                             if world.en_bld_len < MAX_EN_BLD {
-                                let old = world.en_bld[world.en_bld_len];
-                                world.en_bld[world.en_bld_len] = Building {
+                                let new = Building {
                                     handle,
                                     ty,
                                     cell,
@@ -577,18 +583,21 @@ impl FullMap {
                                     defense: armed,
                                     owner: e as u8,
                                 };
-                                let new = &world.en_bld[world.en_bld_len];
-                                if old.handle != new.handle
-                                    || old.ty != new.ty
-                                    || old.cell != new.cell
-                                    || old.owner != new.owner
-                                    || old.hp != new.hp
-                                    || old.cost != new.cost
-                                    || old.defense != new.defense
-                                    || scan.fire_changed
-                                {
-                                    scan.buildings.mark(world.en_bld_len);
+                                if !scan.first {
+                                    let old = &world.en_bld[world.en_bld_len];
+                                    if old.handle != new.handle
+                                        || old.ty != new.ty
+                                        || old.cell != new.cell
+                                        || old.owner != new.owner
+                                        || old.hp != new.hp
+                                        || old.cost != new.cost
+                                        || old.defense != new.defense
+                                        || scan.fire_changed
+                                    {
+                                        scan.buildings.mark(world.en_bld_len);
+                                    }
                                 }
+                                world.en_bld[world.en_bld_len] = new;
                                 world.en_bld_len += 1;
                                 world.enemies[e].base_value += i64::from(info.cost);
                                 bx += cx(cell);
@@ -625,8 +634,7 @@ impl FullMap {
                             scan.pax_n += 1;
                         }
                         let air = category == Category::Aircraft as i64 || info.has(crate::util::F_FLIES);
-                        let old = world.en[world.en_len];
-                        world.en[world.en_len] = EnemyUnit {
+                        let new = EnemyUnit {
                             handle,
                             ty,
                             cell,
@@ -643,19 +651,22 @@ impl FullMap {
                             hits,
                             gun,
                         };
-                        let new = &world.en[world.en_len];
-                        if old.handle != new.handle
-                            || old.ty != new.ty
-                            || old.cell != new.cell
-                            || old.owner != new.owner
-                            || old.hits != new.hits
-                            || old.air != new.air
-                            || old.armed != new.armed
-                            || old.harvester != new.harvester
-                            || old.value != new.value
-                        {
-                            scan.units.mark(world.en_len);
+                        if !scan.first {
+                            let old = &world.en[world.en_len];
+                            if old.handle != new.handle
+                                || old.ty != new.ty
+                                || old.cell != new.cell
+                                || old.owner != new.owner
+                                || old.hits != new.hits
+                                || old.air != new.air
+                                || old.armed != new.armed
+                                || old.harvester != new.harvester
+                                || old.value != new.value
+                            {
+                                scan.units.mark(world.en_len);
+                            }
                         }
+                        world.en[world.en_len] = new;
                         world.en_len += 1;
                         if combat {
                             if air && hp > 0 {
