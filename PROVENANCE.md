@@ -74,3 +74,4 @@
 | `fasttrack/src/operations/anticipate.rs` | statecraft-draft `ce50636`:`src/operations/anticipate.rs` | 原样 |
 | `fasttrack/src/operations/bunker.rs` | statecraft-draft `ce50636`:`src/operations/bunker.rs` | 原样 |
 | `fasttrack/src/operations/claim.rs` | statecraft-draft `ce50636`:`src/operations/claim.rs` | 原样 |
+| `fasttrack/src/operations/defense_fire.rs` | statecraft-draft `ce50636`:`src/operations/defense_fire.rs` | 原样 |
