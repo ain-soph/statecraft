@@ -57,9 +57,47 @@ pub fn short(cash: i64, cost: i64, pct: i64) -> bool {
     cash < cost * (100 - pct.clamp(0, 100)) / 100
 }
 
+/// New stand-ins are inserted at the cursor, so bound the number examined,
+/// not the length of the original plan.
+pub fn wall_limit(cursor: usize) -> usize {
+    cursor + 4
+}
+
+pub fn still_ready(expected: i64, actual: i64, ready: i64, age: i32) -> bool {
+    expected != 0 && actual == expected && ready != 0 && (0..15).contains(&age)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_wall_yields_without_skipping_inserted_posts() {
+        let mut cursor = 0;
+        let mut posts: Vec<_> = (0..22).collect();
+        let mut seen = vec![];
+        while cursor < posts.len() {
+            let end = wall_limit(cursor);
+            let first = cursor;
+            while cursor < posts.len() && cursor < end {
+                seen.push(posts[cursor]);
+                cursor += 1;
+                if cursor == 4 {
+                    posts.insert(cursor, 99);
+                }
+            }
+            assert!((1..=4).contains(&(cursor - first)));
+        }
+        assert_eq!(seen, posts);
+    }
+
+    #[test]
+    fn placement_requires_the_same_live_ready_head() {
+        assert!(still_ready(7, 7, 1, 14));
+        assert!(!still_ready(7, 7, 1, 15));
+        assert!(!still_ready(7, 8, 1, 1));
+        assert!(!still_ready(7, 7, 0, 1));
+    }
     #[test]
     fn active_target_needs_its_own_remaining_cost() {
         assert!(!short(350, 700, 50));

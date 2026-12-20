@@ -826,8 +826,15 @@ pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
         let job = &prod.placements[k];
         if job.ty != 0 && gate!("resume", crate::commit::room(250_000)) {
             let at = job.at;
-            if frame - at < 15 && prod.fq[k][0] == job.ty {
+            let ty = job.ty;
+            let live = get(me, FACTORY_PROPS[k][0]).unwrap_or(0);
+            let ready = get(me, FACTORY_PROPS[k][2]).unwrap_or(0);
+            charge(COST_GET * 2);
+            if prod.fq[k][0] == ty && slot::still_ready(ty, live, ready, frame - at) {
                 measured!("resume", place(prod, world, me, kind, at));
+                if prod.placements[k].ty == 0 {
+                    sample!("place_age", frame - at);
+                }
             } else {
                 sample!("resume", -2);
                 sample!(if frame - at >= 15 { "expired" } else { "changed" }, frame - at);
@@ -1711,7 +1718,10 @@ fn wall_step(prod: &mut Prod, world: &WorldView, me: House, wfs: i32, frame: i32
 /// Places a wall post at the plan's next cell it can. A planned post the
 /// engine will not take gets stand-ins on the neighbouring cells
 /// (`layout::post_subs`: one each side along the edge), placed next.
-fn place_wall(prod: &mut Prod, me: House, ty: i64, frame: i32) {
+fn place_wall(prod: &mut Prod, me: House, ty: i64, frame: i32, k: usize) {
+    // Consume the token before any submission. Only a yield re-arms it.
+    prod.placements[k].ty = 0;
+    let end = slot::wall_limit(prod.wall_i);
     let takes = |c: i64| {
         charge(COST_FIND_PAGE);
         let ok = Find::cells().within(Cell(c), 1, 1).of_type(TypeRef(ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1).first();
@@ -1727,7 +1737,13 @@ fn place_wall(prod: &mut Prod, me: House, ty: i64, frame: i32) {
         y1: corners.iter().map(|&c| cy(c)).max().unwrap_or(0),
     };
     while prod.wall_i < prod.wall_n {
-        if !crate::commit::room(65_000) { return; }
+        if prod.wall_i >= end || !crate::commit::room(65_000) {
+            // wall_i already points to the first unchecked post.
+            prod.placements[k].at = frame;
+            prod.placements[k].ty = ty;
+            sample!("wall_yield", prod.wall_i as i32);
+            return;
+        }
         let c = prod.wall_posts[prod.wall_i];
         prod.wall_i += 1;
         if !takes(c) {
@@ -1785,7 +1801,7 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     let c = class(ty);
     let k = usize::from(kind);
     if ty == prod.wall_ty && prod.wall_ty != 0 {
-        place_wall(prod, me, ty, frame);
+        measured!("wall", place_wall(prod, me, ty, frame, k));
         return;
     }
     if prod.place_fails[k] > 8 {

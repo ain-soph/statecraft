@@ -478,23 +478,23 @@ const KIROV_CLOSE: i64 = 2;
 /// C-17 clean-up on free units only.
 pub fn tactics(world: &WorldView, exec: &mut Exec, frame: i32, ops: &crate::operations::Ops) {
     claim::note(ops);
-    if crate::breaker::urgent(100_000) {
-        anti_air(world, exec, frame);
+    if gate!("anti_air", crate::breaker::urgent(100_000)) {
+        measured!("anti_air", anti_air(world, exec, frame));
     }
-    if crate::breaker::urgent(100_000) {
-        ungarrison(world, exec, frame);
+    if gate!("ungarrison", crate::breaker::urgent(100_000)) {
+        measured!("ungarrison", ungarrison(world, exec, frame));
     }
-    if crate::breaker::urgent(100_000) {
-        mirage(world, exec, frame);
+    if gate!("mirage", crate::breaker::urgent(100_000)) {
+        measured!("mirage", mirage(world, exec, frame));
     }
-    if crate::breaker::urgent(100_000) {
-        chrono(world, exec, frame);
+    if gate!("chrono", crate::breaker::urgent(100_000)) {
+        measured!("chrono", chrono(world, exec, frame));
     }
-    if crate::breaker::urgent(100_000) {
-        crush(world, exec, frame);
+    if gate!("crush", crate::breaker::urgent(100_000)) {
+        measured!("crush", crush(world, exec, frame));
     }
-    if crate::breaker::admit(100_000) {
-        cleanup(world, exec, frame);
+    if gate!("cleanup", crate::breaker::admit(100_000)) {
+        measured!("cleanup", cleanup(world, exec, frame));
     }
 }
 

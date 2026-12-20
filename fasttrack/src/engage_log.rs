@@ -512,6 +512,8 @@ fn d1_flush(s: usize, frame: i32) {
     if n == 0 || !D1_LIGHT.contains(&crate::seat_phase(s, frame)) {
         return;
     }
+    #[cfg(all(feature = "sched_trace", not(feature = "play")))]
+    let before = vera20k_sdk::budget_left();
     let mut keep = 0;
     let mut sent = 0;
     for j in 0..n {
@@ -528,6 +530,7 @@ fn d1_flush(s: usize, frame: i32) {
         }
     }
     seat_log(s).later_n = keep as u8;
+    sample!("d1", before - vera20k_sdk::budget_left());
 }
 
 /// The refused orders of an earlier frame that had no `err` line of their
