@@ -308,3 +308,33 @@ fn six_queue_resume_preserves_denials_and_expires_only_unsent_work() {
         assert_eq!(c.next, 6);
     }
 }
+
+/// A roster index is valid only until the next perception publication.
+#[derive(Clone, Copy)]
+pub struct HarvestScan {
+    pub generation: i32,
+    pub next: usize,
+    pub steered: u8,
+}
+
+impl HarvestScan {
+    pub fn resume(pending: &mut Option<Self>, generation: i32, admitted: impl FnOnce() -> bool) -> Option<Self> {
+        if pending.as_ref()?.generation != generation {
+            *pending = None;
+            return None;
+        }
+        if admitted() { pending.take() } else { None }
+    }
+}
+
+#[test]
+fn harvest_resume_keeps_first_unchecked_unit_and_steering_limit() {
+    let mut pending = Some(HarvestScan { generation: 30, next: 17, steered: 4 });
+    assert!(HarvestScan::resume(&mut pending, 30, || false).is_none());
+    let scan = HarvestScan::resume(&mut pending, 30, || true).unwrap();
+    assert_eq!((scan.next, scan.steered), (17, 4));
+    assert!(HarvestScan::resume(&mut pending, 30, || panic!()).is_none());
+    pending = Some(scan);
+    assert!(HarvestScan::resume(&mut pending, 60, || panic!()).is_none());
+    assert!(pending.is_none());
+}

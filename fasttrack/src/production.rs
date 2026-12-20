@@ -1011,6 +1011,7 @@ pub struct Prod {
     naval: NavalJob,
     ore_avoid: [i32; BLOCKS],
     next_harv_check: i32,
+    harvest_scan: Option<slot::HarvestScan>,
     next_asks: i32,
     pub guards: i32,
     pub guards_want: i32,
@@ -1245,6 +1246,7 @@ impl Prod {
         naval: NavalJob::EMPTY,
         ore_avoid: [0; BLOCKS],
         next_harv_check: 0,
+        harvest_scan: None,
         next_asks: 0,
         guards: 0,
         guards_want: 0,
@@ -4146,7 +4148,9 @@ pub fn slow_step(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32
     if frame >= prod.next_harv_check {
         prod.next_harv_check = frame + p.harv_check_frames.max(60);
         prod.slow_prof |= 1 << 5;
-        harvester_safety(prod, world, exec, frame, s);
+        prod.harvest_scan = None;
+        let scan = slot::HarvestScan { generation: world.frame, next: 0, steered: 0 };
+        harvester_safety(prod, world, exec, frame, s, scan);
         prof!("ps.harv");
     } else if prod.expand_check_due {
         prod.expand_check_due = false;
@@ -5056,15 +5060,21 @@ impl Threats {
     }
 }
 
+pub fn resume_harvest(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize) {
+    if let Some(scan) = slot::HarvestScan::resume(&mut prod.harvest_scan, world.frame, || crate::breaker::admit(200_000)) {
+        harvester_safety(prod, world, exec, frame, s, scan);
+    }
+}
+
 /// Harvesters under threat outside the base go back to the nearest
 /// refinery and their ore is avoided (r6: the home guard is asked to
 /// escort, and aircraft among the threat put AA over that refinery); one
 /// working avoided, defended, or remote ore while a refinery's own field
 /// has ore is sent to safe ore.
-fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize) {
+fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32, s: usize, scan: slot::HarvestScan) {
     let p = p();
     let base_r = world.home_radius + 2;
-    let mut steered = 0;
+    let mut steered = scan.steered;
     let mut refs = [0i64; 16];
     let mut nr = 0;
     for b in &world.own_bld[..world.own_bld_len] {
@@ -5075,9 +5085,15 @@ fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: 
     }
     let mut threats: Option<Threats> = None;
     let mut defs: Option<EnemyDefs> = None;
-    for u in world.own_units() {
+    for (i, u) in world.own_units().iter().enumerate().skip(scan.next) {
         if !type_info(u.ty).has(F_HARVESTER) || u.carried || u.hp <= 0 {
             continue;
+        }
+        // Threat and guard searches scale with both armies. Stop before
+        // touching cooldowns or issuing orders for this harvester.
+        if !crate::breaker::admit(100_000) {
+            prod.harvest_scan = Some(slot::HarvestScan { next: i, steered, ..scan });
+            break;
         }
         let in_base = world.home != 0 && dist2(u.cell, world.home) <= base_r * base_r;
         let since = prod.fled.since(u.handle, frame);

@@ -500,6 +500,10 @@ fn tick() {
                 production::resume_place(&mut seat.prod, &seat.world, me, frame);
             }
         }
+        // Finish the phase-27 safety pass before the next roster read.
+        if split && matches!(phase, 28 | 29) && seat.prod.on && seat.world.sensed {
+            production::resume_harvest(&mut seat.prod, &seat.world, &mut seat.exec, frame, s);
+        }
         if phase == 0 || (split && FullMap::pending()) {
             enter(L_PERCEPTION, frame);
             if split {
