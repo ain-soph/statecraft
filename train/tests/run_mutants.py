@@ -25,6 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # (name, [(file, exact old text, new text), ...])
 MUTANTS = [
+    ("QAT drops rounding offset", [("qat/layers.py", "a * m + (1 << (n - 1))", "a * m")]),
+    ("QAT ignores hidden target", [("qat/layers.py", "layer(x, self[j].in_quant)", "layer(x)")]),
     # --- DECISION §7 Q1b (1): input range and A_max are the full dtype, output saturation is narrow
     ("input range reverts to narrow (rejects -128)", [("intref.py",
      "    lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1\n    return lo, hi", "    lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1\n    return lo + 1, hi")]),

@@ -119,11 +119,12 @@ def test_qlinear_forward_is_the_integer_affine_map():
     wq, s_w = quant_weight(q.weight)
     bq = quant_bias(q.bias, s_in, s_w)
     acc = xq @ wq.T + bq                                                 # exact integers
-    y = acc.double() * (s_in.double() * s_w.double())
+    import export
+    graph, _ = export.export_sequential(torch.nn.Sequential(q))
+    assert torch.equal(acc, xq @ torch.from_numpy(graph.ops[0].w).T + torch.from_numpy(graph.ops[0].bias))
     with torch.no_grad():
         got = q.double()(x.double())
-    s_out = q.out_quant.int_scale().double()
-    assert torch.equal(torch.round(got / s_out), torch.clamp(round_half_up(y / s_out), -32767, 32767))
+    assert torch.equal(torch.round(got / q.out_quant.int_scale()), torch.from_numpy(graph.run(xq.numpy())))
 
 
 def test_set_fake_quant_switches_weights_and_activations():
@@ -140,8 +141,18 @@ def test_set_fake_quant_switches_weights_and_activations():
         assert not torch.allclose(m(x), ref)
 
 
-def test_g0_stubs():
+def test_integer_layers_roundtrip_and_gradients():
+    import intref
+    import package
     from qat.layers import IntGELU, IntLayerNorm, IntSoftmax
-    for cls in (IntGELU, IntSoftmax, IntLayerNorm):
-        with pytest.raises(NotImplementedError):
-            cls()
+    for layer, bits, out in [(IntGELU(), 8, 8), (IntSoftmax(), 8, 16),
+                             (IntSoftmax(1/512, 16, 4), 16, 16), (IntLayerNorm(16), 8, 8)]:
+        x = torch.arange(-128., 128.).reshape(16, 16).requires_grad_()
+        g = intref.chain([layer.integer_op()], bits, 16)
+        g.values[-1].bits = out
+        restored, _ = package.read_package(package.write_package(g))
+        y = layer(x)
+        assert torch.equal(y, torch.from_numpy(restored.run(x.detach().long().numpy())))
+        y[:, 0].sum().backward()
+        for t in [x, *layer.parameters()]:
+            assert torch.isfinite(t.grad).all() and t.grad.abs().sum() > 0

@@ -102,12 +102,7 @@ def fakequant_int_output(model: nn.Sequential, x_q: np.ndarray, dtype=torch.floa
 
 
 def layer_agreement(model: nn.Sequential, graph: intref.IntGraph, x_q: np.ndarray) -> list[dict]:
-    """Teacher-forced check of every exported Linear: on the integer path's own input to the layer, compare its
-    requant output with the exact real rescale of the same accumulator, floor(acc * s_in * s_w / s_out + 1/2)
-    clamped to +-QMAX (exact rationals of the float32 scales). Only the canonical (M, n) approximation (relative
-    <= 2^-16) can differ, by at most 1 LSB. End-to-end comparisons against the float graph also see those 1-LSB
-    flips amplified by later layers; QAT has to model M / 2^n to remove them (Q1b QAT layers)."""
-    from qat.fakequant import QMAX, quant_weight
+    """Compare each frozen QAT requant with the exported op on identical integer inputs."""
     mods = list(model)
     qls = [i for i, m in enumerate(mods) if isinstance(m, QLinear)]
     lin = [op for op in graph.ops if isinstance(op, intref.LinearOp)]
@@ -116,18 +111,8 @@ def layer_agreement(model: nn.Sequential, graph: intref.IntGraph, x_q: np.ndarra
     for j, (i, op) in enumerate(zip(qls, lin)):
         q = mods[i]
         nxt = mods[qls[j + 1]].in_quant if j + 1 < len(qls) else q.out_quant
-        _, s_w = quant_weight(q.weight)
-        fin, fout = _frac(q.in_quant.int_scale()), _frac(nxt.int_scale())
-        x = vals[op.src]
-        acc = (intref.linear_segmented(x, op.w, op.bias, op.in_bits, op.seg_len) if op.seg_len
-               else intref.linear(x, op.w, op.bias, op.in_bits))
-        Q = QMAX[op.out_bits]
-        exp = np.empty_like(acc)
-        for c in range(acc.shape[1]):
-            r = fin * _frac(s_w[c]) / fout
-            num, den = r.numerator, r.denominator
-            col = [(2 * int(a) * num + den) // (2 * den) for a in acc[:, c]]      # floor(a*r + 1/2), exact
-            exp[:, c] = np.clip(np.array(col, dtype=object), -Q, Q).astype(np.int64)
+        x = torch.from_numpy(vals[op.src]).double() * q.in_quant.int_scale()
+        exp = torch.round(q._requant(x, nxt) / nxt.int_scale()).long().numpy()
         d = np.abs(vals[op.dst] - exp)
         out.append({"layer": op.name, "max_lsb": int(d.max()), "equal_frac": float((d == 0).mean())})
     return out

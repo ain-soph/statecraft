@@ -45,10 +45,9 @@ def test_intref_matches_fakequant_float(observer):
     assert all(p.ok for p in proofs) and all(p.tier == "i32" for p in proofs if p.kind == "linear")
     x = edge_rows(16)
     intref.check_batch_invariance(graph, x, [1, 7, 64])
-    # per layer (teacher-forced): only the canonical (M, n) approximation (relative <= 2^-16) can move a rounding;
-    # i16 outputs near full scale flip a few percent of ties, never by more than 1 LSB
+    np.testing.assert_array_equal(export.fakequant_int_output(m, x), graph.run(x))
     for r in export.layer_agreement(m, graph, x):
-        assert r["max_lsb"] <= 1 and r["equal_frac"] >= 0.9, r
+        assert r["max_lsb"] == 0 and r["equal_frac"] == 1, r
 
 
 def test_full_range_input_row_is_accepted():
@@ -101,8 +100,9 @@ def test_long_w8a16_layer_is_segmented():
     assert [p.tier for p in lin] == ["i32", "segmented"]
     assert graph.ops[-1].seg_len == 256 and lin[1].item("seg_count") == 3
     x = edge_rows(8)
+    np.testing.assert_array_equal(export.fakequant_int_output(m, x), graph.run(x))
     for r in export.layer_agreement(m, graph, x):
-        assert r["max_lsb"] <= 1 and r["equal_frac"] >= 0.8, r            # i16 output near full scale
+        assert r["max_lsb"] == 0 and r["equal_frac"] == 1, r
 
 
 def test_package_round_trip(tmp_path):
@@ -116,3 +116,12 @@ def test_package_round_trip(tmp_path):
     x = edge_rows(16, n_random=200)
     assert np.array_equal(g.run(x), g2.run(x))
     assert [q.items for q in p] == [q.items for q in p2]
+
+
+def test_compare_raw():
+    from compare import compare
+    assert compare(b'abc', b'abc', 8) is None
+    assert compare(bytes(4), bytes(2) + b'\xff\xff', 16) == 'element 1: expected 0, got -1'
+    assert compare(bytes(4), b'', 32) == 'element 0: expected 0, got EOF'
+    with pytest.raises(ValueError):
+        compare(b'a', b'a', 16)

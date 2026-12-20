@@ -3,9 +3,15 @@
 DESIGN v1.1 §2.3"训练与导出包"、§4.4（QAT、导出门）、§4.5（整数规格）；任务 P0-TASKS Q1。Python，**不进 wasm、
 不进引擎**，`crates/core` 不依赖它。
 
-Q1a 留下的 TODO(G0) 已按 G0 定稿（`../new-ai/gpu-infer/DECISION.md` v2 §2.4、§3）改完整数 oracle、上界证明和
-T18 金向量（Q1b 第一批）；QAT 侧的整数层（`IntGELU`/`IntSoftmax`/`IntLayerNorm`）和 `compare.py` 还没做，仍标
-`TODO(G0)`。模型包字节布局是草案（`../new-ai/gpu-infer/PACKAGE-LAYOUT-draft.md`），等三方内核审阅轮确认。
+Q1c 的 CPU 路径在 `build_mlp` 冻结观察器并开启量化后生效。每个 QLinear 用 int64 累加，
+按规范 M/2^n 重缩放，反向沿浮点代理传梯度。校准期间仍用浮点，已有 checkpoint 格式不变。
+手工串联隐藏层时要用 `qat.layers.QSequential` 传下层输入刻度。
+`IntGELU`（i8 LUT）、`IntSoftmax`、`IntLayerNorm` 接收以整数为单位的浮点张量，
+用 `integer_op()` 接入整数图，输出位宽见各层定义。`export_sequential` 只处理 MLP。
+
+在 train/ 下运行 `.venv/bin/python scale_packages.py /tmp/scale` 生成 T18 大包和四档 T19 单层包，
+用 `(cd /tmp/scale && shasum -a 256 -c -) < golden/scale.sha256` 核对。
+`.venv/bin/python compare.py expected.out actual.out --bits 16` 比较小端有符号整数，首个差异下标从 0 开始。
 
 ## 结构
 
@@ -59,11 +65,10 @@ micro-batch、评估每批都调 `gpu_tick()`；STOP 时有未保存的进度就
 | Softmax | u16 表，`lut[0]` ≥ 1，i8 输入 ds=0、i16 输入 ds∈[0,8]，输出 i16、刻度 1/32767 | `intref.softmax`（`softmax-ds-shift`） |
 | 激活刻度 | 按张量；float32 | `qat.ActQuant` |
 
-u16 乘数的相对误差是 2^-16：逐层（teacher-forced）看，导出的整数层和实数刻度最多差 1 LSB（i16 输出近满量程时约 5–10%
-的平局会翻），翻转再经后面的层放大，所以端到端和 fake-quant 浮点图不再近乎逐位相同。要消掉它，QAT 前向得按 M/2^n 模拟
-重缩放（Q1b 的 QAT 层，未做）。
+冻结后按导出刻度模拟重缩放，测试要求逐层和端到端均为 0 LSB。输入量化仍采用窄对称范围，
+推理包另接受原始全范围输入（例如 i8 的 −128）。
 
 ## 测试
 
-`tests/` 共 150 项（pytest 约 6 秒）；`tests/run_mutants.py` 有 47 个变异体（全范围改回窄范围、去掉 \|β\| 检查、除法改成
+`tests/` 共 153 项（pytest 约 6 秒）；`tests/run_mutants.py` 有 52 个变异体（全范围改回窄范围、去掉 \|β\| 检查、除法改成
 floor、去掉规范形检查、i32 头放行分段等），要求全部被测试杀死；文件头列了刻意不收的等价变异体。
