@@ -4632,7 +4632,6 @@ fn libm_sin(a: f64) -> f64 {
     x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
 }
 
-/// The type's name (rules section).
 /// ft/i-special: the skipped types an ask may build (the IFV raids'
 /// spies and engineers, FASTTRACK item 9).
 fn ask_only(ty: i64) -> bool {
@@ -4651,7 +4650,6 @@ pub fn best_unit(prod: &Prod, kind: u8, roles: u8) -> i64 {
     prod.cands[..prod.cands_len].iter().filter(|c| c.kind == kind && c.roles & roles != 0).max_by_key(|c| c.eff).map_or(0, |c| c.ty)
 }
 
-/// ft/i-special: whether an ask for `ty` can be built now.
 /// cap4 item 4: the cheapest buildable tank-role vehicle not in `skip`
 /// (the home core's main battle tank), 0 when none.
 pub fn main_tank(prod: &Prod, skip: &[i64]) -> i64 {
@@ -4662,10 +4660,12 @@ pub fn main_tank(prod: &Prod, skip: &[i64]) -> i64 {
         .map_or(0, |c| c.ty)
 }
 
+/// ft/i-special: whether an ask for `ty` can be built now.
 pub fn buildable(prod: &Prod, ty: i64) -> bool {
     ty != 0 && (prod.cands[..prod.cands_len].iter().any(|c| c.ty == ty) || prod.ask_only[..prod.ask_only_len].contains(&ty))
 }
 
+/// The type's name (rules section).
 fn type_name(ty: i64, buf: &mut [u8; 32]) -> &str {
     name_of(NameKind::TechnoType, TypeRef(ty).id(), buf).unwrap_or("")
 }

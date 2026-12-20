@@ -60,9 +60,10 @@ pub fn start(s: usize) {
     if !x.on {
         return;
     }
-    let hi = vera20k_sdk::random(0, i32::MAX) as u64;
-    let lo = vera20k_sdk::random(0, i32::MAX) as u64;
-    x.rng = (hi << 32) | lo;
+    // narrow draws; `random(0, i32::MAX)` is constant.
+    let hi = vera20k_sdk::random(0, crate::logic::SEED_SPAN);
+    let lo = vera20k_sdk::random(0, crate::logic::SEED_SPAN);
+    x.rng = crate::logic::seed64(hi, lo);
     x.profile = match p().explore_profile {
         v @ 0..=PROFILES => v as u8,
         _ => vera20k_sdk::random(0, PROFILES) as u8,

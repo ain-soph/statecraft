@@ -27,7 +27,7 @@ use crate::exec::{COST_STEP, charge};
 use crate::operations::{OP_ATTACK, OP_EMERGENCY, OP_HARASS, OP_HOME, OP_POOL, Ops};
 use crate::params::p;
 use crate::perception::WorldView;
-use crate::logic::{LevelState, step_level};
+use crate::logic::{LevelState, emergency_target, step_level};
 use crate::tactics::{M_ENGAGE, M_IDLE};
 use crate::util::{Line, dist, dist2};
 
@@ -298,23 +298,16 @@ impl Strategy {
         let all = (world.army_value + world.defense_value).max(1);
         let total_ratio = self.threat * 100 / all;
         let real = self.threat >= i64::from(p.emergency_min_threat);
-        let target = if !real {
-            NORMAL
-        } else if total_ratio >= i64::from(p.existential_enter_pct) {
-            EXISTENTIAL
-        } else if ratio >= i64::from(p.critical_enter_pct) {
-            CRITICAL
-        } else if ratio >= i64::from(p.threatened_enter_pct) {
-            THREATENED
-        } else {
-            NORMAL
-        };
-        let calm = !real
-            || match self.level {
-                EXISTENTIAL => total_ratio < i64::from(p.existential_exit_pct),
-                CRITICAL => ratio < i64::from(p.critical_exit_pct),
-                _ => ratio < i64::from(p.threatened_exit_pct),
-            };
+        // the thresholds' rule is `logic::emergency_target`.
+        let th = [
+            p.threatened_enter_pct,
+            p.threatened_exit_pct,
+            p.critical_enter_pct,
+            p.critical_exit_pct,
+            p.existential_enter_pct,
+            p.existential_exit_pct,
+        ];
+        let (target, calm) = emergency_target(self.level, ratio, total_ratio, real, th);
         // Up at once; down one level after a dwell and unbroken calm: a
         // cooldown between changes, no cap per game (`logic::step_level`).
         let mut st = LevelState {

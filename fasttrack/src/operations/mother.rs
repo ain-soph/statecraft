@@ -324,10 +324,15 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
                 f.inr += 1;
                 f.vinr += i64::from(u.value);
             }
-            if c == FAM_AIR || d <= r + ENGAGE_MARGIN && claim::may_unit(u, claim::REFLEX) {
+            // counted as the orders below give them.
+            if c == FAM_AIR {
                 f.act += i64::from(u.value);
-            } else if matches!(c, FAM_NAVY | FAM_SUB) && hunter(u, m.cell, &mut mw) {
-                f.hunt += i64::from(u.value);
+            } else {
+                match order_role(u, c, d, r, m.cell, &mut mw) {
+                    ROLE_ACT => f.act += i64::from(u.value),
+                    ROLE_HUNT => f.hunt += i64::from(u.value),
+                    _ => {}
+                }
             }
         }
         // Our defenses that reach it (the shore).
@@ -430,19 +435,18 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
                 continue;
             }
             let d = dist(u.cell, m.cell);
-            if d > reach(u.ty) + ENGAGE_MARGIN {
-                // cap4 item 6: an uncommanded ship on its water hunts it.
-                if hunter(u, m.cell, &mut mw) && !u.moving {
+            match order_role(u, pick, d, reach(u.ty), m.cell, &mut mw) {
+                ROLE_ACT => {
+                    exec.issue(u.handle, Command::Attack, m.handle, frame, false);
+                    st.orders += 1;
+                }
+                ROLE_HUNT => {
+                    // cap4 item 6: an uncommanded ship on its water hunts it.
                     exec.issue(u.handle, Command::Attack, m.handle, frame, false);
                     st.hunts += 1;
                 }
-                continue;
+                _ => {}
             }
-            if !claim::may_unit(u, claim::REFLEX) {
-                continue;
-            }
-            exec.issue(u.handle, Command::Attack, m.handle, frame, false);
-            st.orders += 1;
         }
         if pick == FAM_COAST {
             for b in &world.own_bld[..world.own_bld_len] {
@@ -453,6 +457,25 @@ pub fn tactics(s: usize, _ops: &Ops, world: &WorldView, exec: &mut Exec, frame: 
             }
         }
         charge(COST_STEP * 2 * (world.own_len + world.own_bld_len) as i64);
+    }
+}
+
+/// what the answer orders a unit of (ship, submarine or
+/// shore) family `c` at distance `d` with reach `r` to do: within reach
+/// plus the margin, fire (REFLEX), else nothing; beyond it, a ship or
+/// submarine that may hunt and stands still hunts. The count and the
+/// orders both use it, so the budget is what is ordered.
+const ROLE_NONE: u8 = 0;
+const ROLE_ACT: u8 = 1;
+const ROLE_HUNT: u8 = 2;
+
+fn order_role(u: &crate::perception::OwnUnit, c: usize, d: i64, r: i64, at: i64, mw: &mut i64) -> u8 {
+    if d <= r + ENGAGE_MARGIN {
+        if claim::may_unit(u, claim::REFLEX) { ROLE_ACT } else { ROLE_NONE }
+    } else if matches!(c, FAM_NAVY | FAM_SUB) && !u.moving && hunter(u, at, mw) {
+        ROLE_HUNT
+    } else {
+        ROLE_NONE
     }
 }
 

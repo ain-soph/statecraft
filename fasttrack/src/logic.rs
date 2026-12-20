@@ -83,6 +83,92 @@ pub fn step_level(s: &mut LevelState, target: u8, calm: bool, frame: i32, dwell:
     false
 }
 
+/// the emergency thresholds, percent, in the order
+/// threatened enter/exit, critical enter/exit, existential enter/exit
+/// (Threatened >=40 / <20, Critical >=110 / <70, Existential >=120 / <80).
+/// The parameter table's defaults (`params.rs`) are these.
+pub const EMERGENCY_PCT: [i32; 6] = [40, 20, 110, 70, 120, 80];
+
+/// the level the threat asks for and whether it is calm for
+/// the current `level` (under that level's exit threshold). `ratio`:
+/// threat over local defense; `total`: threat over everything we have;
+/// `real`: the threat reaches the minimum that may raise a level; `th` as
+/// `EMERGENCY_PCT`. Levels 0 normal, 1 threatened, 2 critical, 3
+/// existential.
+pub fn emergency_target(level: u8, ratio: i64, total: i64, real: bool, th: [i32; 6]) -> (u8, bool) {
+    let t = |i: usize| i64::from(th[i]);
+    let target = if !real {
+        0
+    } else if total >= t(4) {
+        3
+    } else if ratio >= t(2) {
+        2
+    } else if ratio >= t(0) {
+        1
+    } else {
+        0
+    };
+    let calm = !real
+        || match level {
+            3 => total < t(5),
+            2 => ratio < t(3),
+            _ => ratio < t(1),
+        };
+    (target, calm)
+}
+
+// ------------------------------------------------------------- Seat hygiene
+
+/// what a module does with its `SeatHouse` read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SeatMode {
+    /// Plays that one house (a bot seat).
+    Bot(i64),
+    /// No seat (0 or a failed read): plays no house at all.
+    Idle,
+    /// A mod's module (`mod_seats` builds only): scans for "mod AI" seats.
+    ModScan,
+}
+
+/// a bot plays only the house `SeatHouse` names; a zero or
+/// failed read idles it. The multi-seat scan is only for a build made as
+/// a mod's module (`mod_seats`), never for a bot.
+pub fn seat_mode(seat_house: i64, mod_seats: bool) -> SeatMode {
+    if seat_house > 0 {
+        SeatMode::Bot(seat_house)
+    } else if mod_seats {
+        SeatMode::ModScan
+    } else {
+        SeatMode::Idle
+    }
+}
+
+/// our own fire multiplier, percent. A
+/// bot seat is not a Brutal computer: it plays [Normal] (lobby bot seats
+/// are Normal, the evaluation's `vera` seat has no difficulty bonus), so
+/// it takes `normal_pct`; only a mod's module, which plays computer
+/// houses, keeps the assumed computer multiplier.
+pub fn own_fire_pct(bot: bool, normal_pct: i32, assumed_ai_pct: i32) -> i32 {
+    if bot { normal_pct } else { assumed_ai_pct }
+}
+
+// ------------------------------------------------------------ Random seeds
+
+/// the widest span a module may ask of the
+/// host `random`: `random(0, i32::MAX)` returns 0x80000000
+/// for every seed. Every bot draw stays within `0..=SEED_SPAN`.
+pub const SEED_SPAN: i32 = 999_999_999;
+
+/// a 64-bit stream seed from two draws `random(0, SEED_SPAN)`
+/// (base 10^9: distinct pairs give distinct seeds) for the splitmix64
+/// streams of exploration and banter.
+pub fn seed64(hi: i32, lo: i32) -> u64 {
+    let span = SEED_SPAN as u64 + 1;
+    let hi = (hi.clamp(0, SEED_SPAN)) as u64;
+    let lo = (lo.clamp(0, SEED_SPAN)) as u64;
+    hi * span + lo
+}
+
 // ------------------------------------------------------- Per-type stats
 
 pub const TYPE_ROWS: usize = 64;
@@ -1485,5 +1571,64 @@ mod tests {
         assert_eq!(early_hold(Launch::No, 9000, 900, 15000, 250), Launch::No);
         assert_eq!(early_hold(Launch::Full, 15000, 100, 15000, 250), Launch::Full, "after the early phase");
         assert_eq!(early_hold(Launch::Clock, 20000, 80, 15000, 250), Launch::Clock);
+    }
+}
+
+#[cfg(test)]
+mod hyg_tests {
+    use super::*;
+
+    /// the exit thresholds are 20/70/80, with the
+    /// corresponding hysteresis edges.
+    #[test]
+    fn emergency_thresholds_match_design() {
+        assert_eq!(EMERGENCY_PCT, [40, 20, 110, 70, 120, 80]);
+        let th = EMERGENCY_PCT;
+        // Enter edges.
+        assert_eq!(emergency_target(0, 39, 0, true, th).0, 0);
+        assert_eq!(emergency_target(0, 40, 0, true, th).0, 1);
+        assert_eq!(emergency_target(0, 110, 0, true, th).0, 2);
+        assert_eq!(emergency_target(0, 0, 120, true, th).0, 3);
+        // Exit edges: critical calm under 70, existential under 80.
+        assert!(!emergency_target(2, 70, 0, true, th).1);
+        assert!(emergency_target(2, 69, 0, true, th).1);
+        assert!(!emergency_target(3, 0, 80, true, th).1);
+        assert!(emergency_target(3, 0, 79, true, th).1);
+        assert!(!emergency_target(1, 20, 0, true, th).1);
+        assert!(emergency_target(1, 19, 0, true, th).1);
+        // A threat under the minimum: normal and calm.
+        assert_eq!(emergency_target(2, 500, 500, false, th), (0, true));
+    }
+
+    /// a bot plays its one seat; 0 or a failed read idles it; only a
+    /// mod's module scans.
+    #[test]
+    fn seat_mode_never_scans_in_a_bot() {
+        assert_eq!(seat_mode(7, false), SeatMode::Bot(7));
+        assert_eq!(seat_mode(0, false), SeatMode::Idle);
+        assert_eq!(seat_mode(-1, false), SeatMode::Idle);
+        assert_eq!(seat_mode(7, true), SeatMode::Bot(7));
+        assert_eq!(seat_mode(0, true), SeatMode::ModScan);
+    }
+
+    /// a bot's own multiplier is [Normal]'s, not the assumed Brutal.
+    #[test]
+    fn own_fire_pct_bot_is_normal() {
+        assert_eq!(own_fire_pct(true, 100, 125), 100);
+        assert_eq!(own_fire_pct(false, 100, 125), 125);
+    }
+
+    /// two narrow draws give distinct seeds (no constant
+    /// 0x80000000 pair), and the span is the narrow one.
+    #[test]
+    fn seed64_is_injective_on_narrow_draws() {
+        assert!(SEED_SPAN < i32::MAX);
+        assert_eq!(seed64(0, 0), 0);
+        assert_eq!(seed64(0, SEED_SPAN), SEED_SPAN as u64);
+        assert_eq!(seed64(1, 0), SEED_SPAN as u64 + 1);
+        assert_ne!(seed64(3, 5), seed64(5, 3));
+        assert_eq!(seed64(SEED_SPAN, SEED_SPAN), 1_000_000_000u64 * 1_000_000_000 - 1);
+        // Out-of-span draws clamp (never wrap into another pair's seed).
+        assert_eq!(seed64(i32::MAX, -4), seed64(SEED_SPAN, 0));
     }
 }

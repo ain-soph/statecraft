@@ -89,13 +89,14 @@ params! {
     aggression_ema_pct: 20,
     /// Emergency: threat at home over local defense (percent) to enter
     /// each level, and to leave it (hysteresis).
-    threatened_enter_pct: 40,
-    threatened_exit_pct: 20,
-    critical_enter_pct: 110,
-    critical_exit_pct: 60,
+    /// 40/20, 110/70, 120/80 (`logic::EMERGENCY_PCT`; exits were 60/70).
+    threatened_enter_pct: crate::logic::EMERGENCY_PCT[0],
+    threatened_exit_pct: crate::logic::EMERGENCY_PCT[1],
+    critical_enter_pct: crate::logic::EMERGENCY_PCT[2],
+    critical_exit_pct: crate::logic::EMERGENCY_PCT[3],
     /// Existential: threat over everything we have (army + defenses).
-    existential_enter_pct: 120,
-    existential_exit_pct: 70,
+    existential_enter_pct: crate::logic::EMERGENCY_PCT[4],
+    existential_exit_pct: crate::logic::EMERGENCY_PCT[5],
     /// Minimum frames in a level before it may step down (r1: 150 flipped
     /// up to 93 times a match).
     emergency_dwell: 450,

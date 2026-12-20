@@ -154,6 +154,9 @@ struct Seats {
     /// module: seat 1 is house 1), so bots of one match do not think on the
     /// same frames. 0 for a mod's module (its seats shift by `4 * s`).
     shift: i32,
+    /// no seat house (a bot whose `SeatHouse` read 0 or
+    /// failed): plays nothing, `tick` returns at once.
+    idle: bool,
 }
 
 // Module memory is saved and hashed with the match, so these statics are
@@ -165,6 +168,7 @@ static mut SEATS: Seats = Seats {
     refusal_logs: 0,
     bot: false,
     shift: 0,
+    idle: false,
 };
 
 /// FASTTRACK L2: seat `s`'s phase of the think cycle at `frame` (as `tick`
@@ -189,6 +193,16 @@ fn seats() -> &'static mut Seats {
 fn start() {
     let bot_house = seat_house();
     seats().bot = bot_house != 0;
+    // a bot whose `SeatHouse` reads 0 or fails plays
+    // no house: no seat scan, no triggers, an idle `tick`. Only a build
+    // made as a mod's module (`mod_seats`) scans for "mod AI" seats.
+    let mode = logic::seat_mode(bot_house, cfg!(feature = "mod_seats"));
+    if mode == logic::SeatMode::Idle {
+        seats().idle = true;
+        #[cfg(not(feature = "play"))]
+        Line::new().text("SC: no seat house, idle").log();
+        return;
+    }
     // p0/sc-port step 2 (port-plan 4.5): a bot plays the built-in defaults
     // (params::DEFAULTS, squad SQ_DEFAULTS). A bot does not travel with a
     // mod, so a `[StateCraft]` section is not its own; the reference arm
@@ -210,10 +224,9 @@ fn start() {
     if let Ok(t) = Trigger::on(Event::KILLED).enqueue(ON_KILLED).done() {
         util::set_kill_trigger(t.0);
     }
-    if bot_house != 0 {
-        claim_bot_seat(bot_house);
-    } else {
-        claim_seats();
+    match mode {
+        logic::SeatMode::Bot(house) => claim_bot_seat(house),
+        _ => claim_seats(),
     }
     // sc-port-1p: the whole-map ore reference for the T4 audit.
     #[cfg(feature = "ore_one_page")]
@@ -263,7 +276,8 @@ fn add_seat(g: &mut Seats, raw: i64, now: i64, wrote: bool) {
     seat.world.me = raw;
     // ft/k-crew K-04: the passenger events follow this house's riders.
     squad::crew_events::note_house(raw);
-    seat.world.my_fire_pct = fire_pct(false);
+    // a bot's own house is not a Brutal computer.
+    seat.world.my_fire_pct = logic::own_fire_pct(g.bot, fire_pct(true), fire_pct(false));
     seat.world.kspeed = i64::from(p().cells_per_kframe_per_speed);
     seat.world.home_zone = -1;
     seat.prod.on = now > 0 && now & DOMAIN_PRODUCTION != 0;
@@ -274,15 +288,17 @@ fn add_seat(g: &mut Seats, raw: i64, now: i64, wrote: bool) {
     g.len += 1;
     // p0/sc-port step 5: the seat's `hi` line.
     engage_log::hello(s, raw, now, frame());
-    Line::new()
+    let line = Line::new()
         .text("SC: seat ")
         .num(s as i64)
         .text(" house ")
         .num(get(house, Prop::Index).unwrap_or(-1))
         .text(" doctrine ")
         .text(DOCTRINE_NAMES[seat.strat.doctrine as usize])
-        .kv("claim_written", i64::from(wrote))
-        .kv("ControlDomains", now)
+        .kv("claim_written", i64::from(wrote));
+    #[cfg(not(feature = "play"))]
+    let line = line.kv("my_fire_pct", i64::from(seat.world.my_fire_pct));
+    line.kv("ControlDomains", now)
         .log();
 }
 
@@ -317,11 +333,14 @@ fn claim_seats() {
 }
 
 fn tick() {
+    if seats().idle {
+        return;
+    }
     let frame = frame();
     prof!("t0");
     model::begin_frame(seats().len, frame); // FASTTRACK D6: before the D1 lines
     engage_log::begin_frame(seats().len, frame);
-    if !seats().bot && frame <= 300 && frame % 15 == 0 {
+    if cfg!(feature = "mod_seats") && !seats().bot && frame <= 300 && frame % 15 == 0 {
         claim_seats();
     }
     let think = p().think_frames.max(6);

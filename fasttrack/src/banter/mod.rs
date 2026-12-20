@@ -84,9 +84,10 @@ pub fn start() {
     if p().banter == 0 {
         return;
     }
-    let hi = random(0, i32::MAX) as u32;
-    let lo = random(0, i32::MAX) as u32;
-    state().banter.seed((u64::from(hi) << 32) | u64::from(lo));
+    // narrow draws; `random(0, i32::MAX)` is constant.
+    let hi = random(0, crate::logic::SEED_SPAN);
+    let lo = random(0, crate::logic::SEED_SPAN);
+    state().banter.seed(crate::logic::seed64(hi, lo));
     events::install();
     let lang = config().lang;
     let filled = POOLS.iter().filter(|p| !p.lines(lang).is_empty()).count();
