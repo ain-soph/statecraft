@@ -34,6 +34,8 @@ ore_one_page = []
 opsprof = []
 # Diagnostic roster snapshots and completed writes, excluded from play.
 ownership_trace = []
+# Raw per-seat budget samples for the standard simulation engine.
+sched_trace = []
 # ft/main F2: the play build (sc-fast-play.wasm, human play). The module log
 # carries the banter lines only (their text, nothing else): no SC1 lines
 # (engage_log.rs is replaced by the no-op engage_log_off.rs), no debug,

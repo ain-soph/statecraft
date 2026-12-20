@@ -1477,7 +1477,7 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
         let m = st.scan_at;
         let tg = st.scan[m].tg;
         let mut rows = ROWS_EMPTY;
-        st.scan_ev[m] = evaluate(st, &j, &tg, None, &[], false, (0, al::K_TREE, al::K_TREE), None, &mut rows);
+        st.scan_ev[m] = measured!("evaluate", evaluate(st, &j, &tg, None, &[], false, (0, al::K_TREE, al::K_TREE), None, &mut rows));
         st.scan_rows[m] = rows;
         st.scan_at += 1;
         did += 1;
@@ -1612,7 +1612,7 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
 /// fire when it changed, and each jet flying for a strike.
 pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i32) {
     let Some(st) = state(s) else { return };
-    field_step(s, st, world, frame);
+    measured!("airfield", field_step(s, st, world, frame));
     if !crate::commit::room(180_000) { return; }
     if !st.active() {
         return;
@@ -1770,7 +1770,7 @@ fn steer(st: &mut State, k: usize, world: &WorldView, frame: i32) {
     let tg = target_now(st, world, &tg).unwrap_or(tg);
     let mut rows = ROWS_EMPTY;
     let keep = al::Leg { kind: al::K_KEEP, via: a, lost: keep_lost, cells: keep_cells };
-    let cont = evaluate(st, &j, &tg, Some(lead), chasers, true, (sk.dir, al::K_KEEP, sk.kout), Some(keep), &mut rows);
+    let cont = measured!("evaluate", evaluate(st, &j, &tg, Some(lead), chasers, true, (sk.dir, al::K_KEEP, sk.kout), Some(keep), &mut rows));
     log_sides(id, &tg, &rows, nc, frame);
     // Turning home now: the way home from the lead, chasers and all.
     let tree_from = al::tile_of(lead.0, lead.1).and_then(|t| al::nearest_reached(&st.field, t, HOME_RINGS));
@@ -1902,7 +1902,7 @@ fn seek(st: &mut State, k: usize, j: &Jets, lead: (i64, i64), pts: &[(i64, i64)]
     let mut ch = [al::Chaser { x: 0, y: 0, reach: 0, rate: 0, pace: 0, handle: 0 }; al::MAX_CHASERS];
     let nc = chase(st, world, pts, t.handle, j.speed, &mut ch);
     let mut rows = ROWS_EMPTY;
-    let ev = evaluate(st, j, &t, Some(lead), &ch[..nc], true, (0, al::K_DIRECT, al::K_TREE), None, &mut rows);
+    let ev = measured!("evaluate", evaluate(st, j, &t, Some(lead), &ch[..nc], true, (0, al::K_DIRECT, al::K_TREE), None, &mut rows));
     let tree_from = al::tile_of(lead.0, lead.1).and_then(|t| al::nearest_reached(&st.field, t, HOME_RINGS));
     let hl = al::home_leg(&st.field, &al::Sky { map: &st.live, chasers: &ch[..nc], skip: usize::MAX }, lead, xy(st.root_cell), tree_from, al::K_TREE, &on_map);
     let id = i64::from(sk.id);

@@ -37,6 +37,38 @@ macro_rules! prof {
     };
 }
 
+#[cfg(all(feature = "sched_trace", not(feature = "play")))]
+mod sched_trace;
+
+// Keep both the budget query and its arguments out of normal builds.
+macro_rules! sample {
+    ($name:expr, $value:expr) => {
+        #[cfg(all(feature = "sched_trace", not(feature = "play")))]
+        crate::sched_trace::record($name, $value);
+    };
+}
+
+macro_rules! measured {
+    ($name:expr, $call:expr) => {{
+        #[cfg(all(feature = "sched_trace", not(feature = "play")))]
+        let before = vera20k_sdk::budget_left();
+        let result = $call;
+        sample!($name, before - vera20k_sdk::budget_left());
+        result
+    }};
+}
+
+// -1 is a rejected attempt. An ineligible call never reaches this macro.
+macro_rules! gate {
+    ($name:expr, $test:expr) => {{
+        let ok = $test;
+        if !ok {
+            sample!($name, -1);
+        }
+        ok
+    }};
+}
+
 mod banter;
 mod lifecycle;
 #[cfg(not(feature = "play"))]
@@ -533,8 +565,8 @@ fn tick() {
             }
             prof!("p6.claim");
             // ft/d-defense items 5, 3: bunkers and the units bound to them.
-            if crate::breaker::admit(150_000) {
-                operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, &mut seat.exec, frame);
+            if gate!("bunker", crate::breaker::admit(150_000)) {
+                measured!("bunker", operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, &mut seat.exec, frame));
             }
             prof!("p6.post");
             // ft/d-defense item 7: the home guard's size, tanks first.
@@ -557,8 +589,8 @@ fn tick() {
             seat.strat.escort_cell = seat.prod.harv_threat_cell;
             seat.strat.escort_value = seat.prod.harv_threat_value;
             seat.strat.escort_frame = seat.prod.harv_threat_frame;
-            if crate::breaker::admit(200_000) {
-                seat.ops.allocate(&seat.world, frame);
+            if gate!("alloc", crate::breaker::admit(200_000)) {
+                measured!("alloc", seat.ops.allocate(&seat.world, frame));
             }
             prof!("p6.alloc");
             // ft/i-special: the special operations (car bombs, IFV raids)
@@ -576,9 +608,9 @@ fn tick() {
             if crate::breaker::admit(100_000) {
                 operations::infiltrate::plan(s, &mut seat.ops, &seat.world, frame);
             }
-            seat.ops.plan(&seat.world, &mut seat.strat, frame);
+            measured!("plan", seat.ops.plan(&seat.world, &mut seat.strat, frame));
             prof!("p6.plan");
-            squad::plan(s, &mut seat.ops, &seat.world, &seat.strat, frame);
+            measured!("sqplan", squad::plan(s, &mut seat.ops, &seat.world, &seat.strat, frame));
             // ft/k-crew K-02: repair IFVs.
             if crate::breaker::admit(100_000) {
                 operations::mend::plan(s, &mut seat.ops, &seat.world, frame);
@@ -600,8 +632,8 @@ fn tick() {
             }
         } else if phase == 15 && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            if crate::breaker::admit(400_000) {
-                production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split);
+            if gate!("prod", crate::breaker::admit(400_000)) {
+                measured!("prod", production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split));
             }
         } else if (phase == 16 || phase == 17) && split && seat.prod.on && seat.world.sensed {
             // W1b: the think's idle harvesters (16) and MCVs (17).
@@ -737,8 +769,8 @@ fn tick() {
             // ft/t3-sw: the superweapons' think (10, after the tactics pass
             // moved our units) and a gather's check (25).
             enter(L_OPERATIONS, frame);
-            if crate::breaker::admit(200_000) {
-                superweapons::think(s, seat.house, &seat.world, &seat.ops, frame, phase == 10);
+            if gate!("sw", crate::breaker::admit(200_000)) {
+                measured!("sw", superweapons::think(s, seat.house, &seat.world, &seat.ops, frame, phase == 10));
             }
             prof!("sw");
         }
@@ -789,11 +821,11 @@ fn tick() {
             squad::reserve::set_seat(s);
             squad::march::set_seat(s);
             operations::anticipate::set_seat(s);
-            seat.ops.tactics(&seat.world, &mut seat.strat, &mut seat.exec, frame);
+            measured!("ops", seat.ops.tactics(&seat.world, &mut seat.strat, &mut seat.exec, frame));
             if crate::breaker::admit(100_000) {
                 operations::anticipate::tactics(s, &seat.ops, &seat.world, frame);
             }
-            squad::tactics(s, &mut seat.ops, &seat.world, &mut seat.strat, &mut seat.exec, frame);
+            measured!("squad", squad::tactics(s, &mut seat.ops, &seat.world, &mut seat.strat, &mut seat.exec, frame));
             prof!("tac1");
             if !split {
                 tactics_late(seat, s, me, frame);
@@ -801,11 +833,18 @@ fn tick() {
         }
     }
     // ft/k-crew K-04: landed passengers get their task the frame they are out.
+    #[cfg(all(feature = "sched_trace", not(feature = "play")))]
+    let tail = vera20k_sdk::budget_left();
     squad::crew_events::frame(frame);
     model::end_frame(seats().len, frame); // FASTTRACK D6
     engage_log::end_frame(seats().len, frame);
     prof!("end");
     breaker::finish(frame);
+    #[cfg(all(feature = "sched_trace", not(feature = "play")))]
+    {
+        let w = &seats().list[0].world;
+        sched_trace::finish(frame, bot_phase, w.own_len, w.en_len, tail);
+    }
 }
 
 /// ft/ops-fix: the second half of a tactics pass started at `frame`: the
@@ -819,53 +858,53 @@ fn tactics_late(seat: &mut Seat, s: usize, me: House, frame: i32) {
     squad::reserve::set_seat(s);
     squad::march::set_seat(s);
     operations::anticipate::set_seat(s);
-    if seat.prod.on && crate::breaker::urgent(115_000) {
-        base::evade::step(s, me, &seat.world, &mut seat.exec, frame);
+    if seat.prod.on && gate!("evade", crate::breaker::urgent(115_000)) {
+        measured!("evade", base::evade::step(s, me, &seat.world, &mut seat.exec, frame));
     }
     // ft/c-engage: the engagement lane's pass over all units.
-    if crate::breaker::urgent(105_000) {
-        squad::target::tactics(&seat.world, &mut seat.exec, frame, &seat.ops);
+    if gate!("target", crate::breaker::urgent(105_000)) {
+        measured!("target", squad::target::tactics(&seat.world, &mut seat.exec, frame, &seat.ops));
     }
     // cap3 item 2: answer the enemy's spawners (sink / intercept).
-    if crate::breaker::admit(100_000) {
-        operations::mother::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("mother", crate::breaker::admit(100_000)) {
+        measured!("mother", operations::mother::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame));
     }
     // ft/y-aa: the mobile anti-air (stations, escort, interception).
-    if crate::breaker::urgent(90_000) {
-        operations::air_defense::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("aa", crate::breaker::urgent(90_000)) {
+        measured!("aa", operations::air_defense::tactics(s, &seat.ops, &seat.world, &mut seat.exec, frame));
     }
     // ft/d-defense item 4: prism main tower, AA on falling troopers.
-    if crate::breaker::urgent(65_000) {
-        operations::defense_fire::tactics(s, &seat.world, &mut seat.exec, frame);
+    if gate!("fire", crate::breaker::urgent(65_000)) {
+        measured!("fire", operations::defense_fire::tactics(s, &seat.world, &mut seat.exec, frame));
     }
-    if crate::breaker::admit(100_000) {
-        operations::bunker::tactics(s, &seat.world, &mut seat.exec, frame);
+    if gate!("garrison", crate::breaker::admit(100_000)) {
+        measured!("garrison", operations::bunker::tactics(s, &seat.world, &mut seat.exec, frame));
     }
     // ft/i-special: the special operations (after the others: their
     // orders win this pass).
-    if crate::breaker::admit(100_000) {
-        operations::ivan::tactics(&mut seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("ivan", crate::breaker::admit(100_000)) {
+        measured!("ivan", operations::ivan::tactics(&mut seat.ops, &seat.world, &mut seat.exec, frame));
     }
-    if crate::breaker::admit(100_000) {
-        operations::infiltrate::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("spy", crate::breaker::admit(100_000)) {
+        measured!("spy", operations::infiltrate::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame));
     }
-    if crate::breaker::admit(100_000) {
-        operations::forward_build::tactics(&mut seat.prod, &mut seat.ops, &seat.world, frame);
+    if gate!("forward", crate::breaker::admit(100_000)) {
+        measured!("forward", operations::forward_build::tactics(&mut seat.prod, &mut seat.ops, &seat.world, frame));
     }
-    if crate::breaker::urgent(50_000) {
-        operations::mend::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("mend", crate::breaker::urgent(50_000)) {
+        measured!("mend", operations::mend::tactics(s, &mut seat.ops, &seat.world, &mut seat.exec, frame));
     }
     // ft/j-place J-09: the forward yard's orders (escort, deploy, cannons).
-    if crate::breaker::admit(100_000) {
-        operations::forward_base::tactics(s, &mut seat.prod, &mut seat.ops, &seat.world, &mut seat.exec, frame);
+    if gate!("escort", crate::breaker::admit(100_000)) {
+        measured!("escort", operations::forward_base::tactics(s, &mut seat.prod, &mut seat.ops, &seat.world, &mut seat.exec, frame));
     }
     // p0/sc-port step 5: operation and engagement lines (SC1).
-    if crate::breaker::admit(150_000) {
-        engage_log::after_tactics(s, &seat.ops, &seat.world, &seat.strat, frame);
+    if gate!("engage", crate::breaker::admit(150_000)) {
+        measured!("engage", engage_log::after_tactics(s, &seat.ops, &seat.world, &seat.strat, frame));
     }
     if seat.prod.on {
-        if crate::breaker::admit(100_000) {
-            production::deploy_infantry(&mut seat.prod, &seat.world, &mut seat.exec, frame);
+        if gate!("deploy", crate::breaker::admit(100_000)) {
+            measured!("deploy", production::deploy_infantry(&mut seat.prod, &seat.world, &mut seat.exec, frame));
         }
     }
     breaker::monitor(false);
@@ -874,12 +913,16 @@ fn tactics_late(seat: &mut Seat, s: usize, me: House, frame: i32) {
 
 fn finish_orders(seat: &mut Seat, s: usize, me: House, frame: i32) {
     seat.pending_flush = Some(frame);
-    if !seat.exec.flush(me) || !commit::room(145_000) {
+    if !measured!("flush", seat.exec.flush(me)) || !gate!("path", commit::room(145_000)) {
+        sample!("pending", -2);
         return;
     }
     // ft/m-march: the waypoint paths after the other orders.
     squad::march::track(frame);
-    if !squad::march::flush(s, me, frame) { return; }
+    if !measured!("path", squad::march::flush(s, me, frame)) {
+        sample!("pending", -2);
+        return;
+    }
     seat.pending_flush = None;
     breaker::committed();
     prof!("tac");

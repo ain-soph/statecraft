@@ -721,11 +721,11 @@ impl Ops {
 
     /// One tactics pass for every operation.
     pub fn tactics(&mut self, world: &WorldView, strat: &mut Strategy, exec: &mut Exec, frame: i32) {
-        if crate::breaker::urgent(130_000) {
-            self.repairs(world, exec, frame);
+        if gate!("repair", crate::breaker::urgent(130_000)) {
+            measured!("repair", self.repairs(world, exec, frame));
         }
-        if crate::breaker::urgent(200_000) {
-            main_attack::tactics(self, world, strat, exec, frame);
+        if gate!("attack", crate::breaker::urgent(200_000)) {
+            measured!("attack", main_attack::tactics(self, world, strat, exec, frame));
         }
         if crate::breaker::urgent(130_000) {
             home_defense::tactics(self, world, strat, exec, frame, OP_HOME);
@@ -749,8 +749,8 @@ impl Ops {
 
     /// One planning pass (targets, launches) for every operation.
     pub fn plan(&mut self, world: &WorldView, strat: &mut Strategy, frame: i32) {
-        if crate::breaker::admit(200_000) {
-            main_attack::plan(self, world, strat, frame);
+        if gate!("main", crate::breaker::admit(200_000)) {
+            measured!("main", main_attack::plan(self, world, strat, frame));
         }
         prof!("p6.main");
         if crate::breaker::admit(130_000) {
