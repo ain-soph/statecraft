@@ -512,7 +512,11 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
     fill(st, ops, world, prod, frame, vats);
     #[cfg(not(feature = "play"))]
     reactor_cands(st, frame);
-    decide(st, ops, world, prod, frame);
+    // Filling posts may consume the remaining planning budget. Keep
+    // publishing the crews even when the next build decision must wait.
+    if crate::breaker::admit(120_000) {
+        decide(st, ops, world, prod, frame);
+    }
     // A reactor crew waiting (its reactor fell): production builds one
     // (with or without the vats: the crew is units we have).
     let rebuild = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
