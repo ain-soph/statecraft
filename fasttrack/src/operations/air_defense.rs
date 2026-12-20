@@ -1448,29 +1448,6 @@ fn icpt_group(st: &State, world: &WorldView) -> (i32, i64, i64, i64, i32) {
 
 // -------------------------------------------------------------- tactics
 
-/// The nearest enemy aircraft within `reach` cells of `cell`; `air`: the
-/// enemy aircraft's indices (ft/ops-bound).
-fn air_near(world: &WorldView, air: &[u16], cell: i64, reach: i64) -> Option<i64> {
-    if let Some(g) = crate::grid_build::get(world) {
-        let (x, y) = (cx(cell), cy(cell));
-        return g.en.buckets.near(x, y, reach)
-            .filter(|&i| world.en[i].air && world.en[i].hp > 0)
-            .map(|i| (g.en.d2(i, x, y), i))
-            .filter(|&(d, _)| d <= reach * reach)
-            .min().map(|(_, i)| world.en[i].handle).filter(|&h| h != 0);
-    }
-    let mut best = (reach * reach + 1, 0i64);
-    for e in air.iter().map(|&i| &world.en[usize::from(i)]) {
-        if e.hp > 0 {
-            let d = dist2(e.cell, cell);
-            if d < best.0 {
-                best = (d, e.handle);
-            }
-        }
-    }
-    (best.1 != 0).then_some(best.1)
-}
-
 /// One tactics pass (every 15 frames): stations, escort, fire.
 pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i32) {
     let st = state(s);
@@ -1478,25 +1455,31 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
         return;
     }
     let attack = &ops.ops[OP_ATTACK as usize].squad;
-    let mut safe = [(0i64, false); 8];
-    let mut safe_n = 0;
-    // ft/ops-bound: the enemy aircraft, in order, once a pass (each member
-    // scanned every enemy unit up to three times: t.aa up to 118,000
-    // operations); none: no Kirov to step aside from, nothing to fire at.
-    let mut air = [0u16; crate::perception::MAX_EN];
-    let grid = crate::grid_build::get(world);
-    let air = if let Some(g) = &grid {
-        &g.air_idx[..g.air_n]
-    } else {
-        let mut n = 0;
-        for (i, e) in world.enemy_units().iter().enumerate() {
-            if e.air {
-                air[n] = i as u16;
-                n += 1;
-            }
-        }
-        &air[..n]
+    // Memoize by the current snapshot index, including unsafe cells.
+    let mut safe = [None; crate::perception::MAX_EN];
+    use crate::squad::intercept::{Air, DISK, ZEP, OTHER};
+    let mut map = Air::<{ crate::perception::MAX_EN }>::EMPTY;
+    let zep = ty(TY_ZEP);
+    let disk = TypeRef::techno_type("DISK").map_or(0, |t| t.0);
+    let mut add = |i: usize| {
+        let e = &world.en[i];
+        if !e.air || e.hp <= 0 || e.cell == 0 || e.handle == 0 { return; }
+        let kind = if e.ty == zep { ZEP } else if e.ty == disk { DISK } else { OTHER };
+        map.add(kind, cx(e.cell), cy(e.cell), i);
     };
+    let grid = crate::grid_build::get(world);
+    // The fallback counts buildings more conservatively than the grid.
+    let no_ground = !world.enemy_units().iter().any(|e| e.armed && !e.air)
+        && if grid.is_some() {
+            !world.enemy_buildings().iter().any(|b| b.defense)
+        } else {
+            world.en_bld_len == 0
+        };
+    if let Some(g) = &grid {
+        for &i in &g.air_idx[..g.air_n] { add(i as usize); }
+    } else {
+        for i in 0..world.en_len { add(i); }
+    }
     for k in 0..st.n {
         if !crate::breaker::urgent(75_000) {
             return;
@@ -1512,7 +1495,9 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
         }
         // A Kirov overhead bombs what stands under it: step aside 4 cells
         // (C-06's rule; ft/c-engage does it for every AA unit).
-        if let Some(z) = air.iter().map(|&i| &world.en[usize::from(i)]).find(|e| e.ty == ty(TY_ZEP) && dist2(e.cell, u.cell) <= 2 * 2) {
+        let (x, y) = (cx(u.cell), cy(u.cell));
+        if let Some(j) = map.find(ZEP, x, y, 2) {
+            let z = &world.en[j];
             let (dx, dy) = (cx(u.cell) - cx(z.cell), cy(u.cell) - cy(z.cell));
             let (dx, dy) = if dx == 0 && dy == 0 { (1, 0) } else { (dx, dy) };
             let d = (dx * dx + dy * dy).isqrt().max(1);
@@ -1524,33 +1509,20 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
         // No chase into enemy ground fire (smoke Y-04-danger: the HTKs
         // followed the Kirovs into 6 Rhinos and a coil, all 8 lost): away
         // from the base an aircraft over danger is left alone.
-        let target = air_near(world, air, u.cell, reach).filter(|&t| {
-            let Some(e) = air.iter().map(|&i| &world.en[usize::from(i)]).find(|e| e.handle == t) else { return false };
+        let target = map.contact(x, y, reach).filter(|&(_, i)| {
+            let e = &world.en[i];
             let r = world.home_radius + 6;
-            if dist2(e.cell, world.home) <= r * r {
+            if no_ground || dist2(e.cell, world.home) <= r * r {
                 return true;
             }
-            let i = safe.iter().position(|x| x.0 == t);
-            let ok = match i {
-                Some(i) => safe[i].1,
-                None => {
-                    let ok = ground_danger(world, e.cell) <= DANGER_FLOOR;
-                    if safe_n < safe.len() {
-                        safe[safe_n] = (t, ok);
-                        safe_n += 1;
-                    }
-                    ok
-                }
-            };
+            let ok = *safe[i].get_or_insert_with(|| ground_danger(world, e.cell) <= DANGER_FLOOR);
             if !ok {
                 st.held_fire += 1;
             }
             ok
         });
-        if let Some(t) = target {
-            if exec.last_target(u.handle) != t {
-                st.attacks += 1;
-            }
+        if let Some((kind, i)) = target {
+            let t = world.en[i].handle;
             if m.role == R_ICPT && st.icpt.contact == 0 {
                 st.icpt.contact = frame;
                 st.icpt.contact_out = dist(u.cell, world.home);
@@ -1563,6 +1535,19 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
                     .kv("out", st.icpt.contact_out)
                     .log();
             }
+            // Preserve the earlier reflex and let ordinary defenders
+            // already firing or guarding in range use automatic targeting.
+            if exec.ordered_now(u.handle, frame) { continue; }
+            if kind == OTHER && u.ty != ty(TY_AEGIS) {
+                let range = reach - ENGAGE_MARGIN;
+                if u.mission == Mission::Attack as i8 {
+                    charge(COST_GET);
+                    if get(Techno(u.handle), Prop::TargetInRange).unwrap_or(0) > 0 { continue; }
+                } else if u.mission == Mission::Guard as i8 && dist2(u.cell, world.en[i].cell) <= range * range {
+                    continue;
+                }
+            }
+            if exec.last_target(u.handle) != t { st.attacks += 1; }
             exec.issue(u.handle, Command::Attack, t, frame, false);
             continue;
         }

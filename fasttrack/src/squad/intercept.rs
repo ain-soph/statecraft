@@ -117,6 +117,18 @@ impl<const N: usize> Air<N> {
         }
     }
 
+    /// A station needs a contact even when the engine handles firing.
+    /// Class order matches the reflex pass. Each class uses a reachable
+    /// representative, with no scan over aircraft sharing a cell.
+    pub fn contact(&self, x: i64, y: i64, reach: i64) -> Option<(usize, usize)> {
+        for k in [DISK, ZEP, OTHER] {
+            if let Some(i) = self.find(k, x, y, reach) {
+                return Some((k, i));
+            }
+        }
+        None
+    }
+
     /// Find an in-range representative. Inspect at most eight occupied
     /// rows per tile, even when the entire roster overlaps.
     pub fn find(&self, k: usize, x: i64, y: i64, r: i64) -> Option<usize> {
@@ -241,4 +253,16 @@ fn valid_attack_avoids_reselection_unless_priority_changes() {
     );
     assert_eq!(select(false, None, |k| (k == OTHER).then_some(3)), None);
     assert_eq!(select(true, None, |k| (k == OTHER).then_some(3)), Some(3));
+}
+
+#[test]
+fn station_contact_keeps_ordinary_air_and_prioritizes_specials() {
+    let mut air = Air::<4>::EMPTY;
+    air.add(OTHER, 12, 10, 7);
+    air.add(ZEP, 14, 10, 3);
+    air.add(DISK, 16, 10, 5);
+    assert_eq!(air.contact(10, 10, 1), None);
+    assert_eq!(air.contact(10, 10, 2), Some((OTHER, 7)));
+    assert_eq!(air.contact(10, 10, 4), Some((ZEP, 3)));
+    assert_eq!(air.contact(10, 10, 6), Some((DISK, 5)));
 }
