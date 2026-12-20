@@ -884,9 +884,14 @@ fn ground_values(world: &WorldView) -> Option<[i64; MAX_CLUSTERS]> {
                 let right = score(&four[2]).min(score(&four[3]));
                 best = best.min(left.min(right));
             }
-            for c in chunks.remainder() {
-                best = best.min(score(c));
-            }
+            // The tail is often the entire group. Keep its reduction
+            // straight-line, including the index bits used to break ties.
+            best = match chunks.remainder() {
+                [a] => best.min(score(a)),
+                [a, b] => best.min(score(a).min(score(b))),
+                [a, b, c] => best.min(score(a).min(score(b)).min(score(c))),
+                _ => best,
+            };
             // Arithmetic shift recovers the signed term before adding |u|².
             if (best >> 5) + x * x + y * y <= r * r {
                 ground[(best & 31) as usize] += i64::from(u.value);
@@ -909,7 +914,6 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
         state.ground = values;
         state.ground_key = Some(key);
     }
-    let ground = state.ground;
     charge(COST_STEP * (world.en_len * world.clusters_len.max(1)) as i64);
     for t in &mut state.trk[..state.n] {
         t.now = false;
@@ -917,7 +921,7 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
     take_ours(world);
     for (k, c) in world.clusters().iter().enumerate() {
         if !crate::commit::room(110_000) { break; }
-        if ground[k] < MIN_VALUE {
+        if state.ground[k] < MIN_VALUE {
             continue;
         }
         // Same group: the nearest unmatched track of that owner.
@@ -961,7 +965,7 @@ pub fn observe(s: usize, world: &WorldView, strat: &mut Strategy, frame: i32) {
         }
         t.now = true;
         t.cell = c.cell;
-        t.value = ground[k];
+        t.value = state.ground[k];
         t.seen = frame;
         t.fd = fd;
         t.fd_min = t.fd_min.min(fd);
