@@ -1,0 +1,28 @@
+//! Compiles `src/logic.rs` and `src/econ.rs` for the host so their
+//! `#[cfg(test)]` tests run with `cargo test` (see Cargo.toml).
+#![cfg_attr(not(test), no_std)]
+
+#[path = "../../src/logic.rs"]
+pub mod logic;
+#[path = "../../src/econ.rs"]
+pub mod econ;
+#[path = "../../src/econ_e.rs"]
+pub mod econ_e;
+#[path = "../../src/production/prod_logic.rs"]
+pub mod prod_logic;
+
+#[path = "../../src/squad/logic.rs"]
+pub mod squad_logic;
+
+#[path = "../../src/elog_logic.rs"]
+pub mod elog_logic;
+
+#[path = "../../src/feat_logic.rs"]
+pub mod feat_logic;
+#[path = "../../src/xp_logic.rs"]
+pub mod xp_logic;
+
+#[path = "../../src/sw_logic.rs"]
+pub mod sw_logic;
+#[path = "../../src/squad/air_logic.rs"]
+pub mod air_logic;

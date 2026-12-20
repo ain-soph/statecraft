@@ -114,3 +114,4 @@
 | `fasttrack/src/xp_logic.rs` | statecraft-draft `ce50636`:`src/xp_logic.rs` | 原样 |
 | `fasttrack/tests/host/Cargo.lock` | statecraft-draft `ce50636`:`tests/host/Cargo.lock` | 原样 |
 | `fasttrack/tests/host/Cargo.toml` | statecraft-draft `ce50636`:`tests/host/Cargo.toml` | 原样 |
+| `fasttrack/tests/host/lib.rs` | statecraft-draft `ce50636`:`tests/host/lib.rs` | 原样 |
