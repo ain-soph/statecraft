@@ -726,7 +726,8 @@ pub fn tactics(s: usize, naval: bool, ops: &mut Ops, world: &WorldView, exec: &m
     let mut eh = [0i64; 64];
     let mut ne = 0;
     let far = (reach + i64::from(p.sq_push_intercept)) * (reach + i64::from(p.sq_push_intercept));
-    for e in world.enemy_units() {
+    for i in crate::grid_build::nearby(world, centre.0, centre.1, reach + i64::from(p.sq_push_intercept)) {
+        let e = &world.en[i];
         if ne == en.len() {
             break;
         }

@@ -490,8 +490,9 @@ impl FullMap {
                 if n > 0 {
                     if get_many(&page[..n], &OBJ_PROPS, &mut rows[..n * NP]) == Err(vera20k_sdk::Status::Refused) { return false; }
                     charge(COST_ROW_PROP * (n * NP) as i64);
-                    for i in 0..n {
-                        let r = &rows[i * NP..i * NP + NP];
+                    // Every accepted page has one fixed-width row per handle.
+                    let records = rows[..n * NP].chunks_exact(NP);
+                    for (&handle, r) in page[..n].iter().zip(records) {
                         let (ty, category, cell, hp, mission) = (r[0], r[1], r[2], r[3], r[4]);
                         if !on_map_cell(cell) || mission == NO_MISSION || ty == 0 {
                             continue;
@@ -502,7 +503,7 @@ impl FullMap {
                         if category == Category::Building as i64 {
                             if world.en_bld_len < MAX_EN_BLD {
                                 world.en_bld[world.en_bld_len] = Building {
-                                    handle: page[i],
+                                    handle,
                                     ty,
                                     cell,
                                     hp: hp as i32,
@@ -531,7 +532,6 @@ impl FullMap {
                         } else {
                             i64::from(info.cost) * hp / 100
                         };
-                        let handle = page[i];
                         let (mut vx, mut vy) = (0, 0);
                         if let Some(prev) = world.track.update(handle, cell, value as i32, frame).filter(|p| p.cell != cell) {
                             let dt = i64::from(frame - prev.frame).max(1);

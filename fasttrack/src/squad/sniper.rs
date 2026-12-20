@@ -174,11 +174,12 @@ fn targets<const N: usize>(world: &WorldView, from: (i64, i64)) -> ([(i64, i64, 
     let mut h = [0i64; N];
     let mut dd = [i64::MAX; N];
     let mut n = 0;
-    for e in world.enemy_units() {
+    let grid = crate::grid_build::get(world);
+    for (i, e) in world.enemy_units().iter().enumerate() {
         if e.category != 0 || e.cloaked || e.air {
             continue;
         }
-        let p = xy(e.cell);
+        let p = grid.as_ref().map_or_else(|| xy(e.cell), |g| (i64::from(g.en.x[i]), i64::from(g.en.y[i])));
         let d = logic::d2(p, from);
         // Insertion into the nearest N.
         let mut at = n.min(N);
@@ -385,12 +386,14 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
         // The nearest enemy that chases (velocity, real reach).
         let mut threat: Option<((i64, i64), i64)> = None;
         let mut chased = false;
-        for e in world.enemy_units() {
+        let grid = crate::grid_build::get(world);
+        for (j, e) in world.enemy_units().iter().enumerate() {
             if !e.armed || e.hits & HIT_GROUND == 0 {
                 continue;
             }
             let ep = xy(e.cell);
-            let reach = kind(e.ty).reach(5) + if e.air { i64::from(p.sq_air_margin) } else { 0 };
+            let k = kind(e.ty);
+            let reach = grid.as_ref().map_or_else(|| k.reach(5), |g| i64::from(g.en.reach5[j])) + if e.air { i64::from(p.sq_air_margin) } else { 0 };
             let dd = logic::d2(kp, ep);
             if dd > (reach + i64::from(p.sq_chase_margin) + 2).pow(2) {
                 continue;
@@ -406,7 +409,8 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
         // A target in range: armed infantry first, then the weakest.
         let mut target = (i64::MAX, 0i64);
         if !chased && !exposed {
-            for e in world.enemy_units() {
+            for j in crate::grid_build::nearby(world, kp.0, kp.1, r) {
+                let e = &world.en[j];
                 if e.category != 0 || e.cloaked || e.air {
                     continue;
                 }

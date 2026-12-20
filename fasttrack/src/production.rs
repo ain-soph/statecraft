@@ -31,6 +31,8 @@ use crate::util::{F_HARVESTER, F_MCV, F_REFINERY, F_YARD, Line, cx, cy, dist2, t
 // decision log (log build only).
 #[cfg(not(feature = "play"))]
 mod prod_log;
+#[cfg(not(feature = "play"))]
+pub use prod_log::retry_econ;
 // ft/cap2 item 3: spending priority (yard repair first).
 pub mod spend;
 // M2 S0 item 4: the decision's SDK-free part (host-tested).
@@ -3940,7 +3942,9 @@ fn sell_dying(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
         // with an enemy engineer 4 cells off.
         if lay::is_reactor(b.ty) {
             let (u, d) = world.enemy_value_near(b.cell, 6, 100);
-            let eng = world.enemy_units().iter().any(|e| lay::is_engineer(e.ty) && dist2(e.cell, b.cell) <= 4 * 4);
+            let eng = crate::grid_build::nearby(world, cx(b.cell), cy(b.cell), 4)
+                .map(|i| &world.en[i])
+                .any(|e| dist2(e.cell, b.cell) <= 4 * 4 && lay::is_engineer(e.ty));
             if (b.hp < 25 && u + d > 0) || eng {
                 if order(me, &Order::sell(&[Techno(b.handle)])) {
                     prod.sold += 1;
@@ -4585,13 +4589,15 @@ fn safe_ore(prod: &mut Prod, world: &WorldView, from: i64, frame: i32, s: usize,
 /// cells" (`any(|e| e.defense && dist2(e.cell, c) <= r * r)` over the
 /// enemy buildings, the same answer).
 struct EnemyDefs {
+    grid: Option<core::cell::Ref<'static, crate::shared_grid::Buf>>,
     xy: [(i64, i64); crate::perception::MAX_EN_BLD],
     n: usize,
 }
 
 impl EnemyDefs {
     fn of(world: &WorldView) -> Self {
-        let mut d = Self { xy: [(0, 0); crate::perception::MAX_EN_BLD], n: 0 };
+        let mut d = Self { grid: crate::grid_build::get(world), xy: [(0, 0); crate::perception::MAX_EN_BLD], n: 0 };
+        if d.grid.is_some() { return d; }
         for e in world.enemy_buildings() {
             if e.defense {
                 d.xy[d.n] = (cx(e.cell), cy(e.cell));
@@ -4603,6 +4609,7 @@ impl EnemyDefs {
 
     fn near(&self, c: i64, r: i64) -> bool {
         let (x, y) = (cx(c), cy(c));
+        if let Some(g) = &self.grid { return g.defense_near(x, y, r); }
         self.xy[..self.n].iter().any(|&(ex, ey)| (ex - x) * (ex - x) + (ey - y) * (ey - y) <= r * r)
     }
 }
@@ -4654,6 +4661,8 @@ pub fn avoid_ore(prod: &mut Prod, cell: i64, frame: i32) {
 /// units (x, y, reach, cells a kiloframe, value, air) and defenses
 /// (x, y, value).
 struct Threats {
+    grid: Option<core::cell::Ref<'static, crate::shared_grid::Buf>>,
+    kspeed: i64,
     units: [(i64, i64, i64, i64, i64, bool); 96],
     n: usize,
     defs: [(i64, i64, i64); 64],
@@ -4662,7 +4671,19 @@ struct Threats {
 
 impl Threats {
     fn read(world: &WorldView) -> Self {
-        let mut t = Threats { units: [(0, 0, 0, 0, 0, false); 96], n: 0, defs: [(0, 0, 0); 64], nd: 0 };
+        let mut t = Threats { grid: crate::grid_build::get(world), kspeed: world.kspeed, units: [(0, 0, 0, 0, 0, false); 96], n: 0, defs: [(0, 0, 0); 64], nd: 0 };
+        if let Some(g) = &t.grid {
+            t.n = usize::from(g.en.threats.min(96));
+            t.nd = usize::from(g.bld.threats.min(64));
+            // Preserve first-use kind cache charges on this layer.
+            for (i, e) in world.enemy_units().iter().enumerate() {
+                let rank = g.en.threat_rank[i];
+                if rank > 96 { break; }
+                if rank != 0 { crate::squad::kinds::kind(e.ty); }
+            }
+            charge(COST_STEP * 3 * (world.en_len + world.en_bld_len) as i64);
+            return t;
+        }
         for e in world.enemy_units() {
             if t.n >= t.units.len() {
                 break;
@@ -4699,6 +4720,10 @@ impl Threats {
         let horizon = i64::from(p().harv_flee_eta);
         let (x, y) = (cx(cell), cy(cell));
         let (mut value, mut air) = (0i64, false);
+        if let Some(g) = &self.grid {
+            charge(COST_STEP * (self.n + self.nd) as i64);
+            return g.threats_at(x, y, self.kspeed, horizon);
+        }
         for &(ex, ey, reach, per_kframe, v, a) in &self.units[..self.n] {
             let d2 = (ex - x) * (ex - x) + (ey - y) * (ey - y);
             if d2 > 40 * 40 {

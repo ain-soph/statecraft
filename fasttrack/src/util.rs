@@ -165,7 +165,20 @@ pub fn type_info(ty: i64) -> TypeInfo {
 /// `type_info(ty)`, then `note_armed(ty, weapon)` when armed is not known
 /// yet, then (`watch`) `watch_kills(ty)`; returns the info after
 /// `note_armed`, as the three calls in that order did.
+#[inline(always)]
 pub fn type_seen(ty: i64, weapon: bool, watch: bool) -> TypeInfo {
+    // A primary-slot hit with both observations already recorded needs
+    // neither the collision walk nor a new trigger binding.
+    let at = (ty as usize).wrapping_mul(31) % TYPE_CACHE;
+    let slot = &types().slots[at];
+    let required = F_ARMED_KNOWN | if watch { F_WATCHED } else { 0 };
+    if slot.ty == ty && slot.flags & required == required {
+        return *slot;
+    }
+    observe_type(ty, weapon, watch)
+}
+
+fn observe_type(ty: i64, weapon: bool, watch: bool) -> TypeInfo {
     if ty == 0 {
         return TypeInfo::EMPTY;
     }

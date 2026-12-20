@@ -125,6 +125,7 @@ pub struct Cluster {
 
 #[derive(Clone, Copy)]
 pub struct WorldView {
+    pub grid_seat: usize,
     /// Per own type: had, lost, killed (r3, user 12-06: what pays off);
     /// own units and defenses seen so far; own harvesters (lost ones).
     pub types: crate::logic::TypeStats,
@@ -188,6 +189,7 @@ impl WorldView {
         seen: crate::logic::HandleSet::EMPTY,
         harv: crate::logic::HarvWatch::EMPTY,
         harv_now: 0,
+        grid_seat: 0,
         frame: 0,
         me: 0,
         sensed: false,
@@ -353,6 +355,9 @@ impl WorldView {
     /// defenses at `defense_weight_pct`. Air units count only with
     /// `with_air`.
     pub fn enemy_value_near(&self, cell: i64, radius: i64, defense_weight_pct: i64) -> (i64, i64) {
+        if let Some(g) = crate::grid_build::get(self) {
+            return g.values(crate::util::cx(cell), crate::util::cy(cell), radius, Some(defense_weight_pct));
+        }
         let r2 = radius * radius;
         let mut units = 0;
         let mut defenses = 0;

@@ -1202,16 +1202,47 @@ fn refresh_live(st: &mut State, world: &WorldView, frame: i32) {
         return;
     }
     st.live.open = st.map.open;
-    st.live.fire.fill(0);
-    st.live.clear_threats();
+    st.live.clear_fire();
     let touched = fill_threats(&mut st.live, world);
     st.live_at = frame;
     charge(COST_STEP * (al::NT as i64 * 2 + 2 * touched + 3 * (world.en_len + world.en_bld_len) as i64));
 }
 
-/// Every enemy anti-air of `world` into `map` (its tiles as they are);
+struct FireCache {
+    seat: usize,
+    epoch: i32,
+    touched: i64,
+    map: AirMap,
+}
+
+static mut FIRE_CACHE: FireCache = FireCache { seat: 0, epoch: 0, touched: 0, map: AirMap::EMPTY };
+
+pub fn reset_fire_cache() {
+    // SAFETY: scenario start, before the first query.
+    unsafe { FIRE_CACHE.seat = 0; }
+}
+
+/// Every enemy anti-air of `world` (its tiles as they are);
 /// the tiles covered.
 fn fill_threats(map: &mut AirMap, world: &WorldView) -> i64 {
+    let Some(g) = crate::grid_build::get(world) else {
+        map.index.linear = true;
+        return stamp_fire(map, world);
+    };
+    // SAFETY: single-threaded, stamp_fire does not re-enter the cache.
+    let cache = unsafe { &mut *(&raw mut FIRE_CACHE) };
+    if cache.seat == g.seat && cache.epoch == g.epoch {
+        map.copy_fire(&cache.map);
+    } else {
+        cache.touched = stamp_fire(map, world);
+        cache.map.copy_fire(map);
+        cache.seat = g.seat;
+        cache.epoch = g.epoch;
+    }
+    cache.touched
+}
+
+fn stamp_fire(map: &mut AirMap, world: &WorldView) -> i64 {
     let mut touched = 0;
     for e in world.enemy_units() {
         let Some(t) = unit_threat(world, e) else { continue };
@@ -2077,8 +2108,8 @@ fn field_step(s: usize, st: &mut State, world: &WorldView, frame: i32) {
         charge(COST_STEP * 80 * n as i64);
         if w.field.done {
             // SAFETY-free copies of the finished buffers.
-            // Publish the threat list and both indexes together.
-            st.map = w.map;
+            st.map.copy_fire(&w.map);
+            st.map.open = w.map.open;
             st.field.dist = w.field.dist;
             st.field.came = w.field.came;
             st.field.lost = w.field.lost;

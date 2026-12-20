@@ -47,7 +47,7 @@ fn target_worth(flags: u16, cost: i32) -> i64 {
 const GB: i64 = 8;
 const GW: usize = 40;
 const MAX_MOBILE: usize = 256;
-static mut GRID: [(i64, i64, i64); GW * GW] = [(0, 0, 0); GW * GW];
+static mut GRID: [[i64; 3]; GW * GW] = [[0; 3]; GW * GW];
 /// p0/sc-port W1c: the blocks the last fill wrote (the rest stay 0), so a
 /// fill clears and lists only those (the whole grid cost 100k a search).
 static mut GRID_SET: [u64; (GW * GW).div_ceil(64)] = [0; (GW * GW).div_ceil(64)];
@@ -56,7 +56,7 @@ static mut MOBILE_LEN: usize = 0;
 /// p0/sc-port W1c: the mobile blocks indexed for `strength_at`.
 static mut MOBILE_INDEX: MobileIndex = MobileIndex::EMPTY;
 
-fn grid() -> &'static mut [(i64, i64, i64); GW * GW] {
+fn grid() -> &'static mut [[i64; 3]; GW * GW] {
     // SAFETY: single-threaded scratch, filled and read within one search.
     unsafe { &mut *(&raw mut GRID) }
 }
@@ -94,30 +94,12 @@ fn fill_grid_ahead(world: &WorldView) {
     let p = p();
     let g = grid();
     let set = grid_set();
-    // W1c: clear only what the last fill wrote (all else is 0 already).
-    for (w, bits) in set.iter_mut().enumerate() {
-        while *bits != 0 {
-            g[w * 64 + bits.trailing_zeros() as usize] = (0, 0, 0);
-            *bits &= *bits - 1;
-        }
-    }
-    for u in world.enemy_units() {
-        if u.armed {
-            let v = i64::from(u.value);
-            let k = block(cx(u.cell), cy(u.cell));
-            set[k / 64] |= 1 << (k % 64);
-            let b = &mut g[k];
-            b.0 += v;
-            b.2 += v * i64::from(type_info(u.ty).speed.max(1));
-        }
-    }
-    for b in world.enemy_buildings() {
-        if b.defense {
-            let fire = i64::from(world.enemies[b.owner as usize].fire_pct);
-            let k = block(cx(b.cell), cy(b.cell));
-            set[k / 64] |= 1 << (k % 64);
-            g[k].1 += i64::from(b.cost) * i64::from(b.hp) / 100 * fire / 100 * i64::from(p.defense_weight_pct) / 100;
-        }
+    if let Some(shared) = crate::grid_build::get(world) {
+        // Keep the prepared attack snapshot independent of the next publication.
+        g.copy_from_slice(&shared.grid);
+        *set = shared.grid_set;
+    } else {
+        fill_linear(world, g, set);
     }
     // SAFETY: as `grid`.
     let (list, len) = unsafe { (&mut *(&raw mut MOBILE), &mut *(&raw mut MOBILE_LEN)) };
@@ -129,7 +111,7 @@ fn fill_grid_ahead(world: &WorldView) {
         while bits != 0 {
             let k = w * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let (v, _, vs) = g[k];
+            let [v, _, vs] = g[k];
             if v > 0 && *len < MAX_MOBILE {
                 list[*len] = Mobile {
                     x: (k % GW) as i64 * GB + GB / 2,
@@ -166,7 +148,7 @@ fn strength_ahead(cell: i64, window: i64, kspeed: i64) -> i64 {
     for by in by0..=by1 {
         for bx in bx0..=bx1 {
             // W1c: empty blocks first (adding 0 changes nothing).
-            let v = g[(by * GW as i64 + bx) as usize].1;
+            let v = g[(by * GW as i64 + bx) as usize][1];
             if v == 0 {
                 continue;
             }
@@ -969,4 +951,33 @@ fn rally_candidates(world: &WorldView, rally: i64, stage: i64, goal: i64, launch
     }
     crate::exec::charge(crate::exec::COST_STEP * 5 * (world.en_len + world.own_len) as i64);
     line.log();
+}
+
+fn fill_linear(world: &WorldView, g: &mut [[i64; 3]; GW * GW], set: &mut [u64; (GW * GW).div_ceil(64)]) {
+    let p = p();
+    // W1c: clear only what the last fill wrote (all else is 0 already).
+    for (w, bits) in set.iter_mut().enumerate() {
+        while *bits != 0 {
+            g[w * 64 + bits.trailing_zeros() as usize] = [0; 3];
+            *bits &= *bits - 1;
+        }
+    }
+    for u in world.enemy_units() {
+        if u.armed {
+            let v = i64::from(u.value);
+            let k = block(cx(u.cell), cy(u.cell));
+            set[k / 64] |= 1 << (k % 64);
+            let b = &mut g[k];
+            b[0] += v;
+            b[2] += v * i64::from(type_info(u.ty).speed.max(1));
+        }
+    }
+    for b in world.enemy_buildings() {
+        if b.defense {
+            let fire = i64::from(world.enemies[b.owner as usize].fire_pct);
+            let k = block(cx(b.cell), cy(b.cell));
+            set[k / 64] |= 1 << (k % 64);
+            g[k][1] += i64::from(b.cost) * i64::from(b.hp) / 100 * fire / 100 * i64::from(p.defense_weight_pct) / 100;
+        }
+    }
 }

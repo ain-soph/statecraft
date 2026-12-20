@@ -56,6 +56,8 @@ mod engage_log;
 #[path = "engage_log_off.rs"]
 mod engage_log;
 mod breaker;
+mod shared_grid;
+mod grid_build;
 mod commit;
 mod exec;
 // FASTTRACK D6: decision candidates and model features (shared by the
@@ -200,6 +202,8 @@ fn seats() -> &'static mut Seats {
 fn start() {
     perception::reset_index();
     operations::anticipate::reset_ground();
+    grid_build::reset();
+    squad::air::reset_fire_cache();
     let bot_house = seat_house();
     seats().bot = bot_house != 0;
     // a bot whose `SeatHouse` reads 0 or fails plays
@@ -284,6 +288,7 @@ fn add_seat(g: &mut Seats, raw: i64, now: i64, wrote: bool) {
     seat.house = raw;
     seat.prod.reset_primary();
     seat.world.me = raw;
+    seat.world.grid_seat = s + 1;
     // ft/k-crew K-04: the passenger events follow this house's riders.
     squad::crew_events::note_house(raw);
     // a bot's own house is not a Brutal computer.
@@ -447,7 +452,8 @@ fn tick() {
             // reads, and the roster; then (W1b) the banter of the
             // perception frame (its lines only).
             enter(L_PERCEPTION, frame);
-            if crate::breaker::admit(200_000) {
+            let derived = crate::breaker::admit(200_000);
+            if derived {
                 FullMap::derive(&mut seat.world);
             }
             prof!("p1.derive");
@@ -460,6 +466,7 @@ fn tick() {
                 banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame - 1);
             }
             prof!("p1.banter");
+            if derived { grid_build::run(&seat.world, s, true); }
         }
         if (phase == 2 || phase == 4) && split && seat.world.sensed {
             // W1b: this perception pass's danger map, ahead, in two parts.
@@ -478,6 +485,7 @@ fn tick() {
                     operations::anticipate::observe(s, &seat.world, &mut seat.strat, frame + 1);
                 }
                 prof!("p2.anticipate");
+                grid_build::run(&seat.world, s, false);
             } else {
                 // ft/ops-fix: the anti-air's assessment for phase 6's think.
                 enter(L_OPERATIONS, frame);
@@ -739,6 +747,10 @@ fn tick() {
             if crate::breaker::admit(150_000) {
                 production::mcv_step(&mut seat.prod, &seat.world, &mut seat.exec);
             }
+        }
+        #[cfg(not(feature = "play"))]
+        if split && phase == 28 && seat.prod.on && seat.world.sensed {
+            production::retry_econ(&mut seat.prod, &seat.world, s, frame);
         }
         prof!("phase");
         if seat.world.sensed && (phase - 9).rem_euclid(tac) == 0 {

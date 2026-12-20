@@ -1135,6 +1135,11 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
 
 /// Enemy ground force and defenses near `cell` (value), the air excluded.
 fn ground_danger(world: &WorldView, cell: i64) -> i64 {
+    if let Some(g) = crate::grid_build::get(world) {
+        let (u, d) = g.values(cx(cell), cy(cell), DANGER_CELLS, None);
+        charge(COST_STEP * (world.en_len + world.en_bld_len) as i64);
+        return u + d;
+    }
     let r2 = DANGER_CELLS * DANGER_CELLS;
     let mut v = 0;
     use crate::perception::MAX_EN;
@@ -1437,6 +1442,14 @@ fn icpt_group(st: &State, world: &WorldView) -> (i32, i64, i64, i64, i32) {
 /// The nearest enemy aircraft within `reach` cells of `cell`; `air`: the
 /// enemy aircraft's indices (ft/ops-bound).
 fn air_near(world: &WorldView, air: &[u16], cell: i64, reach: i64) -> Option<i64> {
+    if let Some(g) = crate::grid_build::get(world) {
+        let (x, y) = (cx(cell), cy(cell));
+        return g.en.buckets.near(x, y, reach)
+            .filter(|&i| world.en[i].air && world.en[i].hp > 0)
+            .map(|i| (g.en.d2(i, x, y), i))
+            .filter(|&(d, _)| d <= reach * reach)
+            .min().map(|(_, i)| world.en[i].handle).filter(|&h| h != 0);
+    }
     let mut best = (reach * reach + 1, 0i64);
     for e in air.iter().map(|&i| &world.en[usize::from(i)]) {
         if e.hp > 0 {
@@ -1462,14 +1475,19 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
     // scanned every enemy unit up to three times: t.aa up to 118,000
     // operations); none: no Kirov to step aside from, nothing to fire at.
     let mut air = [0u16; crate::perception::MAX_EN];
-    let mut air_n = 0;
-    for (i, e) in world.enemy_units().iter().enumerate() {
-        if e.air {
-            air[air_n] = i as u16;
-            air_n += 1;
+    let grid = crate::grid_build::get(world);
+    let air = if let Some(g) = &grid {
+        &g.air_idx[..g.air_n]
+    } else {
+        let mut n = 0;
+        for (i, e) in world.enemy_units().iter().enumerate() {
+            if e.air {
+                air[n] = i as u16;
+                n += 1;
+            }
         }
-    }
-    let air = &air[..air_n];
+        &air[..n]
+    };
     for k in 0..st.n {
         if !crate::breaker::urgent(75_000) {
             return;

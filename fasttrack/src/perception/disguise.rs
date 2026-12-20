@@ -254,7 +254,19 @@ fn detectors(v: &mut Viewer, world: &WorldView) {
 
 /// Perception, per enemy unit: whether to leave it out of the view now.
 /// Our own objects must be read already (the detectors).
+#[inline(always)]
 pub fn hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool {
+    // Avoid setting up disguise tracking for a known ordinary type.
+    let at = (ty as usize).wrapping_mul(31) % TYPES;
+    // SAFETY: single-threaded module. Copy before any cache mutation.
+    let t = unsafe { TYPE_FLAGS[at] };
+    if t.ty == ty && t.flags & F_DISGUISER == 0 {
+        return false;
+    }
+    check_hidden(world, h, ty, cell, frame)
+}
+
+fn check_hidden(world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32) -> bool {
     if flags(ty).flags & F_DISGUISER == 0 {
         return false;
     }

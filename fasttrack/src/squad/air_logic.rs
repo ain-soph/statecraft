@@ -119,22 +119,34 @@ pub fn lost_on(fire: i32) -> i64 {
 /// The anti-air fire that reaches each tile, and the threats themselves.
 #[derive(Clone, Copy)]
 pub struct AirMap {
-    spatial: crate::spatial::Buckets<MAX_THREATS>,
-    max_reach: i64,
     handles: [u8; 256],
     pub fire: [i32; NT],
     pub open: [bool; NT],
     pub threats: [Threat; MAX_THREATS],
+    pub(super) index: crate::shared_grid::MapIndex,
     pub n: usize,
 }
 
 impl AirMap {
-    pub const EMPTY: Self = Self { spatial: crate::spatial::Buckets::EMPTY, max_reach: 0, handles: [0; 256], fire: [0; NT], open: [false; NT], threats: [THREAT_EMPTY; MAX_THREATS], n: 0 };
+    pub const EMPTY: Self = Self { handles: [0; 256], fire: [0; NT], open: [false; NT], threats: [THREAT_EMPTY; MAX_THREATS], index: crate::shared_grid::MapIndex::EMPTY, n: 0 };
+
+    pub fn clear_fire(&mut self) {
+        self.fire.fill(0);
+        self.clear_threats();
+    }
+
+    /// The receiver owns its open tiles and its publication time.
+    pub fn copy_fire(&mut self, source: &Self) {
+        self.fire = source.fire;
+        self.n = source.n;
+        self.threats[..self.n].copy_from_slice(&source.threats[..self.n]);
+        self.index = source.index;
+        self.handles = source.handles;
+    }
 
     /// Clears the map and opens the tiles whose middle `bounds` holds.
     pub fn reset(&mut self, bounds: &Bounds) {
-        self.fire.fill(0);
-        self.clear_threats();
+        self.clear_fire();
         // Intersect x, x+y and x-y intervals once per row.
         self.open.fill(false);
         for row in 0..TW {
@@ -151,8 +163,7 @@ impl AirMap {
     pub fn clear_threats(&mut self) {
         self.n = 0;
         self.handles.fill(0);
-        self.spatial.clear();
-        self.max_reach = 0;
+        self.index = crate::shared_grid::MapIndex::EMPTY;
     }
 
     pub fn threat_index(&self, handle: i64) -> Option<usize> {
@@ -176,8 +187,7 @@ impl AirMap {
                 slot = (slot + 1) & 255;
             }
             self.handles[slot] = (self.n + 1) as u8;
-            self.spatial.insert(self.n, i64::from(t.x), i64::from(t.y));
-            self.max_reach = self.max_reach.max(i64::from(t.reach).abs());
+            self.index.add(self.n, t.x.into(), t.y.into(), t.reach.into());
             self.threats[self.n] = t;
             self.n += 1;
         }
@@ -209,7 +219,8 @@ impl AirMap {
     /// (`usize::MAX`: none).
     pub fn cover(&self, x: i64, y: i64, skip: usize, margin: i32) -> i64 {
         let mut sum = 0;
-        for (i, t) in self.threats[..self.n].iter().enumerate() {
+        for i in self.index.near(x, y, self.index.reach + i64::from(margin).abs()) {
+            let t = &self.threats[i];
             let r = i64::from(t.reach + margin);
             if i != skip && d2((i64::from(t.x), i64::from(t.y)), (x, y)) <= r * r {
                 sum += i64::from(t.rate);
@@ -239,7 +250,7 @@ pub fn isolated(map: &AirMap, me: usize, cells: i64, most: i32) -> bool {
     let t = map.threats[me];
     let at = (i64::from(t.x), i64::from(t.y));
     let mut near = 0;
-    for i in map.spatial.near(at.0, at.1, cells.abs().max(map.max_reach)) {
+    for i in map.index.near(at.0, at.1, map.index.reach.max(cells.abs())) {
         let o = &map.threats[i];
         if i == me {
             continue;
@@ -1425,5 +1436,38 @@ fn row_intersections_match_tile_test() {
             let (x, y) = centre(t);
             assert_eq!(map.open[t], b.contains(x, y));
         }
+    }
+}
+
+#[test]
+fn cached_fire_keeps_history_open_tiles_and_global_cap() {
+    let mut map = AirMap::EMPTY;
+    let mut historical = AirMap::EMPTY;
+    historical.open[17] = true;
+    for i in 0..MAX_THREATS + 3 {
+        let (x, y) = if i >= MAX_THREATS { (4, 4) } else { ((i * 13 % 371) as i32, (i * 51 % 350) as i32) };
+        map.add(Threat { x, y, reach: 1 + (i % 15) as i32,
+            rate: if i >= MAX_THREATS { i32::MAX } else { 71 + i as i32 },
+            handle: i as i64 + 1, unit: i < 110 });
+    }
+    historical.copy_fire(&map);
+    assert!(historical.open[17]);
+    assert!(!map.open[17]);
+    assert_eq!(historical.fire, map.fire);
+    assert_eq!(historical.fire[0], i32::MAX);
+    assert_eq!(historical.n, MAX_THREATS);
+    map.clear_fire();
+    assert_eq!(map.cover(4, 4, usize::MAX, 100), 0);
+    for (i, t) in historical.threats.iter().enumerate() {
+        let (x, y) = (i64::from(t.x), i64::from(t.y));
+        let dist = |o: &Threat| d2((x, y), (o.x.into(), o.y.into()));
+        let others = || historical.threats.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o);
+        for margin in [-2, 0, 7] {
+            let sum = others().filter(|o| dist(o) <= i64::from(o.reach + margin).pow(2)).map(|o| i64::from(o.rate)).sum();
+            assert_eq!(historical.cover(x, y, i, margin), sum);
+        }
+        let alone = !others().any(|o| dist(o) <= i64::from(o.reach).pow(2))
+            && others().filter(|o| o.unit && dist(o) <= 144).count() <= 1;
+        assert_eq!(isolated(&historical, i, 12, 1), alone);
     }
 }

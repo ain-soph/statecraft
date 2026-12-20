@@ -24,6 +24,7 @@ pub struct Danger {
     /// tank, range 10, never got a line within range of a Prism tower, 8).
     pub defs: [(i64, i64, i64, i64); MAX_DEFS],
     pub defs_n: usize,
+    pub def_index: crate::shared_grid::MapIndex,
     /// p0/sc-port W1c: the most any block can hold: the sum of the values
     /// stamped since `clear` per map (fixed, mobile). While it stays within
     /// `i32`, adding cannot saturate, so a plain add is the saturating one.
@@ -104,6 +105,7 @@ impl Danger {
         mobile: [0; DW * DW],
         defs: [(0, 0, 0, 0); MAX_DEFS],
         defs_n: 0,
+        def_index: crate::shared_grid::MapIndex::EMPTY,
         bound: [0; 2],
     };
 
@@ -111,6 +113,7 @@ impl Danger {
         self.fixed.fill(0);
         self.mobile.fill(0);
         self.defs_n = 0;
+        self.def_index = crate::shared_grid::MapIndex::EMPTY;
         self.bound = [0; 2];
     }
 
@@ -118,6 +121,7 @@ impl Danger {
     /// and kept in the exact list.
     pub fn add_defense(&mut self, x: i64, y: i64, reach: i64, value: i64) -> i64 {
         if self.defs_n < MAX_DEFS {
+            self.def_index.add(self.defs_n, x, y, reach);
             self.defs[self.defs_n] = (x, y, reach, value);
             self.defs_n += 1;
         }
@@ -127,8 +131,8 @@ impl Danger {
     /// The value of the defenses whose reach plus `margin` covers `(x, y)`
     /// (exact distances).
     pub fn covered(&self, x: i64, y: i64, margin: i64) -> i64 {
-        self.defs[..self.defs_n]
-            .iter()
+        self.def_index.near(x, y, self.def_index.reach + margin.abs())
+            .map(|i| &self.defs[i])
             .filter(|d| {
                 let r = d.2 + margin;
                 d2((x, y), (d.0, d.1)) <= r * r
@@ -1222,4 +1226,24 @@ mod tests {
         assert_eq!(intercept(&[(10, 10)], &[(30, 30), (14, 12)], 8), Some(1));
         assert_eq!(intercept(&[(10, 10)], &[(30, 30)], 8), None);
     }
+}
+
+#[test]
+fn indexed_cover_matches_first_128_and_stamps_beyond_cap() {
+    let mut d = Danger::EMPTY;
+    for i in 0..MAX_DEFS {
+        d.add_defense((i * 53 % 377) as i64, (i * 11 % 365) as i64, 3 + i as i64 % 11, 31 + i as i64);
+    }
+    let before = d.fixed[0];
+    d.add_defense(1, 1, 4, 31);
+    d.add_defense(1, 1, 4, 31);
+    assert_eq!(d.fixed[0], before + 2);
+    for &(x, y, _, _) in &d.defs {
+        for margin in [-1, 0, 2] {
+            let expected = d.defs.iter().filter(|t| d2((x, y), (t.0, t.1)) <= (t.2 + margin).pow(2)).map(|t| t.3).sum();
+            assert_eq!(d.covered(x, y, margin), expected);
+        }
+    }
+    d.clear();
+    assert_eq!(d.covered(1, 1, 20), 0);
 }

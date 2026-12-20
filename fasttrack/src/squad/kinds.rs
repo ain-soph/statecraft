@@ -162,3 +162,21 @@ pub fn home_fit(ty: i64, air: bool, zone: i32, home_zone: i32) -> bool {
 pub fn type_named(name: &str) -> i64 {
     TypeRef::techno_type(name).map_or(0, |t| t.0)
 }
+
+/// Read-ahead must not consume the first charged kind() miss. Keep a
+/// separate range-only cache, ending the page after a rules lookup.
+pub fn preview_range(ty: i64) -> (i32, bool) {
+    static mut RANGES: [(i64, i32); CACHE] = [(0, 0); CACHE];
+    if ty == 0 { return (0, false); }
+    // SAFETY: single-threaded, no callback during a lookup.
+    let slot = unsafe { &mut RANGES[(ty as usize).wrapping_mul(31) % CACHE] };
+    if slot.0 == ty { return (slot.1, false); }
+    let cache = unsafe { &*(&raw const KINDS) };
+    let at = (ty as usize).wrapping_mul(2654435761) % CACHE;
+    if cache[at].ty == ty {
+        *slot = (ty, cache[at].range10);
+        return (slot.1, false);
+    }
+    *slot = (ty, read(ty).range10);
+    (slot.1, true)
+}

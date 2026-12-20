@@ -82,6 +82,7 @@ struct Log {
     pc: [i32; 8],
     ctx_once: bool,
     econ_next: i32,
+    retry_econ: bool,
     water_at: i32,
     water: (bool, bool),
     side: (i64, i64),
@@ -112,6 +113,7 @@ impl Log {
         pc: [0; 8],
         ctx_once: false,
         econ_next: 0,
+        retry_econ: false,
         water_at: 0,
         water: (false, false),
         side: (0, 0),
@@ -436,9 +438,16 @@ fn ore_near(cell: i64, r: i64) -> i64 {
 /// (`th` the last strategy think's); part 5 (every `WATER_EVERY`) the water
 /// and the superweapon type.
 fn econ_step(prod: &mut Prod, world: &WorldView, s: usize, frame: i32) {
+    log(s).retry_econ = false;
     let part = log(s).econ_part;
     if part == 0 {
         if frame < log(s).econ_next {
+            return;
+        }
+        // A resumed placement can already have used 240k. Leave part 0
+        // due for the next log slot if the home and claim scans cannot fit.
+        if !crate::breaker::admit(250_000) {
+            log(s).retry_econ = true;
             return;
         }
         log(s).econ_next = frame + ECON_EVERY;
@@ -454,9 +463,24 @@ fn econ_step(prod: &mut Prod, world: &WorldView, s: usize, frame: i32) {
         log(s).econ_part = if log(s).water_at == 0 || frame - log(s).water_at >= WATER_EVERY { 5 } else { 0 };
         econ_write(prod, world, s, frame);
     } else {
+        // The water probe alone took 193k on XMP22S8. Keep the last
+        // published answer until this whole probe can run in one slot.
+        if !crate::breaker::admit(340_000) {
+            log(s).retry_econ = true;
+            return;
+        }
         log(s).econ_part = 0;
         log(s).water = water(world);
         log(s).water_at = frame.max(1);
+    }
+}
+
+/// Placement can consume every phase 22 for many consecutive cycles.
+/// Retry only a rejected part, after the phase 28 expansion work, while
+/// this cycle's perception snapshot is still current.
+pub fn retry_econ(prod: &mut Prod, world: &WorldView, s: usize, frame: i32) {
+    if log(s).retry_econ {
+        econ_step(prod, world, s, frame);
     }
 }
 

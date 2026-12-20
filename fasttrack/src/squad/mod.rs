@@ -304,6 +304,12 @@ fn update_fixed(d: &mut Danger, world: &WorldView) -> Option<i64> {
     }
     d.defs_n = n.min(logic::MAX_DEFS);
     d.defs[..d.defs_n].copy_from_slice(&sites[..d.defs_n]);
+    // Publish the same ordered sites for cached and newly stamped defenses.
+    d.def_index = crate::shared_grid::MapIndex::EMPTY;
+    d.def_index.linear = crate::grid_build::get(world).is_none();
+    for (i, &(x, y, reach, _)) in sites[..d.defs_n].iter().enumerate() {
+        d.def_index.add(i, x, y, reach);
+    }
     cache.old[..n].copy_from_slice(&sites[..n]);
     cache.count[..n].copy_from_slice(&counts[..n]);
     cache.n = n;
@@ -319,7 +325,8 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
     let mut len = 0;
     let p = sp();
     let mut touched = 0;
-    for u in &world.enemy_units()[from..to] {
+    let grid = crate::grid_build::get(world);
+    for (j, u) in world.enemy_units()[from..to].iter().enumerate() {
         if !crate::breaker::admit(40_000) {
             return None;
         }
@@ -328,7 +335,7 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
         }
         let k = kinds::kind(u.ty);
         let margin = if u.air { p.sq_air_margin } else { p.sq_move_margin };
-        let reach = k.reach(5) + i64::from(margin);
+        let reach = grid.as_ref().map_or_else(|| k.reach(5), |g| i64::from(g.en.reach5[from + j])) + i64::from(margin);
         let slot = ((cx(u.cell) / logic::DB * 37 + cy(u.cell) / logic::DB) & 511) as usize;
         let weight = logic::weight(i64::from(u.value));
         if slots[slot] != 0 {
@@ -355,10 +362,17 @@ fn stamp_enemies(d: &mut Danger, world: &WorldView, from: usize, to: usize, last
     if !last {
         return Some(touched);
     }
-
-    for b in world.enemy_buildings() {
+    d.def_index.linear = grid.is_none();
+    for (j, b) in world.enemy_buildings().iter().enumerate() {
         if !crate::breaker::admit(40_000) {
             return None;
+        }
+        if let Some(g) = &grid {
+            kinds::kind(b.ty);
+            if g.def_rank[j] != 0 {
+                touched += d.add_defense(g.bld.x[j].into(), g.bld.y[j].into(), i64::from(g.bld.reach6[j]) + 1, g.bld.value[j]);
+            }
+            continue;
         }
         let ground = type_info(b.ty).hits & HIT_GROUND != 0;
         let Some(reach) = logic::ground_reach(b.defense, ground, kinds::kind(b.ty).reach(6)) else {
@@ -434,6 +448,7 @@ pub fn danger(world: &WorldView, s: usize, frame: i32) -> &'static Danger {
         d.mobile.copy_from_slice(&pre.map.mobile);
         d.defs = pre.map.defs;
         d.defs_n = pre.map.defs_n;
+        d.def_index = pre.map.def_index;
         d.bound = pre.map.bound;
         charge(danger_charge(world, pre.touched));
         return d;

@@ -525,6 +525,8 @@ params! {
     /// The `Fam` index whose "go" candidates are infeasible in every such
     /// decision (the tactic switched off); -1 off.
     scn_block: -1,
+    /// Set to zero to keep linear spatial queries.
+    shared_grid: 1,
 }
 
 static mut PARAMS: Params = DEFAULTS;
@@ -564,7 +566,7 @@ pub fn load() -> i64 {
 /// data-collection run can set them per game in a copy of the map. A bot
 /// reads nothing else of the rules (lib.rs `start`); retail and ladder
 /// maps have no such section.
-pub const BOT_KEYS: [&str; 6] = ["model_mode", "explore_eps", "explore_tau_pct", "explore_profile", "scn_force", "scn_block"];
+pub const BOT_KEYS: [&str; 7] = ["shared_grid", "model_mode", "explore_eps", "explore_tau_pct", "explore_profile", "scn_force", "scn_block"];
 
 /// Reads `BOT_KEYS` from `[StateCraftBot]`. Returns how many it changed.
 pub fn load_bot() -> i64 {

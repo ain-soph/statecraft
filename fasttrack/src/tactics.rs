@@ -822,10 +822,11 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
     let mut cc = [Cand { handle: 0, left: 0, pending: 0, armed: false, controlled: false }; 48];
     let mut n = 0;
     let mut armed = false;
-    for (k, e) in world.enemy_units().iter().enumerate() {
+    for k in crate::grid_build::nearby(world, cx(at), cy(at), reach) {
         if n == cand.len() {
             break;
         }
+        let e = &world.en[k];
         if !e.cloaked && dist2(e.cell, at) <= reach * reach && !exec.bad_target(e.handle, frame) {
             if e.hp <= 0 {
                 counters().dead_skipped += 1;
@@ -959,7 +960,7 @@ pub fn retreat(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Ex
     let near = i64::from(p().fight_radius);
     let pressed = !home
         && sq.ratio >= i64::from(p().rout_pct)
-        && world.enemy_units().iter().any(|e| e.armed && !e.cloaked && dist2(e.cell, sq.centroid) <= near * near);
+        && crate::grid_build::nearby(world, cx(sq.centroid), cy(sq.centroid), near).map(|i| &world.en[i]).any(|e| e.armed && !e.cloaked && dist2(e.cell, sq.centroid) <= near * near);
     if !pressed {
         move_all(world, members, exec, sq.rally, false, frame);
         return home;
@@ -977,7 +978,8 @@ pub fn retreat(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Ex
         let Some(u) = live(world, i) else { continue };
         if !u.air && (n as i32 % 2) == phase && u.hits != 0 {
             let mut best = (f2 + 1, 0i64);
-            for e in world.enemy_units() {
+            for j in crate::grid_build::nearby(world, cx(u.cell), cy(u.cell), i64::from(p().focus_radius)) {
+                let e = &world.en[j];
                 let d = dist2(e.cell, u.cell);
                 if e.armed && !e.cloaked && d < best.0 && can_hit(u.hits, e.air) {
                     best = (d, e.handle);

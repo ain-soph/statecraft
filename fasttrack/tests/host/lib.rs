@@ -40,3 +40,5 @@ mod commit;
 
 #[path = "../../src/spatial.rs"]
 pub mod spatial;
+#[path = "../../src/shared_grid.rs"]
+pub mod shared_grid;
