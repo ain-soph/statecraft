@@ -33,3 +33,9 @@
 | 新路径 | 参考 | 说明 |
 | --- | --- | --- |
 | `scripts/check-wasm.py` | vera20k `bbc59d12b3`:`crates/wasm-ext/src/module.rs`（`check`、`SimModuleOn::load`）、`crates/wasm-ext/abi/src/lib.rs`（`IMPORTS`、`Export`）、`src/sim/ext_modules/rules.rs`（`add_bot`）、RFC 0001 §3、§6j、§15.4 | 新写的 Python 检查，只抄了导入函数名表和限额数字 |
+
+## Fasttrack · statecraft-draft ft/main ce50636
+
+| 新路径 | 来源 | 改动 |
+| --- | --- | --- |
+| `fasttrack/Cargo.lock` | statecraft-draft `ce50636`:`Cargo.lock` | 原样 |
