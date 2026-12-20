@@ -97,3 +97,4 @@
 | `fasttrack/src/squad/air_logic.rs` | statecraft-draft `ce50636`:`src/squad/air_logic.rs` | 原样 |
 | `fasttrack/src/squad/crew.rs` | statecraft-draft `ce50636`:`src/squad/crew.rs` | 原样 |
 | `fasttrack/src/squad/crew_events.rs` | statecraft-draft `ce50636`:`src/squad/crew_events.rs` | 原样 |
+| `fasttrack/src/squad/kinds.rs` | statecraft-draft `ce50636`:`src/squad/kinds.rs` | 原样 |
