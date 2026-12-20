@@ -37,6 +37,8 @@ pub use prod_log::retry_econ;
 pub mod spend;
 // M2 S0 item 4: the decision's SDK-free part (host-tested).
 mod prod_logic;
+mod slot;
+mod reserves;
 use prod_logic::{QCANDS, SAVE};
 
 use crate::botlog::{Act, Fam};
@@ -842,7 +844,7 @@ pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
 
 pub struct Prod {
     placements: [Placement; 2],
-    purchases: [(i64, i64); 6],
+    purchases: [(i64, i64, i64); 6],
     purchase_next: crate::commit::Cursor,
     purchase_frame: i32,
     tech_count: i32,
@@ -866,6 +868,9 @@ pub struct Prod {
     next_types: i32,
     /// Per factory kind: type, progress, ready, queued.
     fq: [[i64; 4]; KINDS],
+    cancel_after: [i32; KINDS],
+    heads: [slot::Head; KINDS],
+    cheap: [i64; 2],
     ready_seen: [bool; KINDS],
     place_fails: [i32; 2],
     last_place: u8,
@@ -1107,10 +1112,13 @@ impl Prod {
         hold: [0; 2],
         next_types: 0,
         fq: [[0; 4]; KINDS],
+        cancel_after: [0; KINDS],
+        heads: [slot::Head::EMPTY; KINDS],
+        cheap: [0; 2],
         ready_seen: [false; KINDS],
         place_fails: [0; 2],
         placements: [Placement::EMPTY; 2],
-        purchases: [(0, 0); 6],
+        purchases: [(0, 0, 0); 6],
         purchase_next: crate::commit::Cursor { next: 6 },
         purchase_frame: 0,
         tech_count: 0,
@@ -1324,6 +1332,7 @@ const FACTORY_PROPS: [[Prop; 4]; KINDS] = [
 /// defenses: the strongest, by cost; other roles: the cheapest), and the
 /// unit candidates.
 fn refresh_types(prod: &mut Prod, me: House, world: &WorldView) {
+    prod.cheap = [0; 2];
     prod.role_ty = [0; B_ROLES];
     prod.role_cost = [0; B_ROLES];
     prod.role_power = [0; B_ROLES];
@@ -1367,6 +1376,12 @@ fn refresh_types(prod: &mut Prod, me: House, world: &WorldView) {
                 // is not wanted again.
                 if c.role == B_SUPER && super_owned(prod, world, raw) {
                     continue;
+                }
+                if matches!((c.kind, c.role), (K_BUILDING, B_POWER) | (K_DEFENSE, B_DEFENSE)) {
+                    let old = prod.cheap[c.kind as usize];
+                    if old == 0 || c.cost < class(old).cost {
+                        prod.cheap[c.kind as usize] = raw;
+                    }
                 }
                 let old = prod.role_ty[r];
                 let better = old == 0
@@ -2031,6 +2046,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         prod.next_types = frame + 150;
     }
     read_factories(prod, me);
+    for (h, f) in prod.heads.iter_mut().zip(&prod.fq) {
+        h.observe(f[0]);
+    }
     // ft/cap2 item 3: a yard repair the money will not pay holds the rest.
     spend::step(prod, me, s, frame);
     prof!("pt.read");
@@ -2046,6 +2064,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         }
     }
     for kind in [K_BUILDING, K_DEFENSE] {
+        if prod.heads[kind as usize].reserve { continue; }
         if prod.fq[kind as usize][2] != 0 && prod.hold[kind as usize] != 0 && prod.fq[kind as usize][0] == prod.hold[kind as usize] {
             // ft/i-special: held for a forward placement.
             continue;
@@ -2084,7 +2103,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     }
     for kind in [K_BUILDING, K_DEFENSE] {
         let ty = prod.fq[kind as usize][0];
-        if ty != 0 {
+        if ty != 0 && !prod.heads[kind as usize].reserve {
             have[class(ty).role as usize] += 1;
         }
     }
@@ -2429,6 +2448,8 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     // coils are key defenses: wanted from `defense_frame` whatever the
     // enemy army's size, also in the opening, toward the main enemy
     // (`place`: B_DEFENSE faces the nearest enemy base).
+    let attacked = p.ready_slot != 0 && strat.threat > 0 && strat.threat_eta == 0;
+    let emergency = attacked && defense_value == 0;
     let key_coil = frame >= p.defense_frame && can[B_DEFENSE as usize] && {
         let tesla = tesla_ty();
         tesla != 0
@@ -2440,7 +2461,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     let static_aa = static_aa && !aa_full;
     let def_role = if static_aa && can[B_AA_DEFENSE as usize] {
         B_AA_DEFENSE
-    } else if (frame >= p.defense_frame && defense_value < def_want || key_coil) && can[B_DEFENSE as usize] {
+    } else if (frame >= p.defense_frame && defense_value < def_want || emergency || key_coil) && can[B_DEFENSE as usize] {
         B_DEFENSE
     } else {
         B_NONE
@@ -2471,14 +2492,13 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     // before; M2 S0 item 4: `queues` lists each queue's candidates around
     // it and `prod_logic` decides (its module doc).
     let attack = strat.money_attack_pct;
-    let threatened = strat.level >= strategy::THREATENED;
+    let threatened = strat.level >= strategy::THREATENED || attacked;
     let mut bids = [Bid::default(); 6];
     let mut what = [(0u8, 0i64); 6]; // (factory kind, type)
     let mut rq = RuleQ::EMPTY;
     let fq = prod.fq;
     let idle = |k: u8| fq[k as usize][3] == 0 && fq[k as usize][2] == 0 && fq[k as usize][0] == 0;
-    // Unit factories keep one waiting behind the one in production (no
-    // idle gap between units).
+    // Queued includes the current object in the engine factory view.
     let free = |k: u8| fq[k as usize][3] == 0 && fq[k as usize][2] == 0;
     rq.open = [
         idle(K_BUILDING) && yards > 0,
@@ -2491,6 +2511,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     // ft/j-place J-06: not while the shore creep has the factory (the
     // rule's building and every building role off; the reactor a crew
     // waits for stays, as in the rule).
+    // Compute demand behind a reserve, but leave rq.open physical.
+    let heads = prod.heads;
+    let idle = |k: u8| idle(k) || heads[k as usize].reserve;
     let shore = crate::base::shore::wants_factory(world.me);
     if want != B_NONE && idle(K_BUILDING) && have[B_POWER as usize] + yards > 0 && yards > 0 && !shore {
         let cost = i64::from(prod.role_cost[want as usize]);
@@ -2728,7 +2751,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
             threatened,
             opening,
             key_coil,
-            def_wanted: frame >= p.defense_frame && defense_value < def_want,
+            def_wanted: emergency || frame >= p.defense_frame && defense_value < def_want,
             static_aa,
             aa_full,
             tower_cap,
@@ -2784,9 +2807,11 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     );
     prod.purchase_frame = frame;
     prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
-    prod.purchases.fill((0, 0));
+    prod.purchases.fill((0, 0, 0));
     prod.purchase_next = crate::commit::Cursor::EMPTY;
+    let cancel = reserves::manage(prod, world, me, s, frame, &qs, bud, threatened, what, pick_held, rq.open, shore, mix.air_reach, raid_reach);
     for (q, queue) in qs.iter().enumerate() {
+        if cancel == Some(q) { continue; }
         let Some(c) = queue.bought() else { continue };
         let (ty, cost) = (c.ty, c.cost);
         if ty == prod.mcv_ty
@@ -2798,7 +2823,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
                 prod.next_site = prod.expand_site;
             }
         }
-        prod.purchases[q] = (ty, cost);
+        prod.purchases[q] = (ty, cost, c.dec);
     }
     drain(prod, world, me, s);
 
@@ -3885,13 +3910,16 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
     while prod.purchase_next.next < 6 {
         if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
         let q = prod.purchase_next.next - 1;
-        let (ty, cost) = prod.purchases[q];
+        let (ty, cost, priority) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
         let submitted = order(me, &Order::queue_production(TypeRef(ty)));
         #[cfg(not(feature = "play"))]
         prod_log::submitted(s, q, submitted);
         if submitted {
+            if prod.fq[kind as usize][0] == 0 {
+                prod.heads[kind as usize] = slot::Head { ty, priority, reserve: false };
+            }
             prod.spent += cost;
             crate::econ_e::note(&mut prod.e, kind, class(ty).role, ty == prod.harv_ty || ty == prod.mcv_ty, prod.tech_count, cost);
             match kind {

@@ -46,3 +46,5 @@ pub mod shared_grid;
 #[cfg(not(feature = "play"))]
 #[path = "../../src/loss_join.rs"]
 pub mod loss_join;
+#[path = "../../src/production/slot.rs"]
+pub mod slot;
