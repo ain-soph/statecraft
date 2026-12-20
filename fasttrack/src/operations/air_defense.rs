@@ -1117,7 +1117,7 @@ fn intercept(s: usize, st: &mut State, world: &WorldView, frame: i32) {
         let margin = rate * 100 / need.max(1) - 100;
         if rate * 100 < need * INTERCEPT_FIRE_PCT {
             st.icpt_weak += 1;
-            d1(s, st, frame, g, 0, false, Some(crate::botlog::Reject::Res), i64::from(n), value, 0, 0, 0, margin);
+            d1(s, st, world, frame, g, 0, false, Some(crate::botlog::Reject::Res), i64::from(n), value, 0, 0, 0, margin);
             if st.weak_lead != g.lead {
                 st.weak_lead = g.lead;
                 Line::new().text("SC aa icpt weak f=").num(i64::from(frame)).kv("lead", g.lead).kv("rate", rate).kv("need", need).log();
@@ -1170,7 +1170,7 @@ fn intercept(s: usize, st: &mut State, world: &WorldView, frame: i32) {
             } else {
                 crate::botlog::Reject::Low
             };
-            d1(s, st, frame, g, g.target, false, Some(rej), i64::from(n), value, 0, 0, worst, margin);
+            d1(s, st, world, frame, g, g.target, false, Some(rej), i64::from(n), value, 0, 0, worst, margin);
             if blocked {
                 st.icpt_danger += 1;
             } else if late {
@@ -1205,7 +1205,7 @@ fn intercept(s: usize, st: &mut State, world: &WorldView, frame: i32) {
             sent += 1;
         }
         st.icpt = Icpt { lead: g.lead, point: chosen.0, start: frame, contact: 0, contact_out: 0, n: sent };
-        d1(s, st, frame, g, chosen.0, true, None, i64::from(n), value, chosen.2, chosen.3, worst, margin);
+        d1(s, st, world, frame, g, chosen.0, true, None, i64::from(n), value, chosen.2, chosen.3, worst, margin);
         st.icpt_go += 1;
         Line::new()
             .text("SC aa icpt go f=")
@@ -1233,12 +1233,13 @@ fn intercept(s: usize, st: &mut State, world: &WorldView, frame: i32) {
 /// The decision log (D1 `tk`/`cd`/`cx`, inbox 19: the model learns the
 /// choice): once per group and outcome, again after 300 frames.
 #[allow(clippy::too_many_arguments)]
-fn d1(s: usize, st: &mut State, frame: i32, g: Group, point: i64, go: bool, rej: Option<crate::botlog::Reject>, n: i64, val: i64, our_eta: i64, en_eta: i64, danger: i64, margin: i64) {
+fn d1(s: usize, st: &mut State, world: &WorldView, frame: i32, g: Group, point: i64, go: bool, rej: Option<crate::botlog::Reject>, n: i64, val: i64, our_eta: i64, en_eta: i64, danger: i64, margin: i64) {
     let key = (g.lead, rej.map_or(0u8, |r| r as u8 + 1) + u8::from(go) * 100);
     if st.d1_last.0 == key && frame - st.d1_last.1 < 300 {
         return;
     }
     st.d1_last = (key, frame);
+    icpt_features(st, world, frame, g, if point != 0 { point } else { g.target }, go, val);
     crate::engage_log::aa_icpt(s, frame, point, go, rej, n, val, our_eta, en_eta, danger, g.value, margin);
 }
 
@@ -1526,7 +1527,7 @@ pub fn asks(s: usize, prod: &mut Prod, world: &WorldView, frame: i32) {
         }
     }
     let lack = (st.need - st.have_fixed - st.have - st.ship_counted).max(0);
-    d1_amount(s, st, prod, frame, lack);
+    d1_amount(s, st, prod, world, frame, lack);
     let escort_have = st.m[..st.n].iter().filter(|m| m.role == R_ESCORT).count() as i64;
     let escort_lack = (st.escort_want - escort_have).max(0);
     if lack == 0 && escort_lack == 0 {
@@ -1571,7 +1572,7 @@ pub fn asks(s: usize, prod: &mut Prod, world: &WorldView, frame: i32) {
 /// coverage of the need, percent.
 const D1_EVERY: i32 = 900;
 
-fn d1_amount(s: usize, st: &mut State, prod: &Prod, frame: i32, lack: i64) {
+fn d1_amount(s: usize, st: &mut State, prod: &Prod, world: &WorldView, frame: i32, lack: i64) {
     if !(st.air_hp > 0 || st.ready) || frame - st.d1_amount_at < D1_EVERY {
         return;
     }
@@ -1584,7 +1585,7 @@ fn d1_amount(s: usize, st: &mut State, prod: &Prod, frame: i32, lack: i64) {
     let need = st.need.max(1);
     let raid = st.recent_raids(frame) > 0 || st.groups[..st.ng].iter().any(|g| g.target != 0);
     let pri = if raid { 60 } else if st.ready { 25 } else { 15 };
-    let mut c = [crate::engage_log::AaCand { go: false, sel: false, net: 0, n: 0, val: 0, bud: lack, pri, def: cover, en: st.air_hp }; 4];
+    let mut c = [crate::engage_log::AaCand { go: false, sel: false, net: 0, n: 0, val: 0, bud: lack, pri, def: cover, en: st.air_hp }; 6];
     for (i, pct) in [0i64, 100, INTERCEPT_FIRE_PCT, 200].into_iter().enumerate() {
         let want = (st.need * pct / 100 - cover).max(0);
         let n = (want + r - 1) / r;
@@ -1592,6 +1593,23 @@ fn d1_amount(s: usize, st: &mut State, prod: &Prod, frame: i32, lack: i64) {
         c[i].n = n;
         c[i].val = n * r;
         c[i].net = (cover + n * r) * 100 / need;
+    }
+    // cap4 item 5 (vera20k AirCover: mobile AA built 1:1 to the enemy's
+    // air value, 1:2 when money is short; Kirovs count as air): two more
+    // candidates by value, not fire; en = the enemy's air value there.
+    let air_val: i64 = st.groups[..st.ng].iter().map(|g| g.value).sum();
+    let own_val: i64 = st.m[..st.n].iter().filter_map(|m| world.own_units().iter().find(|u| u.handle == m.h)).map(|u| i64::from(u.value)).sum();
+    let cost = i64::from(type_info(ty(k)).cost).max(1);
+    charge(COST_STEP * (st.n * world.own_len) as i64 / 8);
+    for (i, div) in [(4usize, 1i64), (5, 2)] {
+        let want = (air_val / div - own_val).max(0);
+        let n = (want + cost - 1) / cost;
+        c[i].go = n > 0;
+        c[i].n = n;
+        c[i].val = n * r;
+        c[i].net = (cover + n * r) * 100 / need;
+        c[i].en = air_val;
+        c[i].bud = own_val;
     }
     // Chosen: the need (what `asks` asks for), else none.
     let pick = if lack > 0 { 1 } else { 0 };
@@ -1762,5 +1780,41 @@ pub fn status(s: usize, frame: i32) {
         .kv("err_straight", st.err_straight / st.err_n.max(1))
         .text(" dir=")
         .cell(st.dir)
+        .log();
+}
+
+/// cap4 item 5 (vera20k AirCover: intercept slow air only when safe: no
+/// enemy defense within 8 cells and the enemy ground force under half our
+/// home AA): those inputs beside our own danger test, per interception
+/// decision (`SC aa icpt feat`; the D1 think is `aa_icpt`). towers8 =
+/// enemy defenses within `COVER_TOWER_CELLS` of the point, ground12 =
+/// armed enemy ground value within `DANGER_CELLS`, home_aa = our home AA
+/// members' value, speed = the group's cells per 100 frames, kirovs.
+const COVER_TOWER_CELLS: i64 = 8;
+
+fn icpt_features(st: &State, world: &WorldView, frame: i32, g: Group, point: i64, go: bool, home_aa: i64) {
+    if cfg!(feature = "play") || point == 0 {
+        return;
+    }
+    let towers = world.enemy_buildings().iter().filter(|b| b.defense && dist2(b.cell, point) <= COVER_TOWER_CELLS * COVER_TOWER_CELLS).count() as i64;
+    let ground: i64 = world.enemy_units().iter().filter(|e| e.armed && !e.air && dist2(e.cell, point) <= DANGER_CELLS * DANGER_CELLS).map(|e| i64::from(e.value)).sum();
+    charge(COST_STEP * (world.en_len + world.en_bld_len) as i64);
+    let speed = (g.vx * g.vx + g.vy * g.vy).isqrt();
+    let safe = towers == 0 && ground * 2 < home_aa;
+    let _ = st;
+    Line::new()
+        .text("SC aa icpt feat f=")
+        .num(i64::from(frame))
+        .kv("lead", g.lead)
+        .kv("go", i64::from(go))
+        .text(" point=")
+        .cell(point)
+        .kv("towers8", towers)
+        .kv("ground12", ground)
+        .kv("home_aa", home_aa)
+        .kv("speed", speed)
+        .kv("kirovs", i64::from(g.kirovs))
+        .kv("air_val", g.value)
+        .kv("cover_safe", i64::from(safe))
         .log();
 }
