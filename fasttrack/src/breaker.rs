@@ -39,14 +39,16 @@ pub fn pressure(phase: i32, units: usize) -> i32 {
 /// A fresh muster can scan both forces and the entire squad before
 /// the first member gets another budget check. A latched one cannot.
 pub fn muster_budget(mustered: bool) -> i32 {
-    if mustered { 75_000 } else { 95_000 }
+    // Allow another 12k for the measured scan before the first recheck.
+    if mustered { 75_000 } else { 87_000 }
 }
 
 #[test]
 fn deferred_muster_reserves_the_forecast_only_until_latched() {
     assert!(!fits(262_165, muster_budget(false), 150_000));
     assert!(fits(262_165, muster_budget(true), 150_000));
-    assert!(fits(275_000, muster_budget(false), 150_000));
+    assert!(!fits(266_999, muster_budget(false), 150_000));
+    assert!(fits(267_000, muster_budget(false), 150_000));
 }
 
 /// Do not evaluate or advance a muster that cannot issue even the
