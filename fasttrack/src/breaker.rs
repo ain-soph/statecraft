@@ -52,8 +52,15 @@ pub struct MusterKey {
 }
 
 impl MusterKey {
+    const LAST: i32 = 4;
+
     pub fn current(self, now: Self, age: i32) -> bool {
-        self == now && (2..=4).contains(&age)
+        self == now && (2..=Self::LAST).contains(&age)
+    }
+
+    /// Only a denied, still-current forecast can reach this retry path.
+    pub fn retry(age: i32) -> bool {
+        (2..Self::LAST).contains(&age)
     }
 }
 
@@ -66,6 +73,26 @@ fn muster_resume_rejects_stale_and_replaced_objectives() {
     assert!(!k.current(MusterKey { view: 102, ..k }, 2));
     assert!(!k.current(MusterKey { since: 91, ..k }, 2));
     assert!(!k.current(MusterKey { goal: 44, ..k }, 2));
+}
+
+#[test]
+fn muster_resume_denial_retries_only_within_the_same_window() {
+    let k = MusterKey { view: 420, since: 400, goal: 43 };
+    for admitted in [2, 3, 4, 5] {
+        let mut slot = Some(k);
+        let mut consumed = None;
+        for age in 2..=4 {
+            let Some(job) = slot.take() else { break };
+            assert!(job.current(k, age));
+            if age >= admitted {
+                consumed = Some(age);
+            } else if MusterKey::retry(age) {
+                slot = Some(job);
+            }
+        }
+        assert!(slot.is_none());
+        assert_eq!(consumed, (admitted <= 4).then_some(admitted));
+    }
 }
 
 fn fits(left: i32, next: i32, pending: i32) -> bool {

@@ -204,8 +204,13 @@ pub fn resume(ops: &mut Ops, world: &WorldView, frame: i32) {
             continue;
         }
         if !crate::breaker::admit(100_000) {
-            // SAFETY: same single-seat slot, still in this invocation.
-            unsafe { PENDING[i] = Some(job); }
+            if crate::breaker::MusterKey::retry(frame - job.frame) {
+                // SAFETY: same single-seat slot, still in this invocation.
+                unsafe { PENDING[i] = Some(job); }
+            } else {
+                // Drain the other expired slots on the final retry frame.
+                continue;
+            }
             return;
         }
         muster_point(sq, world, &job.members[..job.len], job.frame);
