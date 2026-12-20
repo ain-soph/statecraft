@@ -190,15 +190,34 @@ impl Scan {
 }
 
 use crate::shared_grid::Changes;
-static mut OWN: [Changes; crate::MAX_SEATS] = [Changes([0; 8]); crate::MAX_SEATS];
+// track_own changes the front buffer between scans. Compare new rows
+// with the last publication, even if tracking ran during a prefetch.
+struct OwnJournal {
+    published: [OwnUnit; MAX_OWN],
+    dirty: Changes,
+    tracked: bool,
+}
+
+static mut OWN: [OwnJournal; crate::MAX_SEATS] = [const { OwnJournal {
+    published: WorldView::EMPTY.own,
+    dirty: Changes([0; 8]),
+    tracked: false,
+} }; crate::MAX_SEATS];
 
 // One thread. No borrow spans a sensor or assessment call.
-fn pending_own(seat: usize) -> &'static mut Changes {
+fn pending_own(seat: usize) -> &'static mut OwnJournal {
     unsafe { &mut (*(&raw mut OWN))[seat - 1] }
 }
 
 pub(crate) fn take_own(seat: usize) -> Changes {
-    core::mem::take(pending_own(seat))
+    let journal = pending_own(seat);
+    if journal.tracked {
+        // The assessment used live positions. Reconcile both now and
+        // after publication, which may roll those positions back.
+        journal.dirty = Changes([!0; 8]);
+        return journal.dirty;
+    }
+    core::mem::take(&mut journal.dirty)
 }
 
 static mut SCAN: Option<Scan> = None;
@@ -224,7 +243,10 @@ impl FullMap {
             scan.pax_n = 0;
         }
         if !prefetch && Self::read_enemy(back, back.frame, scan) && crate::breaker::urgent(45_000) {
-            pending_own(back.grid_seat).merge(scan.own);
+            let journal = pending_own(back.grid_seat);
+            journal.dirty.merge(scan.own);
+            journal.published[..back.own_len].copy_from_slice(&back.own[..back.own_len]);
+            journal.tracked = false;
             crate::grid_build::notify(scan.units, scan.buildings);
             *world = *back;
             *slot = None;
@@ -414,7 +436,7 @@ impl FullMap {
                             scan.harv[scan.harv_n] = handle;
                             scan.harv_n += 1;
                         }
-                        let old = world.own[world.own_len];
+                        let old = &pending_own(world.grid_seat).published[world.own_len];
                         world.own[world.own_len] = OwnUnit {
                             handle,
                             ty,
@@ -799,6 +821,7 @@ impl Sensor for FullMap {
         if n == 0 {
             return;
         }
+        pending_own(world.grid_seat).tracked = true;
         const PROPS: [i32; 5] = [Prop::Cell.0, Prop::HealthPercent.0, Prop::Mission.0, Prop::Moving.0, Prop::Transport.0];
         let page = page_buf();
         let rows = rows();
@@ -811,13 +834,9 @@ impl Sensor for FullMap {
             charge(COST_ROW_PROP * (len * 5) as i64);
             // A gone unit's values come back 0 (the call still fills every row).
             let _ = get_many(&page[..len], &PROPS, &mut rows[..len * 5]);
-            // One aligned notification word per page, even when every
-            // unit moves. A pending scan may undo this live update.
-            const { assert!(PAGE == 64) };
-            let mut changed = 0u64;
-            let units = &mut world.own[at..at + len];
-            for (i, (u, r)) in units.iter_mut().zip(rows[..len * 5].chunks_exact(5)).enumerate() {
-                let before = (u.cell, u.hp > 0);
+            for i in 0..len {
+                let u = &mut world.own[at + i];
+                let r = &rows[i * 5..i * 5 + 5];
                 if on_map_cell(r[0]) {
                     u.cell = r[0];
                     u.hp = r[1] as i32;
@@ -826,15 +845,6 @@ impl Sensor for FullMap {
                     u.carried = r[4] != 0;
                 } else {
                     u.hp = 0;
-                }
-                if before != (u.cell, u.hp > 0) {
-                    changed |= 1 << i;
-                }
-            }
-            if changed != 0 {
-                pending_own(world.grid_seat).0[at / PAGE] |= changed;
-                if let Some(scan) = unsafe { &mut *(&raw mut SCAN) } {
-                    scan.own.0[at / PAGE] |= changed;
                 }
             }
             at += len;
