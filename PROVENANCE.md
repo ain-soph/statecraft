@@ -99,3 +99,4 @@
 | `fasttrack/src/squad/crew_events.rs` | statecraft-draft `ce50636`:`src/squad/crew_events.rs` | 原样 |
 | `fasttrack/src/squad/kinds.rs` | statecraft-draft `ce50636`:`src/squad/kinds.rs` | 原样 |
 | `fasttrack/src/squad/logic.rs` | statecraft-draft `ce50636`:`src/squad/logic.rs` | 原样 |
+| `fasttrack/src/squad/march.rs` | statecraft-draft `ce50636`:`src/squad/march.rs` | 原样 |
