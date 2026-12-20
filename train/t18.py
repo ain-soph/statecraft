@@ -36,7 +36,7 @@ import package as P
 
 DEFAULT_SEED = 20261214
 DEFAULT_ROWS = 10000
-ROWS_OVERRIDE = {"w8a8_k200000": 1024}     # 200,000 input bytes a row: 10,000 rows would be 2 GB (see README)
+ROWS_OVERRIDE = {"w8a8_k200000": 4096}     # 200,000 input bytes a row: 4,096 rows = 819 MB (see README)
 RAW_HEAD_ROWS = 64                         # input / output rows kept raw in the repo golden dir
 RAW_PKG_MAX = 64 << 10                     # packages up to this size are kept raw in the repo golden dir
 RAW_ROW_MAX = 256                          # ... and their head input / output rows when an input row is this small
@@ -191,26 +191,87 @@ def build_w8a16_k4099(seed):
     return I.chain([linear_op(rng, K, C, 16, 16, "k4099", seg_len=256, w=w, bias=bias, M=M, n=n)], 16, K, 1 / 64)
 
 
+# ---------------------------------------------------------------------------------------------------------
+# SplitMix64 for w8a8_k200000: its package and inputs are too large to commit raw, so they come from a generator
+# simple enough to rewrite in another language (golden/t18-v1/README.md "K=200,000 生成器" is the normative spec).
+# Draw j (0-based) of a stream is a pure function of (state0, j): mix(state0 + (j + 1) * GAMMA mod 2^64).
+
+U64 = (1 << 64) - 1
+SM_GAMMA = 0x9E3779B97F4A7C15
+SM_MUL1 = 0xBF58476D1CE4E5B9
+SM_MUL2 = 0x94D049BB133111EB
+K200K = 200000
+K200K_TAG = "w8a8_k200000"                 # package stream; inputs use "input:" + K200K_TAG
+K200K_MN = [(32768, 33), (32768, 32), (32768, 32), (56195, 24)]   # (M, n) per channel, constants
+K200K_SMALL_MOD = 10                       # a random row is small iff its selector draw % 10 == 0
+K200K_SMALL_SPAN = 17                      # small values: (draw >> 32) % 17 - 8, i.e. [-8, 8]
+
+
+def sm_state0(seed: int, tag: str) -> int:
+    """seed XOR (the first 8 bytes of sha256(tag in UTF-8) read as a little-endian u64)."""
+    return (seed ^ int.from_bytes(hashlib.sha256(tag.encode()).digest()[:8], "little")) & U64
+
+
+def sm_mix(z: int) -> int:
+    z = ((z ^ (z >> 30)) * SM_MUL1) & U64
+    z = ((z ^ (z >> 27)) * SM_MUL2) & U64
+    return z ^ (z >> 31)
+
+
+def sm_draws_ref(state0: int, start: int, count: int) -> list[int]:
+    """Scalar reference: draws start .. start + count - 1."""
+    return [sm_mix((state0 + (j + 1) * SM_GAMMA) & U64) for j in range(start, start + count)]
+
+
+def sm_draws(state0: int, start: int, count: int) -> np.ndarray:
+    """Vectorised draws start .. start + count - 1 (uint64; numpy uint64 arithmetic wraps mod 2^64)."""
+    j = np.arange(start + 1, start + count + 1, dtype=np.uint64)
+    z = np.uint64(state0) + j * np.uint64(SM_GAMMA)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(SM_MUL1)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(SM_MUL2)
+    return z ^ (z >> np.uint64(31))
+
+
+def sm_i8(d: np.ndarray) -> np.ndarray:
+    """Uniform i8: the top 8 bits of the draw read as a two's-complement byte."""
+    return (d >> np.uint64(56)).astype(np.uint8).view(np.int8)
+
+
+def k200000_random_rows(seed: int, start: int, count: int) -> np.ndarray:
+    """Random input rows start .. start + count - 1 (counted after the boundary rows) as int8 [count, K]. Random row
+    r uses draws r*(K+1) .. r*(K+1)+K of the input stream: the first is the selector, then one draw per element."""
+    s0 = sm_state0(seed, "input:" + K200K_TAG)
+    out = np.empty((count, K200K), dtype=np.int8)
+    for i in range(count):
+        d = sm_draws(s0, (start + i) * (K200K + 1), K200K + 1)
+        if int(d[0]) % K200K_SMALL_MOD == 0:
+            out[i] = ((d[1:] >> np.uint64(32)) % np.uint64(K200K_SMALL_SPAN)).astype(np.int8) - 8
+        else:
+            out[i] = sm_i8(d[1:])
+    return out
+
+
 def build_w8a8_k200000(seed):
     """§5.1 long dot: W8A8 K=200,000, segments of 65,536 (3 + a 3,392-item tail). On the all -128 row channel 0 sums
     to 3,276,800,000 (> 2^31, wide requant) and channel 1 to exactly INT32_MIN; channel 2 alternates +127 / -127 by
-    segment (cancellation)."""
-    rng = _rng(seed, "w8a8_k200000")
-    K, C = 200000, 4
-    w = _w(rng, C, K)
+    segment (cancellation). Channel 3's weights and the biases of channels 2 and 3 come from the SplitMix64 package
+    stream (draws 0 .. K-1: weights, K and K+1: biases); every (M, n) is a constant (K200K_MN)."""
+    s0 = sm_state0(seed, K200K_TAG)
+    K, C = K200K, 4
+    w = np.empty((C, K), dtype=np.int64)
     w[0] = -128
     w[1] = 0
     w[1, :132104] = 127
     for i, (s, e) in enumerate(I.segments(K, 65536)):
         w[2, s:e] = 127 if i % 2 == 0 else -127
-    bias = rng.integers(-(1 << 20), 1 << 20, C)
-    bias[0], bias[1] = 0, -1024
+    w[3] = sm_i8(sm_draws(s0, 0, K))
+    b = sm_draws(s0, K, 2)
+    bias = np.array([0, -1024, int(b[0] >> np.uint64(43)) - (1 << 20), int(b[1] >> np.uint64(43)) - (1 << 20)],
+                    dtype=np.int64)
     assert -128 * 127 * 132104 - 1024 == I.INT32_MIN
-    M, n = _mn_vec(rng, C, _dot_scale(K, 8, 16))
-    M[0], n[0] = _mn(2.0 ** -18)
-    M[1], n[1] = _mn(2.0 ** -17)
-    M[2], n[2] = _mn(2.0 ** -17)
-    return I.chain([linear_op(rng, K, C, 8, 16, "k200000", seg_len=65536, w=w, bias=bias, M=M, n=n)], 8, K, 1 / 64)
+    M = np.array([m for m, _ in K200K_MN], dtype=np.int64)
+    n = np.array([k for _, k in K200K_MN], dtype=np.int64)
+    return I.chain([linear_op(None, K, C, 8, 16, "k200000", seg_len=65536, w=w, bias=bias, M=M, n=n)], 8, K, 1 / 64)
 
 
 EDGE_MN = [(32768, 16), (32769, 1), (65535, 62), (1, 62), (49152, 17), (65535, 15), (32768, 8), (32768, 7),
@@ -353,7 +414,8 @@ def first_linear(graph):
 
 
 def input_rows(graph: I.IntGraph, rows: int, seed: int, tag: str) -> np.ndarray:
-    """Boundary rows first (§5.1 "边界输入"), then random rows (90 % uniform over the full range, 10 % small)."""
+    """Boundary rows first (§5.1 "边界输入"), then random rows (90 % uniform over the full range, 10 % small).
+    w8a8_k200000's random rows come from SplitMix64 (k200000_random_rows), the others from numpy."""
     bits, K = graph.in_bits, graph.values[0].width
     lo, hi = I.in_lim(bits)
     edge = [np.zeros(K), np.full(K, lo), np.full(K, hi), np.full(K, -hi),
@@ -375,8 +437,10 @@ def input_rows(graph: I.IntGraph, rows: int, seed: int, tag: str) -> np.ndarray:
             for x0 in range(lo, hi + 1):
                 edge.append(np.array([x0, x1]))
     E = np.array(edge, dtype=np.int64)[:rows]
-    rng = _rng(seed, "input:" + tag)
     R = rows - len(E)
+    if tag == K200K_TAG:                                   # SplitMix64 rows (README "K=200,000 生成器")
+        return np.concatenate([E, k200000_random_rows(seed, 0, max(R, 0))]).astype(np.int64)
+    rng = _rng(seed, "input:" + tag)
     x = np.empty((max(R, 0), K), dtype=np.int64)
     if R > 0:
         x[:] = rng.integers(lo, hi, (R, K), endpoint=True)

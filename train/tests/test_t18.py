@@ -90,6 +90,49 @@ def test_long_dot_heads():
     assert wide[0, 0] == 3276800000 and wide[0, 1] == I.INT32_MIN
 
 
+def test_splitmix64_known_answers():
+    """Standard SplitMix64 (state 0: e220a8397b1dcdaf, 6e789e6aa1b965f4, 06c45d188009454f); vector = scalar."""
+    assert t18.sm_draws_ref(0, 0, 3) == [0xE220A8397B1DCDAF, 0x6E789E6AA1B965F4, 0x06C45D188009454F]
+    for tag in (t18.K200K_TAG, "input:" + t18.K200K_TAG):
+        s0 = t18.sm_state0(SEED, tag)
+        assert [int(v) for v in t18.sm_draws(s0, 0, 300)] == t18.sm_draws_ref(s0, 0, 300)
+        assert [int(v) for v in t18.sm_draws(s0, 10**9, 5)] == t18.sm_draws_ref(s0, 10**9, 5)
+    assert t18.sm_state0(SEED, t18.K200K_TAG) == 0x4D4F2A9F93BB3E3D             # README "K=200,000 生成器"
+    assert t18.sm_state0(SEED, "input:" + t18.K200K_TAG) == 0xBED9263DB1A89148
+
+
+def test_k200000_generator_matches_the_spec():
+    """The package and the whole input file of w8a8_k200000 follow the README generator (scalar SplitMix64 here)."""
+    g = t18.build_w8a8_k200000(SEED)
+    op = g.ops[0]
+    K = t18.K200K
+    s0 = t18.sm_state0(SEED, t18.K200K_TAG)
+    d = t18.sm_draws_ref(s0, 0, 1000) + t18.sm_draws_ref(s0, K - 5, 7)
+    assert op.w[3, :1000].tolist() == [(v >> 56) - 256 * (v >> 63) for v in d[:1000]]
+    assert op.w[3, K - 5:].tolist() == [(v >> 56) - 256 * (v >> 63) for v in d[1000:1005]]
+    assert op.bias.tolist() == [0, -1024, (d[1005] >> 43) - 2 ** 20, (d[1006] >> 43) - 2 ** 20]
+    assert list(zip(op.M.tolist(), op.n.tolist())) == t18.K200K_MN == [
+        t18._mn(2.0 ** -18), t18._mn(2.0 ** -17), t18._mn(2.0 ** -17), t18._mn(t18._dot_scale(K, 8, 16))]
+    # 19 boundary rows, then the SplitMix64 rows; row r uses draws r*(K+1) (selector) .. r*(K+1)+K
+    head = t18.input_rows(g, 21, SEED, t18.K200K_TAG)
+    assert np.array_equal(head[19:], t18.k200000_random_rows(SEED, 0, 2))
+    si = t18.sm_state0(SEED, "input:" + t18.K200K_TAG)
+    rows = META["packages"][t18.K200K_TAG]["rows"]
+    small = 0
+    for r in range(rows - 19):
+        sel = t18.sm_draws_ref(si, r * (K + 1), 1)[0]
+        if sel % 10 == 0:
+            small += 1
+            if small <= 2:                    # spot-check two small rows elementwise against the scalar draws
+                e = t18.sm_draws_ref(si, r * (K + 1) + 1, 50)
+                assert t18.k200000_random_rows(SEED, r, 1)[0, :50].tolist() == [(v >> 32) % 17 - 8 for v in e]
+    assert 0.07 * rows < small < 0.13 * rows
+    h = hashlib.sha256(head[:19].astype(np.int8).tobytes())
+    for r in range(0, rows - 19, 512):
+        h.update(t18.k200000_random_rows(SEED, r, min(512, rows - 19 - r)).tobytes())
+    assert h.hexdigest() == SUMS[f"{t18.K200K_TAG}.in"]
+
+
 def test_op_vectors_are_current():
     for fn, text in t18.op_vectors(SEED).items():
         assert open(os.path.join(G, "ops", fn)).read() == text, fn

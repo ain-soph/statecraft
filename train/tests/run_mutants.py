@@ -110,6 +110,12 @@ MUTANTS = [
     ("quantize_multiplier truncates", [("bounds.py", "m = math.floor(r * Fraction(2) ** e + Fraction(1, 2))",
                                         "m = math.floor(r * Fraction(2) ** e)")]),
     ("quantize_multiplier without the n = 62 clamp", [("bounds.py", "    if e > SHIFT_MAX:  ", "    if False:  ")]),
+    # --- K=200,000 SplitMix64 generator (golden README "K=200,000 生成器")
+    ("SplitMix64 vector draw skips the pre-increment", [("t18.py",
+     "    j = np.arange(start + 1, start + count + 1, dtype=np.uint64)", "    j = np.arange(start, start + count, dtype=np.uint64)")]),
+    ("small rows span [-8, 7]", [("t18.py", "K200K_SMALL_SPAN = 17 ", "K200K_SMALL_SPAN = 16 ")]),
+    ("random rows share one selector stride", [("t18.py", "d = sm_draws(s0, (start + i) * (K200K + 1), K200K + 1)",
+                                                "d = sm_draws(s0, (start + i) * K200K, K200K + 1)")]),
     # --- fake quant (Q1a)
     ("fake quant rounds half to even", [("qat/fakequant.py", "    return torch.floor(t + 0.5)", "    return torch.round(t)")]),
     ("activation STE without clipping", [("qat/fakequant.py",
