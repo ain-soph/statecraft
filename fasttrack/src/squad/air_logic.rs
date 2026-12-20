@@ -1510,3 +1510,65 @@ fn cached_fire_keeps_history_open_tiles_and_global_cap() {
         assert_eq!(isolated(&historical, i, 12, 1), alone);
     }
 }
+
+/// Format a quartet of unopposed approaches. The four equal gains need
+/// one conversion. Other rows use the full signed formatter in air.rs.
+#[cfg(any(test, not(feature = "play")))]
+pub fn clear_sides<'a>(
+    rows: &[(i64, i64, i64, i64, i64, u8, u8); 8],
+    half: usize,
+    buf: &'a mut [u8; 136],
+) -> Option<&'a str> {
+    let start = half * 4;
+    let gain = rows[start].3;
+    if gain < 0 {
+        return None;
+    }
+    let mut digits = [0u8; 19];
+    let mut n = gain;
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    let mut end = 0;
+    for d in start..start + 4 {
+        let (0, 0, 0, g, 0, kin, kout) = rows[d] else { return None };
+        if g != gain || kin > 9 || kout > 9 { return None; }
+        buf[end..end+8].copy_from_slice(b"0:0/0/0/");
+        buf[end] += d as u8;
+        end += 8;
+        let len = digits.len() - pos;
+        buf[end..end+len].copy_from_slice(&digits[pos..]);
+        end += len;
+        buf[end..end+7].copy_from_slice(b"/0/0/0;");
+        buf[end+3] += kin;
+        buf[end+5] += kout;
+        end += 7;
+    }
+    core::str::from_utf8(&buf[..end]).ok()
+}
+
+#[test]
+fn clear_sides_matches_full_log() {
+    let mut buf = [0; 136];
+    for gain in [0, 9, 10, 600, i64::MAX] {
+        let mut rows = [(0, 0, 0, gain, 0, 0, 0); 8];
+        for (d, r) in rows.iter_mut().enumerate() {
+            r.5 = d as u8;
+            r.6 = 9 - d as u8;
+        }
+        for half in 0..2 {
+            let want: String = (4*half..4*half+4).map(|d| format!("{d}:0/0/0/{gain}/0/{d}/{};", 9-d)).collect();
+            assert_eq!(clear_sides(&rows, half, &mut buf), Some(want.as_str()));
+        }
+    }
+    for row in [(1,0,0,0,0,0,0),(0,1,0,0,0,0,0),(0,0,1,0,0,0,0),(0,0,0,1,0,0,0),
+                (0,0,0,0,1,0,0),(0,0,0,0,0,10,0),(0,0,0,0,0,0,10)] {
+        let mut rows = [(0,0,0,0,0,0,0); 8];
+        rows[3] = row;
+        assert!(clear_sides(&rows, 0, &mut buf).is_none());
+    }
+}
