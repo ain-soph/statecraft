@@ -34,7 +34,6 @@ use crate::params::p;
 use crate::perception::{MAX_OWN, WorldView};
 use crate::strategy::Strategy;
 use crate::logic::RepairStep;
-use vera20k_sdk::prelude::Command;
 use crate::tactics::{MAX_MEMBERS, Squad, needs_repair};
 use crate::util::dist2;
 
@@ -91,6 +90,9 @@ pub struct Entry {
     pub repair_until: i32,
     /// After a timed-out repair: no new trip before this frame (r4).
     pub repair_rest: i32,
+    /// Stay out of offensive squads on the way back to home defense.
+    pub return_until: i32,
+    queue_extended: bool,
     pub value: i32,
     /// Frame it joined its current operation (the main attack keeps units
     /// that joined after its launch back as reserves).
@@ -218,6 +220,8 @@ const ENTRY_EMPTY: Entry = Entry {
     loan_from: 0,
     repair_until: 0,
     repair_rest: 0,
+    return_until: 0,
+    queue_extended: false,
     value: 0,
     joined: 0,
     origin: 0,
@@ -325,7 +329,7 @@ impl Ops {
         let buf = members_buf();
         let mut n = 0;
         for e in &self.roster[..self.len] {
-            if e.op == op && e.repair_until <= frame && n < MAX_MEMBERS {
+            if e.op == op && e.return_until <= frame && e.repair_until <= frame && n < MAX_MEMBERS {
                 buf[n] = e.idx;
                 n += 1;
             }
@@ -342,7 +346,7 @@ impl Ops {
         let mut early = 0;
         for late in [false, true] {
             for e in &self.roster[..self.len] {
-                if e.op == op && e.repair_until <= frame && !crate::logic::goes_out(mode, e.joined, since) == late && n < MAX_MEMBERS {
+                if e.op == op && e.return_until <= frame && e.repair_until <= frame && !crate::logic::goes_out(mode, e.joined, since) == late && n < MAX_MEMBERS {
                     buf[n] = e.idx;
                     n += 1;
                 }
@@ -520,33 +524,62 @@ impl Ops {
             if u.handle != e.handle || u.hp <= 0 || e.op == OP_POST {
                 continue;
             }
+            if e.op == OP_AIR {
+                if e.repair_until != 0 && frame >= e.repair_until {
+                    e.repair_rest = frame + p.repair_timeout;
+                }
+                if frame < e.repair_rest || !crate::squad::air::repair(u, world, exec, frame) {
+                    e.repair_until = 0;
+                } else if e.repair_until == 0 {
+                    e.repair_until = frame + p.repair_timeout;
+                }
+                continue;
+            }
+            if e.return_until > frame && world.home != 0 && dist2(u.cell, world.home) > 36 {
+                mend::home(world, u, exec, frame);
+                continue;
+            }
+            e.return_until = 0;
             let refused = self.enter_refused.refused(u.handle, frame, p.repair_refused_frames);
             match crate::logic::repair_step(e.repair_until, u.hp, frame, p.repair_done_pct) {
                 RepairStep::Away => mend::send(world, u, exec, frame, refused), // ft/k-crew K-03
+                // A single medic services its queue serially. Allow one
+                // extra half-timeout only for patients already beside it.
+                RepairStep::TimedOut if !e.queue_extended && mend::queued(world, u) => {
+                    e.queue_extended = true;
+                    e.repair_until = frame + p.repair_timeout / 2;
+                }
                 RepairStep::Repaired | RepairStep::TimedOut => {
-                    // User rule (r4): home into the pool, not straight back
-                    // to the operation it left; a timed-out unit rests a
-                    // whole timeout before it tries again.
+                    // A timed-out unit rests a whole timeout before retrying.
+                    e.queue_extended = false;
                     e.repair_until = 0;
                     e.repair_rest = if u.hp < p.repair_done_pct { frame + p.repair_timeout } else { 0 };
                     mend::back(world.me, u.hp >= p.repair_done_pct); // ft/k-crew K-03
-                    // Squad layer first (merge r5): a unit fit for home
-                    // defense goes to its reserve; the rest into the pool.
-                    crate::squad::reserve::after_repair(e, u, world, frame);
-                    let back = crate::logic::op_after_repair(e.op, &[OP_HOME, OP_EMERGENCY, OP_RESERVE], OP_POOL);
-                    if back != e.op {
-                        e.op = back;
+                    exec.forget(u.handle, frame);
+                    if world.home != 0 && !crate::squad::kinds::kind(u.ty).naval {
+                        e.op = OP_HOME;
+                        e.loan_from = 0;
+                        e.joined = frame;
+                        e.return_until = frame + p.repair_timeout;
+                        mend::home(world, u, exec, frame);
+                    } else {
+                        // No home left. Release the unit to the reserve or pool.
+                        crate::squad::reserve::after_repair(e, u, world, frame);
+                        e.op = crate::logic::op_after_repair(e.op, &[OP_HOME, OP_EMERGENCY, OP_RESERVE], OP_POOL);
                         e.loan_from = 0;
                         e.joined = frame;
                     }
-                    exec.forget(u.handle, frame);
-                    if world.home != 0 {
-                        exec.issue(u.handle, Command::Move, world.home, frame, true);
-                    }
                 }
                 RepairStep::None => {
+                    if matches!(e.op, OP_PUSH | OP_POOL | OP_HOME | OP_EMERGENCY | OP_FRONT | OP_ATTACK | OP_HARASS | OP_RESERVE)
+                        && crate::tactics::step_back(world, u, exec, frame) {
+                        continue;
+                    }
                     // ft/i-special: a car bomb team or a raid keeps its units.
-                    if needs_repair(u) && e.op != OP_EMERGENCY && e.op != OP_IVAN && e.op != OP_STEAL && frame >= e.repair_rest {
+                    if needs_repair(u) && frame >= e.repair_rest
+                        && !matches!(e.op, OP_EMERGENCY | OP_IVAN | OP_STEAL)
+                        && !crate::squad::kinds::kind(u.ty).naval
+                    {
                         e.repair_until = frame + p.repair_timeout;
                         mend::send(world, u, exec, frame, refused); // ft/k-crew K-03
                     }

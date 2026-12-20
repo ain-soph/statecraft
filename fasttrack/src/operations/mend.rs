@@ -18,7 +18,7 @@
 //! K-03 (row 36, parked notes §3): the repair round trip. A unit under
 //! `repair_pct` (40) goes, in this order, to a medic within `REACH` cells
 //! (it moves to it; the medic takes it as a patient), to the service
-//! depot (vehicles) or shipyard (ships) it can reach, while we have money
+//! depot (vehicles) or shoreline medic (ships) it can reach, while we have money
 //! to pay, else to a Yuri grinder when the refund beats what is left of
 //! it, else home. Each pass decides again from the unit as it is now
 //! (`send` keeps no state of its own); mended units go to the home guard
@@ -148,6 +148,12 @@ pub fn medic_near(house: i64, world: &WorldView, cell: i64, zone: i32) -> Option
     best.1
 }
 
+pub fn queued(world: &WorldView, u: &OwnUnit) -> bool {
+    u.category == Category::Vehicle as i8 && medic_near(world.me, world, u.cell, u.zone)
+        .and_then(|h| unit(world, h))
+        .is_some_and(|m| m.handle != u.handle && dist2(m.cell, u.cell) <= 4)
+}
+
 fn unit(world: &WorldView, h: i64) -> Option<&OwnUnit> {
     world.own_units().iter().find(|u| u.handle == h && u.hp > 0)
 }
@@ -166,9 +172,9 @@ fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
     }
 }
 
-/// A vehicle a medic can mend: ours, on the ground (not a ship), hurt.
+/// A vehicle a medic can mend: ours, including ships, hurt.
 fn patient(u: &OwnUnit, under: i32) -> bool {
-    u.category == Category::Vehicle as i8 && !u.air && !u.carried && u.hp > 0 && u.hp < under && !kind(u.ty).naval
+    u.category == Category::Vehicle as i8 && !u.air && !u.carried && u.hp > 0 && u.hp < under
 }
 
 // ---------------------------------------------------------------- plan
@@ -366,6 +372,19 @@ fn clear_way(foes: &[(i64, i64)], a: (i64, i64), b: (i64, i64)) -> Option<(i64, 
     None
 }
 
+/// RepairBullet reaches 1.8 cells. Prefer the nearest water tile to
+/// the IFV, then the shortest approach in the patient's water zone.
+fn berth(ship: i64, medic: i64) -> Option<i64> {
+    use crate::squad::push::water;
+    let zone = water(ship);
+    if !(0..65535).contains(&zone) {
+        return None;
+    }
+    (-1..=1).flat_map(|x| (-1..=1).map(move |y| cell_at(cx(medic) + x, cy(medic) + y)))
+        .filter(|&c| c != medic && water(c) == zone)
+        .min_by_key(|&c| (dist2(c, medic), dist2(c, ship)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
     // The patient so far: credit what it gained; done when mended.
@@ -384,7 +403,7 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
     }
     // Patients the other medics have.
     let others: [i64; MAX_MEDICS] = core::array::from_fn(|i| if i < st.n && i != k { st.medics[i].patient } else { 0 });
-    let under = if m.patient != 0 { DONE } else { MEND_PCT };
+    let under = MEND_PCT.max(crate::params::p().repair_done_pct).min(DONE);
     let mut best: Option<(i64, i64, (i64, i64))> = None;
     let from = (cx(v.cell), cy(v.cell));
     // Enemy vehicles (H3), nearest 24 to the medic.
@@ -404,8 +423,7 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
         if u.handle == m.ifv || !patient(u, under) || others.contains(&u.handle) || dist2(u.cell, v.cell) > REACH * REACH {
             continue;
         }
-        // Units on a repair trip (K-03) until `repair_done_pct`.
-        if u.handle != m.patient && !patient(u, MEND_PCT.max(crate::params::p().repair_done_pct)) {
+        if kind(u.ty).naval && (berth(u.cell, v.cell).is_none() || crosses(foes, from, from)) {
             continue;
         }
         let to = (cx(u.cell), cy(u.cell));
@@ -413,11 +431,11 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
             st.skipped_fire += 1;
             continue;
         };
-        // Most hurt first, then nearest; the current patient a little
-        // ahead (no switching back and forth).
+        // Most hurt first, then nearest; the current patient kept
+        // ahead to finish a repair before taking another patient.
         let mut score = i64::from(u.hp) * 4 + dist(u.cell, v.cell);
         if u.handle == m.patient {
-            score -= 40;
+            score -= 240;
         }
         if best.is_none_or(|b| score < b.0) {
             best = Some((score, u.handle, way));
@@ -439,7 +457,15 @@ fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView,
                     .log();
             }
             let pc = unit(world, p).map_or(0, |u| u.cell);
-            if way == (cx(pc), cy(pc)) {
+            if unit(world, p).is_some_and(|u| kind(u.ty).naval) {
+                if dist2(pc, v.cell) <= 2 {
+                    st.orders += 1;
+                    exec.issue(m.ifv, Command::Attack, p, frame, false);
+                } else if let Some(c) = berth(pc, v.cell) {
+                    exec.issue(p, Command::Move, c, frame, false);
+                }
+                exec.hold(p, frame + 15);
+            } else if way == (cx(pc), cy(pc)) {
                 st.orders += 1;
                 exec.issue(m.ifv, Command::Attack, p, frame, false);
             } else {
@@ -481,8 +507,7 @@ pub fn status(house: i64, frame: i32) {
 
 // ------------------------------------------------- K-03: the round trip
 
-/// Shipyards (ships repair there) and the Yuri grinder.
-const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
+
 const GRINDERS: &[&str] = &["YAGRND"];
 
 #[derive(Clone, Copy, Default)]
@@ -555,18 +580,52 @@ fn refund_pct() -> i64 {
     }
 }
 
+/// Route both legs against the same mobile and static fire map.
+fn detour(world: &WorldView, u: &OwnUnit, goal: i64, exec: &mut Exec, frame: i32) -> bool {
+    use crate::squad::{danger, danger_recent, march};
+    let s = march::current();
+    let d = danger_recent(s, frame, 90).unwrap_or_else(|| danger(world, s, frame));
+    let to = (cx(goal), cy(goal));
+    charge(COST_STEP * (dist(u.cell, goal) + 32) * 5);
+    let Some(way) = d.repair_leg((cx(u.cell), cy(u.cell)), to) else {
+        if u.moving {
+            exec.issue(u.handle, Command::Stop, 0, frame, false);
+        }
+        return true;
+    };
+    if way == to {
+        return false;
+    }
+    let c = cell_at(way.0, way.1);
+    charge(COST_GET);
+    if get(Cell(c), Prop::Zone_Crusher).ok() == Some(i64::from(u.zone)) {
+        exec.issue(u.handle, Command::Move, c, frame, false);
+    }
+    true
+}
+
+pub fn home(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32) {
+    if world.home != 0 && dist2(u.cell, world.home) > 25 && !detour(world, u, world.home, exec, frame) {
+        exec.issue(u.handle, Command::Move, world.home, frame, false);
+    }
+}
+
 /// The repair trip of damaged unit `u` this pass (replaces the skeleton's
 /// `send_to_repair`; `refused`: its depot `Enter` came back refused
 /// lately).
 pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused: bool) {
     let t = trips(world.me);
-    let naval = kind(u.ty).naval;
+    // Shore orders belong to work(), including unarmed transports.
+    // Shipyards remain disabled until the engine can finish the trip.
+    if kind(u.ty).naval {
+        return;
+    }
     // 1. A medic near (vehicles on land).
-    if u.category == Category::Vehicle as i8 && !naval {
+    if u.category == Category::Vehicle as i8 {
         if let Some(m) = medic_near(world.me, world, u.cell, u.zone) {
-            if let Some(mu) = unit(world, m) {
+            if let Some(mu) = unit(world, m).filter(|mu| mu.handle != u.handle) {
                 t.medic += 1;
-                if dist2(mu.cell, u.cell) > 4 {
+                if dist2(mu.cell, u.cell) > 4 && !detour(world, u, mu.cell, exec, frame) {
                     // Next to it, not onto its cell (an order onto an
                     // occupied cell went nowhere, K-03 smoke).
                     exec.issue(u.handle, Command::Move, crate::util::toward(mu.cell, u.cell, 2), frame, false);
@@ -577,30 +636,21 @@ pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused
     }
     charge(COST_GET);
     let money = get(House(world.me), Prop::Money).unwrap_or(0);
-    // 2. Depot (vehicles) or shipyard (ships) we can reach and pay for.
+    // 2. Depot (vehicles) we can reach and pay for.
     if u.category == Category::Vehicle as i8 && !refused {
         if money <= 0 {
             t.broke += 1;
         } else {
             let site = world.own_bld[..world.own_bld_len]
                 .iter()
-                .filter(|b| b.hp > 0 && if naval { named(b.ty, SHIPYARDS) } else { type_info(b.ty).has(F_DEPOT) })
+                .filter(|b| b.hp > 0 && type_info(b.ty).has(F_DEPOT))
                 .min_by_key(|b| dist2(b.cell, u.cell));
             if let Some(b) = site {
-                if naval || reachable(b.cell, u.zone) {
-                    if naval {
-                        t.yard += 1;
-                        // cap1: a ship already on its way in or docked
-                        // (Mission Enter) keeps its order: a fresh Enter
-                        // took a docked destroyer off the shipyard mid-repair
-                        // (K-03-ship: 180 -> 212 of 600 in 3000 frames; one
-                        // Enter alone repaired it to full in 800).
-                        if i32::from(u.mission) == Mission::Enter as i32 {
-                            t.yard_kept += 1;
-                            return;
-                        }
-                        exec.issue(u.handle, Command::Enter, b.handle, frame, false);
-                    } else if b.handle == world.depot {
+                if reachable(b.cell, u.zone) {
+                    if u.mission == Mission::Enter as i8 || detour(world, u, b.cell, exec, frame) {
+                        return;
+                    }
+                    if b.handle == world.depot {
                         // The skeleton's trip (verified r4).
                         t.depot += 1;
                         crate::tactics::send_to_repair(world, u, exec, frame, refused);
@@ -615,10 +665,13 @@ pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused
         }
     }
     // 3. The grinder, when the refund beats what is left of it.
-    if !naval && i64::from(u.hp) < refund_pct() {
+    if i64::from(u.hp) < refund_pct() {
         let g = world.own_bld[..world.own_bld_len].iter().filter(|b| b.hp > 0 && named(b.ty, GRINDERS)).min_by_key(|b| dist2(b.cell, u.cell));
         if let Some(b) = g {
             if reachable(b.cell, u.zone) {
+                if detour(world, u, b.cell, exec, frame) {
+                    return;
+                }
                 t.grind += 1;
                 exec.issue(u.handle, Command::Enter, b.handle, frame, false);
                 return;
@@ -627,9 +680,7 @@ pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused
     }
     // 4. Home.
     t.home += 1;
-    if world.home != 0 && dist2(u.cell, world.home) > 25 {
-        exec.issue(u.handle, Command::Move, world.home, frame, false);
-    }
+    home(world, u, exec, frame);
 }
 
 pub fn trips_status(house: i64, frame: i32) {

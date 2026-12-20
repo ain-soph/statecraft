@@ -187,6 +187,13 @@ impl Danger {
         sum
     }
 
+    /// A patient outside fire waits for a clear leg. Under fire, take
+    /// the least exposed escape available instead of waiting to die.
+    pub fn repair_leg(&self, a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
+        let (way, fire) = self.route(a, b, 16);
+        (fire == 0 || self.total(a.0, a.1) > 0).then_some(way)
+    }
+
     /// The way from `a` to `b`: straight when clear, else through the
     /// clearer of two side waypoints (`detour` cells off the midpoint).
     /// Returns the first waypoint to go to and the fire met on the way.
@@ -789,6 +796,22 @@ mod tests {
     fn danger() -> &'static mut Danger {
         // Large: on the heap of the test thread.
         Box::leak(Box::new(Danger::EMPTY))
+    }
+
+    #[test]
+    fn repair_avoids_fire_in_both_directions() {
+        let d = danger();
+        let (a, b) = ((20, 40), (60, 40));
+        assert_eq!(d.repair_leg(a, b), Some(b));
+        d.stamp(40, 40, 6, 1600, false);
+        for (from, to) in [(a, b), (b, a)] {
+            let w = d.repair_leg(from, to).unwrap();
+            assert_ne!(w, to);
+            assert_eq!(d.along(from, w) + d.along(w, to), 0);
+        }
+        d.stamp(60, 40, 4, 1600, true);
+        assert_eq!(d.repair_leg(a, b), None);
+        assert!(d.repair_leg(b, a).is_some());
     }
 
     #[test]

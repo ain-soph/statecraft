@@ -856,29 +856,6 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
             continue;
         }
         let us = stats(u.ty);
-        // C-05: a low-health member steps back from the nearest armed
-        // enemy in its reach, unless its next shot finishes its target.
-        if !u.air && u.hp < crate::squad::target::PULL_PCT && u.hp >= p.repair_pct {
-            let threat = cand[..n]
-                .iter()
-                .map(|&k| &world.en[k as usize])
-                .filter(|e| e.armed && dist2(e.cell, u.cell) <= f2)
-                .min_by_key(|e| dist2(e.cell, u.cell));
-            if let Some(t) = threat {
-                let mine = exec.last_target(u.handle);
-                let finishing = u.mission == Mission::Attack as i8
-                    && cc[..n].iter().zip(&cand[..n]).any(|(c, &k)| {
-                        c.handle == mine && c.left <= shot(&us, &stats(world.en[k as usize].ty)).max(1)
-                    });
-                if finishing {
-                    counters().pull_kept += 1;
-                } else {
-                    crate::squad::target::pull(u.handle, frame);
-                    exec.issue(u.handle, Command::Move, crate::squad::target::away(u.cell, t.cell, crate::squad::target::PULL_CELLS), frame, true);
-                    continue;
-                }
-            }
-        }
         if u.mission == Mission::Attack as i8 && (building == 0 || exec.last_target(u.handle) != building) {
             continue;
         }
@@ -1029,6 +1006,40 @@ pub fn may_reengage(sq: &Squad, world: &WorldView, at: i64) -> bool {
         crate::squad::target::counters().turnarounds += 1;
     }
     ok
+}
+
+/// H17 applies even before a squad has selected a focus target.
+pub fn step_back(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32) -> bool {
+    use crate::squad::target::{self, health, shot, stats};
+    use vera20k_sdk::get;
+    if u.air || !u.armed || u.hp >= target::PULL_PCT || u.carried {
+        return false;
+    }
+    if target::pulled(u.handle, frame) {
+        return true;
+    }
+    charge(COST_STEP * 6 * world.enemy_units().len() as i64);
+    let Some(t) = world.enemy_units().iter().filter(|e| e.armed && dist2(e.cell, u.cell) <= 64)
+        .min_by_key(|e| dist2(e.cell, u.cell)) else { return false };
+    charge(crate::exec::COST_GET * 2);
+    let mine = get(Techno(u.handle), Prop::Target).unwrap_or(0);
+    if mine != 0 && get(Techno(u.handle), Prop::TargetInRange).unwrap_or(0) != 0
+        && world.enemy_units().iter().any(|e| e.handle == mine && health(&stats(e.ty), e.hp) <= shot(&stats(u.ty), &stats(e.ty))) {
+        target::counters().pull_kept += 1;
+        exec.hold(u.handle, frame + 15);
+        return true;
+    }
+    let away = target::away(u.cell, t.cell, target::PULL_CELLS);
+    let (dx, dy) = (cx(away) - cx(u.cell), cy(away) - cy(u.cell));
+    let Some(goal) = [0, 1, -1].into_iter().map(|k| cell_at(cx(away) - k * dy, cy(away) + k * dx))
+        .find(|&c| {
+            charge(crate::exec::COST_GET);
+            get(Cell(c), Prop::Zone_Crusher).ok() == Some(i64::from(u.zone))
+        }) else { return false };
+    target::pull(u.handle, frame);
+    exec.issue(u.handle, Command::Move, goal, frame, true);
+    exec.hold(u.handle, frame + target::PULL_FRAMES);
+    true
 }
 
 /// A unit that should go and repair: under `repair_pct`, on the ground.

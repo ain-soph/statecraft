@@ -194,6 +194,23 @@ pub fn is_jet(ty: i64) -> bool {
     ty != 0 && unsafe { JET_TY }.contains(&ty)
 }
 
+/// A-04. Never interrupt a landed jet on an airport apron.
+pub fn repair(u: &crate::perception::OwnUnit, world: &WorldView, exec: &mut Exec, frame: i32) -> bool {
+    if u.hp >= 100 || world.depot == 0 || !is_jet(u.ty) {
+        return false;
+    }
+    charge(2 * COST_GET);
+    if get(House(world.me), Prop::Money).unwrap_or(0) <= 0
+        || (get(Techno(u.handle), Prop::Layer).unwrap_or(0) < Layer::Air as i64
+            && world.own_bld[..world.own_bld_len].iter().any(|b| is_airfield(b.ty) && crate::util::dist2(b.cell, u.cell) <= 9)) {
+        return false;
+    }
+    if u.mission != Mission::Enter as i8 {
+        exec.issue(u.handle, Command::Enter, world.depot, frame, false);
+    }
+    true
+}
+
 fn is_airfield(ty: i64) -> bool {
     // SAFETY: as `is_jet`.
     ty != 0 && unsafe { FIELD_TY }.contains(&ty)
@@ -625,7 +642,7 @@ fn sync(st: &mut State, ops: &Ops, world: &WorldView) {
     let mut next = [JET_EMPTY; MAX_JETS];
     let mut n = 0;
     for e in &ops.roster[..ops.len] {
-        if e.op != OP_AIR || n == MAX_JETS {
+        if e.op != OP_AIR || e.repair_until > world.frame || n == MAX_JETS {
             continue;
         }
         let old = st.jets[..st.n].iter().find(|j| j.handle == e.handle).copied();
