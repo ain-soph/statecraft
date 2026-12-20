@@ -142,9 +142,16 @@ impl Members {
 
     /// Adds `h`; false when it is there already or the set is full.
     pub fn insert(&mut self, h: i64) -> bool {
+        // The previous sample is rebuilt in roster order. Keep the
+        // sorted insertion fallback for late joiners and mixed groups.
+        if self.n == MAX_PART { return false; }
+        if self.n == 0 || self.h[self.n - 1] < h {
+            self.h[self.n] = h;
+            self.n += 1;
+            return true;
+        }
         match self.h[..self.n].binary_search(&h) {
             Ok(_) => false,
-            Err(_) if self.n == MAX_PART => false,
             Err(at) => {
                 self.h.copy_within(at..self.n, at + 1);
                 self.h[at] = h;

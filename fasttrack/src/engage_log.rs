@@ -697,7 +697,7 @@ fn reach(ty: i64) -> i64 {
 }
 
 /// One of our units as the pure rules see it.
-fn seen(u: &OwnUnit) -> Unit {
+fn seen(u: &OwnUnit, with_reach: bool) -> Unit {
     Unit {
         hp: u.hp,
         armed: u.armed,
@@ -706,12 +706,12 @@ fn seen(u: &OwnUnit) -> Unit {
         hits: u.hits,
         x: cx(u.cell),
         y: cy(u.cell),
-        reach: if u.armed && !u.support && u.value > 0 { reach(u.ty) } else { 0 },
+        reach: if with_reach && u.armed && !u.support && u.value > 0 { reach(u.ty) } else { 0 },
     }
 }
 
-fn units<'a>(world: &'a WorldView, members: &'a [u16]) -> impl Iterator<Item = Unit> + 'a {
-    members.iter().map(move |&i| seen(&world.own[i as usize]))
+fn units<'a>(world: &'a WorldView, members: &'a [u16], with_reach: bool) -> impl Iterator<Item = Unit> + 'a {
+    members.iter().map(move |&i| seen(&world.own[i as usize], with_reach))
 }
 
 /// Builds the enemy grids (once per pass, when a slot is active): objects
@@ -741,14 +741,14 @@ fn build_grids(world: &WorldView) {
 /// Whether a fighter of `members` has an enemy object in reach.
 fn in_reach(world: &WorldView, members: &[u16]) -> bool {
     let (g, a, _, _) = grids();
-    let (hit, n) = elog_logic::in_reach(units(world, members), g, a);
+    let (hit, n) = elog_logic::in_reach(units(world, members, true), g, a);
     charge(COST_STEP * 12 * n);
     hit
 }
 
 /// Fighters among `members`: count and value.
 fn live(world: &WorldView, members: &[u16]) -> (i32, i64) {
-    elog_logic::tally(units(world, members))
+    elog_logic::tally(units(world, members, false))
 }
 
 /// After every tactics pass of seat `s` (lib.rs `tick`): the operation and
@@ -759,10 +759,6 @@ pub fn after_tactics(s: usize, ops: &Ops, world: &WorldView, strat: &Strategy, f
         let active = is_active(s, o, ops);
         if !active && !seat_log(s).slots[o].active {
             continue;
-        }
-        if !built {
-            build_grids(world);
-            built = true;
         }
         let members = fighters(o, ops, frame);
         let (n_now, val_now) = live(world, members);
@@ -777,7 +773,7 @@ pub fn after_tactics(s: usize, ops: &Ops, world: &WorldView, strat: &Strategy, f
         }
         if active {
             // `members` is static scratch of `ops`: no member query since.
-            sample(s, o, ops, world, members, n_now, frame);
+            sample(s, o, ops, world, members, n_now, frame, &mut built);
         } else {
             close_op(s, o, ops, strat, n_now, frame);
         }
@@ -865,7 +861,7 @@ impl Slot {
     }
 }
 
-fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_now: i32, frame: i32) {
+fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_now: i32, frame: i32, built: &mut bool) {
     let (kv, kn) = kills(s, o, &seat_log(s).slots[o]);
     let (retreats, returns) = counters(s, o, ops);
     let g = seat_log(s);
@@ -879,7 +875,14 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
     sl.seen_k_val = kv;
     // No live fighter: no contact (the losses that emptied it end the
     // engagement, `wiped`).
-    let contact = elog_logic::contact(n_now, changed, || in_reach(world, members));
+    let contact = elog_logic::contact(n_now, changed, || {
+        // A casualty or kill establishes contact without a spatial query.
+        if !*built {
+            build_grids(world);
+            *built = true;
+        }
+        in_reach(world, members)
+    });
     let sl = &mut seat_log(s).slots[o];
     let stride = (frame - sl.last).max(1) as u32;
     match sl.win.sample(frame.max(0) as u32, contact, stride, CGAP) {
@@ -908,7 +911,7 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
         let (mut join, mut jval) = (0, 0);
         for &i in members {
             let u = &world.own[i as usize];
-            if elog_logic::fights(&seen(u)) && g.parts[o].insert(u.handle) {
+            if elog_logic::fights(&seen(u, false)) && g.parts[o].insert(u.handle) {
                 join += 1;
                 jval += i64::from(u.value);
             }
@@ -950,7 +953,7 @@ fn sample(s: usize, o: usize, ops: &Ops, world: &WorldView, members: &[u16], n_n
     prev.clear();
     for &i in members {
         let u = &world.own[i as usize];
-        if elog_logic::fights(&seen(u)) {
+        if elog_logic::fights(&seen(u, false)) {
             prev.insert(u.handle);
         }
     }
@@ -972,7 +975,7 @@ fn open_eng(s: usize, o: usize, world: &WorldView, members: &[u16], kv0: i64, kn
     let (mut sx, mut sy, mut gn) = (0i64, 0i64, 0i64);
     for &i in members {
         let u = &world.own[i as usize];
-        let v = seen(u);
+        let v = seen(u, true);
         if !elog_logic::fights(&v) {
             continue;
         }

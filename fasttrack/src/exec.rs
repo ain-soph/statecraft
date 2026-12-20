@@ -369,6 +369,20 @@ impl Exec {
                 return;
             }
         }
+        // Perception may predate the current attack. Check only orders
+        // that survived the memo and retry guards, including auto-fire.
+        if !force && command == Command::Attack as i32 && target != 0 {
+            let staged = slot.is_some_and(|i| self.staged[i].handle == handle);
+            let mut row = [0i64; 3];
+            let props = [Prop::Mission.0, Prop::Target.0, Prop::TargetInRange.0];
+            charge(50 + 10 * props.len() as i64);
+            if vera20k_sdk::get_many(&[handle], &props, &mut row).is_ok()
+                && crate::logic::keep_attack(staged, row[0] == Mission::Attack as i64, row[1], target, row[2])
+            {
+                meter().skipped_repeats += 1;
+                return;
+            }
+        }
         let bucket = match self.buckets[self.cursor.next..self.used]
             .iter()
             .position(|b| b.command == command && b.target == target && b.len < b.units.len())

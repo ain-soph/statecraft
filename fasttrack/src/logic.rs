@@ -1939,3 +1939,19 @@ fn deadlines_keep_collisions_refresh_and_fifo_expiry() {
     assert!(d.active(1985, 99));
     assert!(!d.active(65, 100));
 }
+
+/// An earlier queued command can replace the engine's current lock.
+/// A failed read or an out-of-range target cannot establish a lock.
+pub fn keep_attack(staged: bool, attacking: bool, current: i64, target: i64, in_range: i64) -> bool {
+    !staged && attacking && current != 0 && current == target && in_range > 0
+}
+
+#[test]
+fn attack_lock_allows_changes_and_restoring_after_a_staged_order() {
+    assert!(keep_attack(false, true, 7, 7, 1));
+    assert!(!keep_attack(true, true, 7, 7, 1));
+    assert!(!keep_attack(false, true, 7, 8, 1));
+    assert!(!keep_attack(false, true, 7, 7, 0));
+    assert!(!keep_attack(false, false, 7, 7, 1));
+    assert!(!keep_attack(false, true, 0, 0, 1));
+}
