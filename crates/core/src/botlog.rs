@@ -862,8 +862,8 @@ record! {
 
 record! {
     /// `cx`: the force and the target of a candidate (`cd` with the same
-    /// `th` and `k`, written right after it): model inputs beside the
-    /// rule's score.
+    /// `th` and `k`; it may be written some frames after it): model inputs
+    /// beside the rule's score.
     CandForce = "cx", class::DECIDE;
     th: u16,
     k: u16,

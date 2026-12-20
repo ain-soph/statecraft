@@ -554,8 +554,9 @@ def labels(run, horizon=None, schema=SCHEMA):
 def decisions(run, schema=SCHEMA):
     """The decision log (FASTTRACK D1), one dict per `tk` record of each seat: `th`, `t`, the tk fields, `cands`
     (each `cd` with the same th, in log order, merged with the `cx` of the same (th, k); `cx` None when it was
-    lost), `feat` (the seat's latest think-level summary, `ft op=0`, written at or before this decision: the
-    writer need not write one every think; `feat_t` its frame, None before the first), `ops` (operations whose
+    lost; it may come some frames after its `cd`), `feat` (the seat's latest think-level summary, `ft op=0`:
+    the one with this th, written with the think or a few frames after it, else the latest before; the writer need
+    not write one every think; `feat_t` the frame it was written, None before the first), `ops` (operations whose
     `oo th=` is this th: the oo and oc fields, `oc` None while open) and `pr` (the `pr` lines with this th). A
     think id is unique per seat within a run; a `tk` that comes again with the same th (id wrap) starts a new
     decision."""
@@ -571,7 +572,8 @@ def decisions(run, schema=SCHEMA):
                 if last['key'] != (r.t, r['th']):
                     last = {'key': (r.t, r['th']), 't': r.t, 'g': OrderedDict()}
                 last['g'][r['g']] = list(r['v'])
-                if r['th'] in cur and cur[r['th']]['t'] == r.t:
+                if r['th'] in cur:
+                    # The summary of that think (written with it or a few frames after it).
                     cur[r['th']]['feat'], cur[r['th']]['feat_t'] = last['g'], last['t']
                 continue
             th = r.f.get('th') if r.tag != 'tk' else r['th']

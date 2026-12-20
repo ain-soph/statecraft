@@ -450,11 +450,11 @@ class Decisions(Base):
         b = Lines()
         b.sc(93, 'tk', 'th=1 cand=2 pre=2 pick=1 keep=0 cost=24000')
         b.sc(93, 'cd', 'th=1 k=1 fam=main tgt=50,50 net=60 adj=- ps=615 lo=200 dur=300 sel=1 rej=-')
-        b.sc(93, 'cx', 'th=1 k=1 act=go n=10 val=1000 bud=1200 pri=100 eta=300 def=300 en=200')
         b.sc(93, 'cd', 'th=1 k=2 fam=harass tgt=- net=-100 adj=- ps=0 lo=0 dur=0 sel=0 rej=res')
-        # The second candidate's cx was lost: cands keep cx None.
+        # cx and the summary come two frames later (sc-fast); the second candidate's cx was lost.
+        b.sc(95, 'cx', 'th=1 k=1 act=go n=10 val=1000 bud=1200 pri=100 eta=300 def=300 en=200')
         for g, v in (('go', '1,2,3,4,5,6,7,8'), ('ge', '1,2,3,4,5,6,7,8'), ('gs', '1,2,3,4,5,6,7,8')):
-            b.sc(93, 'ft', f'op=0 th=1 g={g} v={v}')
+            b.sc(95, 'ft', f'op=0 th=1 g={g} v={v}')
         b.sc(99, 'oo', 'op=1 th=1 fam=main tgt=50,50 n=10 val=1000 eta=300')
         b.sc(99, 'pr', 'op=1 th=1 src=rule pc=1000 lo=200 ko=1000 dur=0 blo=200 bko=1000')
         b.sc(400, 'tk', 'th=2 cand=2 pre=2 pick=1 keep=1 cost=24000')
@@ -468,14 +468,14 @@ class Decisions(Base):
         self.assertEqual(one['cands'][0]['cx']['act'], 'go')
         self.assertEqual(one['cands'][0]['cx']['def'], 300)
         self.assertIsNone(one['cands'][1]['cx'])
-        self.assertEqual(list(one['feat']), ['go', 'ge', 'gs'])
+        self.assertEqual((list(one['feat']), one['feat_t']), (['go', 'ge', 'gs'], 95))
         (op,) = one['ops']
         self.assertEqual((op['op'], op['oc']['res'], op['oc']['t']), (1, 'retr', 600))
         self.assertEqual(len(one['pr']), 1)
         self.assertEqual(two['cands'][0]['cx']['act'], 'retr')
         self.assertEqual(two['ops'], [])
         # No summary at th 2: the latest one (th 1's) stands.
-        self.assertEqual((list(two['feat']), two['feat_t']), (['go', 'ge', 'gs'], 93))
+        self.assertEqual((list(two['feat']), two['feat_t']), (['go', 'ge', 'gs'], 95))
         self.assertEqual(two['pr'][0]['lo'], 1000)
         # The think-level ft lines are not a prediction's features.
         (lab, _) = botlog.labels(self.run_of(b))

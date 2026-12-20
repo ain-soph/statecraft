@@ -69,7 +69,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 | `dec` | decide | `what:tok/what from:i? to:i? why:tok/dwhy?` | 战略层改设定：紧急等级、战略档位、profile、进攻性、兵力份额等 |
 | `tk` | decide | `th:n cand:n pre:n pick:n keep:n cost:u` | 每次行动思考（多选求解，DESIGN §3.3）：思考号、生成候选数、公式预筛后进完整打分的数、新选中数、保留的运行中行动数、本次自计量 op（宿主公式） |
 | `cd` | decide | `th:n k:n fam:tok/fam tgt:pt? net:i adj:i? ps:pm lo:u dur:n sel:b rej:tok/rej?` | 预筛后的每个候选一行：名次、战术族、目标格、净值（§3.2，含模型修正）、模型修正量（无模型写 `-`）、成功概率、预计我方损失值、预计持续帧、是否选中、**放弃原因**（选中写 `-`） |
-| `cx` | decide | `th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u` | 紧跟同一 `th`、`k` 的 `cd`（FASTTRACK D1 加）：候选做什么（`act`）、兵力（单位数、价值）、该族本次思考的预算和出价优先级、到目标的帧数、目标附近的敌方固定防御价值和敌方单位价值。`cd` 是规则分，`cx` 是它旁边的模型输入 |
+| `cx` | decide | `th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u` | 同一 `th`、`k` 的 `cd` 的补充（FASTTRACK D1 加；可以晚几帧写，按 `th`、`k` 对上）：候选做什么（`act`）、兵力（单位数、价值）、该族本次思考的预算和出价优先级、到目标的帧数、目标附近的敌方固定防御价值和敌方单位价值。`cd` 是规则分，`cx` 是它旁边的模型输入 |
 | `oo` | core | `op:n th:n? fam:tok/fam tgt:pt? n:n val:u eta:n?` | 行动开始：行动号、选中它的思考号（求解器之外的行动写 `-`）、族、目标、兵数、兵值、预计到达帧数 |
 | `oc` | core | `op:n res:tok/res dur:u eng:n ctc:u lo:u ko:u lc:n kc:n goal:pm? why:tok/why?` | **行动结果行**：结果、历时、交战数、接触帧、我方损失值、击毁敌方值、我方损失数、击毁数、目标完成度（千分比；族没有目标时 `-`）、原因 |
 | `pr` | learn | `op:n th:n? src:tok/src pc:pm lo:pm ko:pm dur:n blo:pm bko:pm` | 交战预测（行动开始时必写；之后的思考可再写）：真接触概率、接触条件下我方损失比例、敌方损失比例、持续帧数，以及规则基线（兰彻斯特）的两个比例 |
@@ -205,8 +205,8 @@ T9 用的列：
 schema 的 `const pred_groups 9`：前 9 组是预测器特征，`labels` 的 `feat_complete` 只看这 9 组。
 
 **思考级特征**（FASTTRACK D1）：某次思考（`tk`）之后写 `ft op=0 th=<这次思考>`，三组，局势摘要，字段仿 sim-bench
-PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考都写（每行约 6,000 op）：sc-fast 每 900 帧写一次（FASTTRACK §6），
-读的一方取同一座位在该决策之前（含同帧）最近的一份：
+PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考都写（每行约 6,500 op）：sc-fast 每 900 帧写一次（FASTTRACK §6），而且和 `cx` 一起晚 2 帧写
+（思考那一帧是重帧）。读的一方先找同 `th` 的那份，没有就取该座位之前最近的一份：
 
 | 组 | 元素 | 单位 |
 | --- | --- | --- |
@@ -215,7 +215,7 @@ PROBE 行（bot 看得到的部分；敌方的钱不读）。不必每次思考�
 | `gs` 战略状态 | `lvl thr teta reach aggr home atk inf`：紧急等级 0–3，威胁价值，威胁到家帧数（没有写 -1），能及时到家的敌方价值，进攻性 %，守家份额 %，进攻份额 %，整体劣势 0/1 | |
 
 `python3 eval/botlog.py decisions LOG...`：每个 `tk` 一个 JSON 对象：`tk` 的字段，`cands`（同 `th` 的 `cd`，按日志顺序，
-并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`/`feat_t`（该决策之前最近的一份 `ft op=0` 和它的帧），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
+并上同 `(th, k)` 的 `cx`，丢了是 `null`），`feat`/`feat_t`（同 `th` 的那份 `ft op=0`，否则之前最近的一份，和它写出的帧），`ops`（`oo th=` 是这次思考的行动，带它的 `oc`；
 还没结束是 `null`），`pr`（同 `th` 的 `pr`）。这是 D3 转换器的输入。
 
 `cr` 的 DPS 是**压缩**：§4.2 的"我方每类对敌方每种护甲的 DPS"是一个能力类 × 护甲种类的矩阵，日志不记整个矩阵，只记
