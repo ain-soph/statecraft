@@ -41,3 +41,4 @@
 | `fasttrack/Cargo.lock` | statecraft-draft `ce50636`:`Cargo.lock` | 原样 |
 | `fasttrack/src/banter/detect.rs` | statecraft-draft `ce50636`:`src/banter/detect.rs` | 原样 |
 | `fasttrack/src/banter/events.rs` | statecraft-draft `ce50636`:`src/banter/events.rs` | 原样 |
+| `fasttrack/src/banter/kinds.rs` | statecraft-draft `ce50636`:`src/banter/kinds.rs` | 原样 |
