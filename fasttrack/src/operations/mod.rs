@@ -38,73 +38,8 @@ use crate::logic::RepairStep;
 use crate::tactics::{MAX_MEMBERS, Squad, needs_repair};
 use crate::util::dist2;
 
-pub const OP_POOL: u8 = 0;
-const OP_PENDING: u8 = 13;
-pub const OP_HOME: u8 = 1;
-pub const OP_ATTACK: u8 = 2;
-pub const OP_HARASS: u8 = 3;
-/// The strategy layer's emergency force (borrowed units).
-pub const OP_EMERGENCY: u8 = 4;
-/// The squad-tactics layer's operations (`crate::squad`): the reserve
-/// (return and pool), sniper kiting, the escorted artillery push (ground
-/// and naval lanes).
-pub const OP_RESERVE: u8 = 5;
-pub const OP_SNIPER: u8 = 6;
-pub const OP_PUSH: u8 = 7;
-pub const OP_NAVAL: u8 = 8;
-// ft/main numbering (fixed for every lane merge): 9 OP_AIR (ft/t1-air),
-// 10 OP_POST (ft/d-defense), 11 OP_IVAN, 12 OP_STEAL.
-/// ft/t1-air: airfield jets' strikes around the anti-air (`squad::air`).
-pub const OP_AIR: u8 = 9;
-/// ft/d-defense: units bound to a bunker (`bunker.rs`): a tank bunker's
-/// tank, a battle bunker's conscripts. Never released, lent, stolen or
-/// sent to repair.
-pub const OP_POST: u8 = 10;
-/// ft/i-special: Crazy Ivan car bombs (`ivan`).
-pub const OP_IVAN: u8 = 11;
-/// ft/i-special: IFV raids with spies or engineers (`infiltrate`).
-pub const OP_STEAL: u8 = 12;
-// ft/k-crew: 13 stays for the C lane; 14 OP_CREW, 15 OP_MEND.
-/// ft/k-crew: IFV crews boarding (`squad::crew`).
-pub const OP_CREW: u8 = 14;
-/// ft/k-crew: repair IFVs (IFV + engineer, `mend`).
-pub const OP_MEND: u8 = 15;
-/// ft/j-place J-09: the escorted forward yard (`forward_base`).
-pub const OP_FWDBASE: u8 = 16;
-// 17-19 reserved for the J lane.
-/// ft/d3-anticipate: the second front: home guard units split off to the
-/// stand of a second incoming attack (`anticipate`), fighting as the home
-/// guard does; back to home defense when that front clears.
-pub const OP_FRONT: u8 = 20;
-/// ft/y-aa: mobile anti-air (`air_defense`).
-pub const OP_AA: u8 = 21;
-pub const OPS: usize = 22;
-pub const OP_NAMES: [&str; OPS] = ["pool", "home", "attack", "harass", "emerg", "reserve", "sniper", "push", "naval", "air", "post", "ivan", "steal", "pending", "crew", "mend", "fwdbase", "-", "-", "-", "front", "aa"];
-
-#[derive(Clone, Copy)]
-pub struct Entry {
-    pub handle: i64,
-    /// Index into `world.own` since the last sync.
-    pub idx: u16,
-    pub op: u8,
-    pub purpose: u8,
-    pub plan_id: u32,
-    pub role: u8,
-    /// The operation a borrowed unit returns to (0: not borrowed).
-    pub loan_from: u8,
-    pub repair_until: i32,
-    /// After a timed-out repair: no new trip before this frame (r4).
-    pub repair_rest: i32,
-    /// Stay out of offensive squads on the way back to home defense.
-    pub return_until: i32,
-    queue_extended: bool,
-    pub value: i32,
-    /// Frame it joined its current operation (the main attack keeps units
-    /// that joined after its launch back as reserves).
-    pub joined: i32,
-    /// In the squad layer's reserve: the operation it came from.
-    pub origin: u8,
-}
+mod binding;
+pub use binding::*;
 
 #[derive(Clone, Copy)]
 pub struct OpState {
@@ -218,23 +153,6 @@ pub struct Ops {
     pub core_n: usize,
 }
 
-const ENTRY_EMPTY: Entry = Entry {
-    handle: 0,
-    idx: 0,
-    op: 0,
-    purpose: 0,
-    plan_id: 0,
-    role: 0,
-    loan_from: 0,
-    repair_until: 0,
-    repair_rest: 0,
-    return_until: 0,
-    queue_extended: false,
-    value: 0,
-    joined: 0,
-    origin: 0,
-};
-
 /// Scratch for one operation's member list.
 static mut MEMBERS: [u16; MAX_MEMBERS] = [0; MAX_MEMBERS];
 
@@ -289,6 +207,8 @@ impl Ops {
                 }
             };
             if e.op == OP_PENDING { e.op = OP_POOL; }
+            e.epoch = world.frame;
+            e.return_due(world.frame, 0);
             e.idx = i as u16;
             e.value = u.value;
             if n < MAX_OWN {
@@ -326,11 +246,8 @@ impl Ops {
             };
             if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
             if m.owner == OP_POST && !bunker::attach_birth(seat,b.h,b.ty,b.cell,world.own[e.idx as usize].zone) { return; }
-            e.purpose = m.owner;
-            e.plan_id = m.plan_id;
-            e.role = m.role;
-            e.joined = world.frame;
-            e.op = e.purpose;
+            if m.owner == OP_AA && !air_defense::attach_birth(seat, &world.own[e.idx as usize], world.frame) { return; }
+            e.attach(m.owner, m.plan_id, m.role, world.frame);
         });
         self.roster = next;
         self.len = n;
@@ -448,6 +365,7 @@ impl Ops {
 
     /// Steps 1-3 of the allocation (module docs).
     pub fn allocate(&mut self, world: &WorldView, frame: i32) {
+        if world.frame != self.now || frame < self.now { return; }
         self.tally();
         let slack = i64::from(p().release_slack_pct);
         // 1. Release.
@@ -463,8 +381,7 @@ impl Ops {
                 }
                 if e.op == o && e.plan_id == 0 && e.loan_from == 0 && !(o == OP_HOME && self.core[..self.core_n].contains(&e.handle)) {
                     excess -= i64::from(e.value);
-                    e.op = OP_POOL;
-                    e.joined = frame;
+                    e.transfer(OP_POOL, world.frame, frame);
                 }
             }
         }
@@ -487,8 +404,7 @@ impl Ops {
                 }
             }
             if best.1 != OP_POOL {
-                self.roster[k].op = best.1;
-                self.roster[k].joined = frame;
+                self.roster[k].transfer(best.1, world.frame, frame);
                 let op = &mut self.ops[best.1 as usize];
                 op.owned += i64::from(e.value);
                 op.owned_units += 1;
@@ -521,8 +437,7 @@ impl Ops {
                         && Self::suitability(world, taker, e.idx) > 0
                         && !(giver == OP_HOME && self.core[..self.core_n].contains(&e.handle))
                     {
-                        self.roster[k].op = taker;
-                        self.roster[k].joined = frame;
+                        self.roster[k].transfer(taker, world.frame, frame);
                         need -= i64::from(e.value);
                     }
                 }
@@ -533,27 +448,19 @@ impl Ops {
     }
 
     /// Lends unit `k` to the emergency force.
-    pub fn borrow(&mut self, k: usize) {
-        let now = self.now;
+    pub fn borrow(&mut self, k: usize, world: &WorldView, frame: i32) -> bool {
         let e = &mut self.roster[k];
-        if e.op == OP_EMERGENCY {
-            return;
+        let u = &world.own[e.idx as usize];
+        if u.handle != e.handle || u.carried || u.mission == vera20k_sdk::prelude::Mission::Enter as i8 {
+            return false;
         }
-        e.loan_from = if e.op == OP_POOL { OP_HOME } else { e.op };
-        e.op = OP_EMERGENCY;
-        e.joined = now;
+        e.borrow(ALARM, frame + 150, world.frame, frame)
     }
 
-    /// Every borrowed unit goes back to its operation.
     pub fn return_loans(&mut self) -> i32 {
         let mut n = 0;
-        for e in self.roster[..self.len].iter_mut() {
-            if e.op == OP_EMERGENCY {
-                e.op = if e.loan_from != 0 { e.loan_from } else { OP_POOL };
-                e.loan_from = 0;
-                e.joined = self.now;
-                n += 1;
-            }
+        for e in &mut self.roster[..self.len] {
+            n += i32::from(e.return_due(self.now, ALARM));
         }
         n
     }
@@ -570,7 +477,7 @@ impl Ops {
             }
             let u = &world.own[e.idx as usize];
             // ft/d-defense: a bunker's unit stays in it.
-            if u.handle != e.handle || u.hp <= 0 || e.op == OP_POST {
+            if u.handle != e.handle || u.hp <= 0 || e.op == OP_POST || e.op == OP_PENDING {
                 continue;
             }
             if e.op == OP_AIR {
@@ -605,6 +512,7 @@ impl Ops {
                 RepairStep::TimedOut if (!e.queue_extended || mend::in_yard(world.me, u.handle)) && mend::queued(world, u) => {
                     e.queue_extended = true;
                     e.repair_until = frame + p.repair_timeout / 2;
+                    if e.loan_reason == SERVICE { e.loan_until = e.repair_until; }
                 }
                 RepairStep::Repaired | RepairStep::TimedOut => {
                     // A timed-out unit rests a whole timeout before retrying.
@@ -614,18 +522,19 @@ impl Ops {
                     mend::back(world.me, u.hp >= p.repair_done_pct); // ft/k-crew K-03
                     mend::yard_leave(world.me, u);
                     exec.forget(u.handle, frame);
+                    if e.plan_id != 0 {
+                        e.return_due(frame, SERVICE);
+                        continue;
+                    }
                     if world.home != 0 && !crate::squad::kinds::kind(u.ty).naval {
-                        e.op = OP_HOME;
-                        e.loan_from = 0;
-                        e.joined = frame;
+                        e.transfer(OP_HOME, world.frame, frame);
                         e.return_until = frame + p.repair_timeout;
                         mend::home(world, u, exec, frame);
                     } else {
                         // No home left. Release the unit to the reserve or pool.
                         crate::squad::reserve::after_repair(e, u, world, frame);
-                        e.op = crate::logic::op_after_repair(e.op, &[OP_HOME, OP_EMERGENCY, OP_RESERVE], OP_POOL);
-                        e.loan_from = 0;
-                        e.joined = frame;
+                        let to = crate::logic::op_after_repair(e.op, &[OP_HOME, OP_EMERGENCY, OP_RESERVE], OP_POOL);
+                        e.transfer(to, world.frame, frame);
                     }
                 }
                 RepairStep::None => {
@@ -638,6 +547,8 @@ impl Ops {
                     if needs_repair(u) && frame >= e.repair_rest
                         && !matches!(e.op, OP_EMERGENCY | OP_IVAN | OP_STEAL)
                         && mend::wants_trip(world, u)
+                        && !u.carried && u.mission != vera20k_sdk::prelude::Mission::Enter as i8
+                        && (e.plan_id == 0 || e.borrow(SERVICE, frame + p.repair_timeout, world.frame, frame))
                     {
                         e.repair_until = frame + p.repair_timeout;
                         mend::send(world, u, exec, frame, refused); // ft/k-crew K-03

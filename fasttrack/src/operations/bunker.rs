@@ -434,11 +434,13 @@ impl State {
 }
 
 /// Whether a unit of operation `op` may be taken for a bunker.
-fn takeable(ops: &Ops, op: u8, any: bool) -> bool {
+fn takeable(ops: &Ops, e: &super::Entry, any: bool) -> bool {
+    if !e.can_take(OP_POST, ops.now) { return false; }
+    let op = e.op;
     // ft/cap2: the shared rule (`claim::free`), plus this operation's
     // explicit pre-emption when any unit will do: the emergency force and
     // an attack gathering but not launched.
-    crate::operations::claim::free(ops, op)
+    crate::operations::claim::free(ops, e)
         || any && (op == OP_EMERGENCY || op == OP_ATTACK && !ops.ops[OP_ATTACK as usize].launched)
 }
 
@@ -676,12 +678,9 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
         let bound = st.crew_has(h);
         let e = &mut ops.roster[k];
         if bound && e.op != OP_POST {
-            e.op = OP_POST;
-            e.loan_from = 0;
-            e.joined = frame;
+            if !e.transfer(OP_POST, world.frame, frame) { continue; }
         } else if !bound && e.op == OP_POST {
-            e.op = OP_POOL;
-            e.joined = frame;
+            e.finish(OP_POST, world.frame, frame);
         }
     }
     charge(COST_STEP * (ops.len * 4) as i64);
@@ -771,7 +770,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 // A nearby mobile AA tank is a last resort for an existing
                 // vacancy. The AA planner drops members reassigned here.
                 let aa = p.kind == TANK && p.bunker != 0 && e.op == OP_AA;
-                if (!aa && !takeable(ops, e.op, any)) || e.repair_until > frame {
+                if !(aa && e.can_take(OP_POST, ops.now) || takeable(ops, e, any)) || e.repair_until > frame {
                     continue;
                 }
                 // A reactor takes idle initiates only: not from a home
@@ -806,9 +805,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 break;
             }
             let e = &mut ops.roster[best.3];
-            e.op = OP_POST;
-            e.loan_from = 0;
-            e.joined = frame;
+            if !e.transfer(OP_POST, world.frame, frame) { break; }
             let h = e.handle;
             let post = &mut st.posts[i];
             post.crew[post.crew_n] = h;
@@ -899,7 +896,7 @@ fn fill_cands(s: usize, ops: &Ops, world: &WorldView, p: &Post, any: bool, picke
                 continue;
             }
             all += 1;
-            if takeable(ops, e.op, any) && !u.carried && (p.zone < 0 || u.zone < 0 || u.zone == p.zone) {
+            if takeable(ops, &e, any) && !u.carried && (p.zone < 0 || u.zone < 0 || u.zone == p.zone) {
                 n += 1;
                 near = near.min(dist(u.cell, p.site));
             }
@@ -1052,7 +1049,7 @@ fn decide(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, fra
         for (i, e) in ops.roster[..ops.len].iter().enumerate() {
             let u = &world.own[e.idx as usize];
             if u.handle != e.handle || u.zone != zone || u.hp < 50 || u.carried || e.repair_until > frame
-                || !entry::spare(takeable(ops, e.op, true), st.crew_has(u.handle)) {
+                || !entry::spare(takeable(ops, &e, true), st.crew_has(u.handle)) {
                 continue;
             }
             if let Some(rank) = fill_rank(u.ty) {
@@ -1104,7 +1101,7 @@ fn decide(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, fra
             let crew_cost = i64::from(crate::util::type_info(t.conscript).cost) * t.cap as i64;
             let cost = i64::from(crate::util::type_info(t.bunker[BATTLE as usize]).cost) + crew_cost;
             if log_cands {
-                let have_crew = ops.roster[..ops.len].iter().filter(|e| crate::operations::claim::free(ops, e.op) && world.own[e.idx as usize].handle == e.handle && world.own[e.idx as usize].ty == t.conscript).count() as i64;
+                let have_crew = ops.roster[..ops.len].iter().filter(|e| crate::operations::claim::free(ops, e) && world.own[e.idx as usize].handle == e.handle && world.own[e.idx as usize].ty == t.conscript).count() as i64;
                 count_cands(st, world, BATTLE, zone, quota, battles, have_crew, anchor_for(BATTLE, battles), frame);
             }
             if battles < quota && prod.money >= cost {

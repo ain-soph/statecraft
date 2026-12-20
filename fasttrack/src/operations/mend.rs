@@ -163,15 +163,16 @@ fn unit(world: &WorldView, h: i64) -> Option<&OwnUnit> {
 }
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn idle_op(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn idle_op(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e)
 }
 
 fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
     if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
-        if e.op != op {
-            e.op = op;
-            e.joined = frame;
+        if op == OP_POOL {
+            e.finish(OP_MEND, ops.now, frame);
+        } else if e.op != op {
+            e.transfer(op, ops.now, frame);
         }
     }
 }
@@ -240,7 +241,7 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
             if t != 0 {
                 // Aboard an idle IFV already: a medic as it is.
                 let ok = get(Techno(t), Prop::Type).unwrap_or(0) == fv
-                    && ops.roster[..ops.len].iter().any(|e| e.handle == t && idle_op(ops, e.op));
+                    && ops.roster[..ops.len].iter().any(|e| e.handle == t && idle_op(ops, &e));
                 if ok {
                     add(st, ops, t, h, S_WORK, frame);
                 }
@@ -255,7 +256,7 @@ fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, 
             let mut best = (REACH * REACH + 1, 0i64);
             for e in &ops.roster[..ops.len] {
                 let v = &world.own[e.idx as usize];
-                if v.ty != fv || v.hp < 50 || !idle_op(ops, e.op) || v.zone != eu.zone {
+                if v.ty != fv || v.hp < 50 || !idle_op(ops, &e) || v.zone != eu.zone {
                     continue;
                 }
                 let d = dist2(v.cell, eu.cell);

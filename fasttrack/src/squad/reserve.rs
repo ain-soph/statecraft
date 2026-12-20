@@ -67,9 +67,7 @@ impl Slot for Entry {
         self.joined
     }
     fn put(&mut self, op: u8, origin: u8, frame: i32) {
-        self.op = op;
-        self.origin = origin;
-        self.joined = frame;
+        if self.transfer(op, self.epoch, frame) { self.origin = origin; }
     }
 }
 
@@ -95,7 +93,7 @@ pub fn abort(s: usize, ops: &mut Ops, world: &WorldView, op: u8, frame: i32) -> 
         // Borrow the fit flags first (the pass mutates the roster).
         let mut flags = [false; crate::perception::MAX_OWN];
         for (k, f) in flags[..len].iter_mut().enumerate() {
-            *f = fit(k);
+            *f = roster[k].can_take(OP_RESERVE, world.frame) && fit(k);
         }
         logic::abort_all(&mut ops.roster[..len], op, OP_RESERVE, |k| flags[k], frame)
     };

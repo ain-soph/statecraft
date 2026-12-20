@@ -1222,8 +1222,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     if f1.trk == 0 {
         for e in ops.roster[..ops.len].iter_mut() {
             if e.op == OP_FRONT {
-                e.op = OP_HOME;
-                e.joined = frame;
+                e.transfer(OP_HOME, world.frame, frame);
             }
         }
     } else if ops.ops[OP_HOME as usize].squad.mode == M_IDLE {
@@ -1239,7 +1238,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             let mut best = (i64::MAX, usize::MAX);
             for (k, e) in ops.roster[..ops.len].iter().enumerate() {
                 let u = &world.own[e.idx as usize];
-                if e.op != OP_HOME || u.handle != e.handle || u.air || u.hp <= 0 {
+                if !e.can_take(OP_FRONT, world.frame) || e.op != OP_HOME || u.handle != e.handle || u.air || u.hp <= 0 {
                     continue;
                 }
                 let d = dist2(u.cell, f1.stand);
@@ -1250,8 +1249,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             if best.1 == usize::MAX {
                 break;
             }
-            ops.roster[best.1].op = OP_FRONT;
-            ops.roster[best.1].joined = frame;
+            if !ops.roster[best.1].transfer(OP_FRONT, world.frame, frame) { break; }
             have += i64::from(ops.roster[best.1].value);
         }
         charge(COST_STEP * 3 * ops.len as i64);

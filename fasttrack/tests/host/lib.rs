@@ -54,3 +54,7 @@ pub mod slot;
 pub mod mirage;
 #[path = "../../src/operations/bunker/entry.rs"]
 pub mod bunker_entry;
+
+#[cfg(test)]
+#[path = "../../src/operations/binding.rs"]
+pub mod binding;

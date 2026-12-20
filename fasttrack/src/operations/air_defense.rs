@@ -36,7 +36,7 @@
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::{Rules, get, name_of};
 
-use super::{OP_AA, OP_ATTACK, OP_POOL, Ops};
+use super::{OP_AA, OP_ATTACK, Ops};
 use crate::exec::{COST_GET, COST_STEP, Exec, charge};
 use crate::logic::{HIT_AIR, WEAPON_KEYS};
 use crate::params::{parse_int, parse_pct};
@@ -970,8 +970,8 @@ fn stations(st: &mut State, world: &WorldView, frame: i32) {
 // ---------------------------------------------------------------- claim
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn claimable(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn claimable(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e)
 }
 
 /// Whether own unit `u` is mobile AA this operation takes: the side's AA
@@ -1003,6 +1003,18 @@ pub fn prepare(s: usize, world: &WorldView, frame: i32) {
     assess(st, world, frame);
     stations(st, world, frame);
     st.prepared = frame;
+}
+
+pub(super) fn attach_birth(s: usize, u: &OwnUnit, frame: i32) -> bool {
+    let st = state(s);
+    if st.m[..st.n].iter().any(|m| m.h == u.handle) { return true; }
+    if st.n == MAX_M { return false; }
+    let ship = kind_of(u.ty).is_some_and(ship_kind);
+    let role = if ship { R_SHIP } else { R_HOME };
+    st.m[st.n] = Member { h: u.handle, role, since: frame, station: if ship { st.yard } else { 0 }, spot: 0 };
+    st.n += 1;
+    st.claimed += 1;
+    true
 }
 
 pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
@@ -1055,13 +1067,12 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     let mut ships = st.m[..st.n].iter().filter(|m| m.role == R_SHIP).count() as i64;
     for i in 0..ops.len {
         let e = ops.roster[i];
-        if e.op == OP_AA || !claimable(ops, e.op) || e.repair_until > frame || st.n == MAX_M {
+        if e.op == OP_AA || !claimable(ops, &e) || e.repair_until > frame || st.n == MAX_M {
             continue;
         }
         let u = &world.own[e.idx as usize];
         if u.handle == e.handle && st.yard != 0 && air_now && ships < SHIPS_MOST && takes(u, true) && kind_of(u.ty).is_some_and(ship_kind) {
-            ops.roster[i].op = OP_AA;
-            ops.roster[i].joined = frame;
+            if !ops.roster[i].transfer(OP_AA, world.frame, frame) { continue; }
             st.m[st.n] = Member { h: u.handle, role: R_SHIP, since: frame, station: st.yard, spot: 0 };
             st.n += 1;
             st.claimed += 1;
@@ -1078,8 +1089,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         } else {
             continue;
         };
-        ops.roster[i].op = OP_AA;
-        ops.roster[i].joined = frame;
+        if !ops.roster[i].transfer(OP_AA, world.frame, frame) { continue; }
         st.m[st.n] = Member { h: u.handle, role, since: frame, station: 0, spot: 0 };
         st.n += 1;
         st.claimed += 1;
@@ -1110,8 +1120,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             break;
         }
         if let Some(i) = ops.roster[..ops.len].iter().position(|e| e.handle == m.h) {
-            ops.roster[i].op = OP_POOL;
-            ops.roster[i].joined = frame;
+            if !ops.roster[i].finish(OP_AA, world.frame, frame) { continue; }
         }
         rate -= r;
         st.m[k] = st.m[st.n - 1];

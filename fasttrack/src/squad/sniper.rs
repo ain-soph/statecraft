@@ -163,8 +163,8 @@ fn range() -> i64 {
 }
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn claimable(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn claimable(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e)
 }
 
 /// Enemy infantry the snipers can shoot: `(x, y, value, handle)`, the
@@ -259,16 +259,13 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         let u = &world.own[e.idx as usize];
         let inside = st.passengers[..st.npass].contains(&u.handle);
         let kiter = logic::is_kiter(u.ty == snipe, u.ty == fv_ty(), st.carries(u.handle), inside);
-        if kiter && claimable(ops, e.op) {
-            ops.roster[k].op = OP_SNIPER;
-            ops.roster[k].joined = frame;
-        } else if inside && claimable(ops, e.op) {
+        if kiter && claimable(ops, &e) {
+            ops.roster[k].transfer(OP_SNIPER, world.frame, frame);
+        } else if inside && claimable(ops, &e) {
             // A sniper riding an IFV: held here so no operation orders it.
-            ops.roster[k].op = OP_SNIPER;
-            ops.roster[k].joined = frame;
+            ops.roster[k].transfer(OP_SNIPER, world.frame, frame);
         } else if e.op == OP_SNIPER && !kiter && !inside && !boarding.contains(&u.handle) {
-            ops.roster[k].op = OP_POOL;
-            ops.roster[k].joined = frame;
+            ops.roster[k].transfer(OP_POOL, world.frame, frame);
         }
     }
     // 4. The kiter list, keeping each one's state.
@@ -312,7 +309,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         for k in 0..ops.len {
             let e = ops.roster[k];
             let u = &world.own[e.idx as usize];
-            if u.ty != fv_ty() || st.carries(u.handle) || taken.contains(&u.handle) || !(claimable(ops, e.op) || e.op == OP_SNIPER) {
+            if u.ty != fv_ty() || st.carries(u.handle) || taken.contains(&u.handle) || !(claimable(ops, &e) || e.op == OP_SNIPER) {
                 continue;
             }
             let dd = dist2(u.cell, ku.cell);
@@ -326,8 +323,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             charge(COST_GET);
             // ft/k-crew item 6: past 10 IFVs, half stay empty.
             if get(Techno(fv), Prop::PassengerCount).unwrap_or(1) == 0 && super::crew::may_board(s) {
-                ops.roster[best.1].op = OP_SNIPER;
-                ops.roster[best.1].joined = frame;
+                if !ops.roster[best.1].transfer(OP_SNIPER, world.frame, frame) { continue; }
                 st.k[i].board = fv;
                 st.k[i].board_since = frame;
                 st.boarded += 1;

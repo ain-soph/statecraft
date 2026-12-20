@@ -62,7 +62,11 @@ use crate::perception::MAX_OWN;
 
 /// A unit not out on a job: the pool, home guard, reserve, or an attack or
 /// harassment not launched. What an operation may claim from another.
-pub fn free(ops: &Ops, op: u8) -> bool {
+pub fn free(ops: &Ops, e: &super::Entry) -> bool {
+    e.can_take(OP_POOL, ops.now) && idle(ops, e.op)
+}
+
+fn idle(ops: &Ops, op: u8) -> bool {
     match op {
         OP_POOL | OP_HOME | OP_RESERVE => true,
         OP_ATTACK | OP_HARASS => !ops.ops[op as usize].engaged(),
@@ -120,7 +124,7 @@ pub fn class(ops: &Ops, op: u8) -> u8 {
         FREE
     } else if bound(op) {
         POST
-    } else if free(ops, op) {
+    } else if idle(ops, op) {
         IDLE
     } else if attacking(op) && ops.ops[op as usize].squad.mode == crate::logic::M_ENGAGE {
         FIGHT
@@ -154,7 +158,7 @@ pub fn note(ops: &Ops) {
     s.n = 0;
     for e in &ops.roster[..ops.len] {
         if s.n < s.units.len() {
-            let c = if e.repair_until > ops.now && !bound(e.op) { REPAIR } else { class(ops, e.op) };
+            let c = if e.repair_until > ops.now && !bound(e.op) { REPAIR } else if e.plan_id != 0 && !bound(e.op) && e.loan_reason == 0 { SPECIAL } else { class(ops, e.op) };
             s.units[s.n] = (e.handle, c);
             s.n += 1;
         }

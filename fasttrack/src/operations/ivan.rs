@@ -240,15 +240,16 @@ fn unit(world: &WorldView, h: i64) -> Option<&OwnUnit> {
 }
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn claimable(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn claimable(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e) || (e.op == OP_IVAN && e.can_take(OP_IVAN, ops.now))
 }
 
 fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
     if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
-        if e.op != op {
-            e.op = op;
-            e.joined = frame;
+        if op == OP_POOL {
+            e.finish(OP_IVAN, ops.now, frame);
+        } else if e.op != op {
+            e.transfer(op, ops.now, frame);
         }
     }
 }
@@ -359,7 +360,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
     // Ivans on foot that may leave what they do.
     for e in &ops.roster[..ops.len] {
         let u = &world.own[e.idx as usize];
-        if u.ty == ty(TY_IVAN) && !u.carried && u.hp > 50 && (claimable(ops, e.op) || e.op == OP_IVAN) && t.nivan < MAX_IVANS {
+        if u.ty == ty(TY_IVAN) && !u.carried && u.hp > 50 && (claimable(ops, &e) || e.op == OP_IVAN) && t.nivan < MAX_IVANS {
             t.ivans[t.nivan] = u.handle;
             t.nivan += 1;
         }
@@ -374,7 +375,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
     let mut htk = 0;
     for e in &ops.roster[..ops.len] {
         let u = &world.own[e.idx as usize];
-        if u.ty == ty(TY_HTK) && !u.carried && u.hp > 70 && claimable(ops, e.op) && near(u.cell) {
+        if u.ty == ty(TY_HTK) && !u.carried && u.hp > 70 && claimable(ops, &e) && near(u.cell) {
             charge(COST_GET);
             if get(Techno(u.handle), Prop::PassengerCount).unwrap_or(1) == 0 {
                 htk = u.handle;
@@ -393,7 +394,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
                 && u.ty != ty(TY_IVAN)
                 && type_info(u.ty).cost <= CHEAP_INFANTRY
                 && !production::class(u.ty).guard
-                && claimable(ops, e.op)
+                && claimable(ops, &e)
                 && near(u.cell)
             {
                 riders[nr] = u.handle;
@@ -421,7 +422,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
         for e in &ops.roster[..ops.len] {
             let u = &world.own[e.idx as usize];
             let cost = type_info(u.ty).cost;
-            if u.category != 1 || u.air || u.carried || u.hp < 90 || cost > CHEAP_VEHICLE || !claimable(ops, e.op) || !near(u.cell) || u.zone != world.home_zone {
+            if u.category != 1 || u.air || u.carried || u.hp < 90 || cost > CHEAP_VEHICLE || !claimable(ops, &e) || !near(u.cell) || u.zone != world.home_zone {
                 continue;
             }
             let key = cost * 100 - u.speed;

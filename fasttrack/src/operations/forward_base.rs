@@ -16,7 +16,7 @@
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 
-use super::{OP_FWDBASE, OP_POOL, Ops};
+use super::{OP_FWDBASE, Ops};
 use crate::exec::{COST_FIND_PAGE, COST_FIND_ROW, COST_GET, COST_ORDER, COST_STEP, Exec, charge};
 use crate::perception::WorldView;
 use crate::production::{self, Prod};
@@ -447,7 +447,7 @@ fn look(s: usize, prod: &Prod, world: &WorldView, frame: i32) {
 fn claim(ops: &mut Ops, world: &WorldView, at: i64, frame: i32) -> usize {
     let mut pick = [(i64::MAX, 0usize); ESCORTS];
     for (i, e) in ops.roster[..ops.len].iter().enumerate() {
-        let free = super::claim::free(ops, e.op);
+        let free = super::claim::free(ops, e);
         let Some(u) = world.own.get(usize::from(e.idx)) else { continue };
         if !free || u.handle != e.handle || u.air || u.support || !u.armed || u.carried || crate::squad::kinds::kind(u.ty).naval {
             continue;
@@ -468,8 +468,7 @@ fn claim(ops: &mut Ops, world: &WorldView, at: i64, frame: i32) -> usize {
             continue;
         }
         let e = &mut ops.roster[i];
-        e.op = OP_FWDBASE;
-        e.joined = frame;
+        if !e.transfer(OP_FWDBASE, world.frame, frame) { continue; }
         n += 1;
     }
     n
@@ -644,7 +643,7 @@ fn done(s: usize, prod: &mut Prod, ops: &mut Ops, frame: i32, why: &str) {
         prod.hold[1] = 0;
     }
     for e in ops.roster[..ops.len].iter_mut().filter(|e| e.op == OP_FWDBASE) {
-        e.op = OP_POOL;
+        e.finish(OP_FWDBASE, ops.now, frame);
     }
     Line::new()
         .text("SC fwdbase done f=")

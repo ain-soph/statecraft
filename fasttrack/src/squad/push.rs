@@ -297,7 +297,7 @@ fn launch_check(naval: bool, ops: &Ops, world: &WorldView, with_reserve: bool, p
                 || e.op == op
                 || (e.op == OP_RESERVE && e.origin != OP_SNIPER && !(e.origin == OP_PUSH && is_arty(false, world, u)))
                 || (e.op == OP_ATTACK && attack_ok);
-            if !source || (u.category == 0) == vehicles || !escort_fit(naval, world, u) || e.repair_until > ops.now {
+            if !e.can_take(op, world.frame) || !source || (u.category == 0) == vehicles || !escort_fit(naval, world, u) || e.repair_until > ops.now {
                 continue;
             }
             if naval && water(u.cell) != zone {
@@ -357,9 +357,8 @@ pub fn claim_arty(s: usize, naval: bool, ops: &mut Ops, world: &WorldView, frame
     }
     for k in 0..ops.len {
         let e = ops.roster[k];
-        if arty_claimable(ops, e.op) && is_arty(naval, world, &world.own[e.idx as usize]) {
-            ops.roster[k].op = op_of(naval);
-            ops.roster[k].joined = frame;
+        if e.can_take(op_of(naval), world.frame) && arty_claimable(ops, e.op) && is_arty(naval, world, &world.own[e.idx as usize]) {
+            ops.roster[k].transfer(op_of(naval), world.frame, frame);
         }
     }
     charge(COST_STEP * 2 * ops.len as i64);
@@ -427,9 +426,7 @@ pub fn plan(s: usize, naval: bool, ops: &mut Ops, world: &WorldView, frame: i32)
                 return;
             }
             for &k in &picks[..n] {
-                ops.roster[k].op = op_id;
-                ops.roster[k].origin = 0;
-                ops.roster[k].joined = frame;
+                if ops.roster[k].transfer(op_id, world.frame, frame) { ops.roster[k].origin = 0; }
             }
             st.mode = P_MARCH;
             st.objective = goal;

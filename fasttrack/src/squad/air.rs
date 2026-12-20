@@ -640,9 +640,8 @@ pub fn claim(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     }
     for k in 0..ops.len {
         let e = ops.roster[k];
-        if crate::operations::claim::free(ops, e.op) && is_jet(world.own[e.idx as usize].ty) {
-            ops.roster[k].op = OP_AIR;
-            ops.roster[k].joined = frame;
+        if crate::operations::claim::free(ops, &e) && is_jet(world.own[e.idx as usize].ty) {
+            ops.roster[k].transfer(OP_AIR, world.frame, frame);
         }
     }
     charge(COST_STEP * 2 * ops.len as i64);

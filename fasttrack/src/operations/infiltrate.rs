@@ -243,15 +243,16 @@ fn unit(world: &WorldView, h: i64) -> Option<&OwnUnit> {
 }
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn claimable(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn claimable(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e) || (e.op == OP_STEAL && e.can_take(OP_STEAL, ops.now))
 }
 
 fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
     if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
-        if e.op != op {
-            e.op = op;
-            e.joined = frame;
+        if op == OP_POOL {
+            e.finish(OP_STEAL, ops.now, frame);
+        } else if e.op != op {
+            e.transfer(op, ops.now, frame);
         }
     }
 }
@@ -453,7 +454,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
                 continue;
             }
             let ifv = if carrier != 0 {
-                let ok = ops.roster[..ops.len].iter().any(|e| e.handle == carrier && (claimable(ops, e.op) || e.op == OP_STEAL));
+                let ok = ops.roster[..ops.len].iter().any(|e| e.handle == carrier && (claimable(ops, &e) || e.op == OP_STEAL));
                 if !ok {
                     continue;
                 }
@@ -463,7 +464,7 @@ fn start(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32)
                 let mut best = (i64::MAX, 0i64);
                 for e in &ops.roster[..ops.len] {
                     let u = &world.own[e.idx as usize];
-                    if u.ty != fv() || u.carried || u.hp < 70 || !claimable(ops, e.op) || used_ifv.contains(&u.handle) || !near(u.cell) {
+                    if u.ty != fv() || u.carried || u.hp < 70 || !claimable(ops, &e) || used_ifv.contains(&u.handle) || !near(u.cell) {
                         continue;
                     }
                     if riders[..nr].iter().any(|x| x.1 == u.handle) {

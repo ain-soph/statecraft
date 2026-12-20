@@ -386,7 +386,7 @@ impl Strategy {
                 || (e.op == OP_ATTACK && ops.ops[OP_ATTACK as usize].squad.mode == M_IDLE);
             let close = dist2(u.cell, at) <= near * near || dist2(u.cell, world.home) <= world.home_radius * world.home_radius;
             if op_idle && close {
-                ops.borrow(k);
+                ops.borrow(k, world, frame);
             }
         }
         if self.level == THREATENED {
@@ -395,7 +395,7 @@ impl Strategy {
         // Critical: raids come home.
         for k in 0..ops.len {
             if ops.roster[k].op == OP_HARASS {
-                ops.borrow(k);
+                ops.borrow(k, world, frame);
             }
         }
         // The main attack: back when in time and worth it, or trade.
@@ -442,8 +442,7 @@ impl Strategy {
             let mut n = 0;
             for k in 0..ops.len {
                 if ops.roster[k].op == OP_ATTACK {
-                    ops.borrow(k);
-                    n += 1;
+                    n += i64::from(ops.borrow(k, world, frame));
                 }
             }
             if n > 0 {

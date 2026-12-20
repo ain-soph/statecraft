@@ -509,8 +509,7 @@ pub fn guard(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame
                 continue;
             }
             if owned < need && e.op == super::OP_POOL && e.repair_until <= frame && u.zone == world.home_zone {
-                ops.roster[k].op = OP_HOME;
-                ops.roster[k].joined = frame;
+                ops.roster[k].transfer(OP_HOME, world.frame, frame);
                 owned += i64::from(e.value);
                 n += 1;
                 v += i64::from(u.value);

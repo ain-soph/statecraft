@@ -151,16 +151,17 @@ fn carrier(s: usize, h: i64) -> bool {
 
 fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
     if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
-        if e.op != op {
-            e.op = op;
-            e.joined = frame;
+        if op == OP_POOL {
+            e.finish(OP_CREW, ops.now, frame);
+        } else if e.op != op {
+            e.transfer(op, ops.now, frame);
         }
     }
 }
 
 /// ft/cap2: the one ownership rule (`operations::claim::free`).
-fn idle_op(ops: &Ops, op: u8) -> bool {
-    crate::operations::claim::free(ops, op)
+fn idle_op(ops: &Ops, e: &crate::operations::Entry) -> bool {
+    crate::operations::claim::free(ops, e)
 }
 
 /// Operations phase, before the snipers board: the census, and the IFVs
@@ -236,7 +237,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         let e = ops.roster[k];
         let u = world.own[e.idx as usize];
         let class = crew_class(u.ty);
-        if !(class == CREW_AI || class == CREW_TESLA) || u.carried || u.hp <= 0 || !idle_op(ops, e.op) || busy.contains(&u.handle) {
+        if !(class == CREW_AI || class == CREW_TESLA) || u.carried || u.hp <= 0 || !idle_op(ops, &e) || busy.contains(&u.handle) {
             continue;
         }
         // K-04: a unit we mind-control does not board; a SEAL or Tanya
@@ -248,7 +249,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         for j in 0..ops.len {
             let f = ops.roster[j];
             let v = &world.own[f.idx as usize];
-            if v.ty != fv || v.hp < 50 || !idle_op(ops, f.op) || busy.contains(&v.handle) || v.zone != u.zone || carrier(s, v.handle) {
+            if v.ty != fv || v.hp < 50 || !idle_op(ops, &f) || busy.contains(&v.handle) || v.zone != u.zone || carrier(s, v.handle) {
                 continue;
             }
             let dd = dist2(v.cell, u.cell);
@@ -334,8 +335,7 @@ pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, fram
                 .log();
             for h in [b.rider, b.ifv] {
                 if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h && e.op == OP_CREW) {
-                    e.op = OP_POOL;
-                    e.joined = frame;
+                    e.transfer(OP_POOL, world.frame, frame);
                 }
             }
             st.boards[k] = st.boards[st.nb - 1];
