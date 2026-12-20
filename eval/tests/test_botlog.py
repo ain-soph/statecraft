@@ -556,5 +556,128 @@ class Econ(Base):
         self.assertEqual(len(buf.getvalue().splitlines()), len(incs))
 
 
+# One real line of each lane kind (sim-bench / scn smokes of ft/main and its lanes, 2026-12-19).
+LANE_SAMPLES = {
+    'd3_cand': 'SC d3 cand f=1086 seat=0 trk=1 own=0 val=7000 fd=26 rate=49 eta=448 army_eta=272 arr=0 sel=0 '
+               'entr=43,64 stand=39,60 fb=29,56',
+    'd3_in': 'SC d3 in f=1053 seat=0 trk=1 own=0 val=5250 fd=28 rate=49 eta=489 at=66,79 entr=43,64 def=38,59 '
+             'stand=39,60 key=27,55',
+    'd3_post': 'SC d3 post f=1056 seat=0 front=0 trk=1 score=7276 fallback=0 army_eta=236 en_eta=489 stand=39,60 '
+               'entr=43,64 def=38,59 from=31,52',
+    'd3_ready': 'SC d3 ready f=1644 seat=0 front=1 trk=2 took=558 fallback=0 army_eta=381 en_eta=530 en_left=-1 '
+                'val=1250 stand=45,40',
+    'd3_arrive': 'SC d3 arrive f=1383 seat=0 trk=1 val=4375 since_in=330 at=41,66',
+    'd3_repel': 'SC d3 repel f=1713 seat=0 trk=3 peak=4987 now=875 rate=-39 at=46,45',
+    'd3_out': 'SC d3 out f=1713 seat=0 trk=3 why=2 val=875 rate=-39 fd=8 at=46,45',
+    'd3_gone': 'SC d3 gone f=1503 seat=0 trk=2 arrived=0 peak=5250 last=875',
+    'd3_clear': 'SC d3 clear f=1836 seat=0 front=0 trk=5 stand=39,60',
+    'd3_status': 'SC d3 f=12 seat=0 field=5 builds=0 trk=0 inc=0 ins=0 outs=0 arr=0 ready=0 late=0 fallb=0 rer=0 '
+                 'split=0 repel=0 f0=0,0 f1=0,0',
+    'aa_status': 'SC aa f=12 seat=0 ready=1 kirov_mem=2 air_hp=4000 need=7407 have=0 fixed=0 fixed_n=0 raids=0 '
+                 'bombs=0 home=0 escort=0 icpt=0 ship=0 escort_want=0 claimed=0 released=0 asked=0 attacks=0 '
+                 'sidesteps=0 ship_rate=0 ship_counted=0',
+    'aa_tower': 'SC aa tower f=846 cell=79,84 dir=75,80 cos_pct=116 out=4',
+    'aa_status2': 'SC aa2 f=912 seat=0 icpt_go=0 icpt_contacts=0 icpt_done=0 icpt_aborts=0 stay_danger=0 '
+                  'stay_late=0 stay_weak=0 held_fire=0 leaps=3 mid=75,80 err_n=2 err_curved=0 err_straight=0 '
+                  'dir=76,81',
+    'march_status': 'SC march f=1209 seat=0 paths=0 loops=0 wps=0 issue_rf=0 commits=0 rf_wp=0 rf_conn=0 '
+                    'rf_commit=0 arrived=0 stagger=0 cleared=0 expired=0 stalls=1 recovered=1 stragglers=0 waves=0 '
+                    'absorbed=0 routes=1 leashed=8 max_ahead=9 why=1:2,3:1,',
+    'air_threat': 'SC air threat f=640 built=600 h=1234 x=80 y=85 r=9 f=1700 unit=0',
+    'air_loss': 'SC air loss f=2213 seat=0 jet=4567 killer=890 kty=NAFLAK kat=70,82',
+    'air_loss2': 'SC air loss2 jet=4567 en_now=0 bld_now=1 in_snap=1 snap_f=2190 snap_n=31 built_at=1800 in_map=1 '
+                 'map_reach=8 map_rate=1700 anti_air=1 armed=1 hits=3 reach=8 rate=1700 en_len=40 en_bld_len=22',
+    'site_cand': 'SC expand f=4527 seat=0 why=3 top=16 small=4 danger=11 most_field=17100 least_danger=200 '
+                 'best_field=11900 pays=1 site=0 money=4023 lost=0 sites=0 nosite=0',
+}
+
+
+class Lanes(Base):
+    def test_every_kind_has_a_sample_that_reads(self):
+        self.assertEqual(set(LANE_SAMPLES), set(botlog.LANES))
+        for kind, body in LANE_SAMPLES.items():
+            got, f = botlog.parse_lane(body)
+            self.assertEqual(got, kind)
+            self.assertEqual(list(f)[:len(botlog.LANES[kind][3])], [n for _, _, n in botlog.LANES[kind][3]])
+
+    def test_fam_words_are_schema_words(self):
+        fams = botlog.SCHEMA.vocabs['fam']
+        for kind, (_prefix, fam, _act, _spec) in botlog.LANES.items():
+            self.assertIn(fam, fams, kind)
+        # Appended at the end: the D1/L2 words keep their indices (eval/features.py one-hot).
+        self.assertEqual(fams[-3:], ['front', 'aa', 'site'])
+        self.assertEqual(fams.index('prod_nav'), 40)
+
+    def test_values(self):
+        _, f = botlog.parse_lane(LANE_SAMPLES['d3_cand'])
+        self.assertEqual((f['f'], f['seat'], f['sel'], f['entr'], f['fb']), (1086, 0, 0, (43, 64), (29, 56)))
+        _, f = botlog.parse_lane(LANE_SAMPLES['d3_ready'])
+        self.assertEqual(f['en_left'], -1)
+        _, f = botlog.parse_lane(LANE_SAMPLES['march_status'])
+        self.assertEqual(f['why'], '1:2,3:1,')
+        _, f = botlog.parse_lane(LANE_SAMPLES['march_status'].rsplit(' ', 1)[0] + ' why=')
+        self.assertEqual(f['why'], '')
+        # The threat's second `f` is its fire rate.
+        _, f = botlog.parse_lane(LANE_SAMPLES['air_threat'])
+        self.assertEqual((f['f'], f['rate']), (640, 1700))
+        _, f = botlog.parse_lane(LANE_SAMPLES['air_loss'])
+        self.assertEqual((f['kty'], f['kat']), ('NAFLAK', (70, 82)))
+
+    def test_longest_prefix_and_unknown_kinds(self):
+        self.assertEqual(botlog.lane_kind(LANE_SAMPLES['air_loss2']), 'air_loss2')
+        self.assertEqual(botlog.lane_kind(LANE_SAMPLES['aa_status2']), 'aa_status2')
+        self.assertEqual(botlog.lane_kind('SC aa icpt weak f=1626 lead=780 rate=5600 need=7407'), None)
+        self.assertEqual(botlog.lane_kind('SC d3 map f=642 seat=0 ox=-37 oy=-14 step=2 n=65 home=27,50'), None)
+        self.assertIsNone(botlog.parse_lane('SC status f=900 seat=0'))
+
+    def test_bad_lines(self):
+        body = LANE_SAMPLES['d3_cand']
+        with self.assertRaises(botlog.LaneError) as e:
+            botlog.parse_lane(body.replace('val=7000', 'val=x'))
+        self.assertEqual((e.exception.code, e.exception.at), ('value', 4))
+        with self.assertRaises(botlog.LaneError) as e:
+            botlog.parse_lane(body.replace(' fd=26', ''))
+        self.assertEqual((e.exception.code, e.exception.at), ('field', 5))
+        with self.assertRaises(botlog.LaneError) as e:
+            botlog.parse_lane(body.replace('stand=39,60', 'stand=39'))
+        self.assertEqual(e.exception.code, 'value')
+        with self.assertRaises(botlog.LaneError) as e:
+            botlog.parse_lane(body + ' oops')
+        self.assertEqual(e.exception.code, 'text')
+
+    def test_a_field_added_after_the_known_ones_is_kept(self):
+        _, f = botlog.parse_lane(LANE_SAMPLES['d3_clear'] + ' took=12 at=3,4 why=gone seat=1')
+        self.assertEqual((f['took'], f['at'], f['why'], f['seat_8']), (12, (3, 4), 'gone', 1))
+
+    def test_run_rows_and_cli(self):
+        b = Lines()
+        b.sc(0, 'hi', 'house=2 mask=15 diag=7 cgap=90 cap=31 build=0000abcd')
+        for t, kind in enumerate(LANE_SAMPLES, 1):
+            b.raw(t * 10, LANE_SAMPLES[kind])
+        b.raw(500, LANE_SAMPLES['d3_out'].replace('why=2', 'why=two'))
+        b.raw(510, 'SC status f=900 seat=0 level=0')
+        path = self.write('\n'.join(b.out + end_lines()) + '\n')
+        run = botlog.read_run(path)
+        seat = run['seats'][1]
+        self.assertEqual(seat.text, len(LANE_SAMPLES) + 2)
+        self.assertEqual(len(seat.lanes), len(LANE_SAMPLES))
+        self.assertEqual([(t, e.code) for t, _, e in seat.lane_bad], [(500, 'value')])
+        rows = botlog.lanes(run)
+        self.assertEqual([r['kind'] for r in rows], list(LANE_SAMPLES))
+        self.assertEqual((rows[0]['fam'], rows[0]['act'], rows[0]['tick']), ('front', 'cand', 10))
+        self.assertEqual([r['act'] for r in botlog.lanes(run, {'aa_tower', 'site_cand'})], ['tower', 'cand'])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(botlog.main(['check', path]), 1)
+        self.assertIn(f'{len(LANE_SAMPLES)} lane line(s), 1 invalid lane line(s)', buf.getvalue())
+        self.assertIn('lane d3_out value(3)', buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(botlog.main(['lanes', path, '--kind', 'march_status']), 0)
+        (line,) = buf.getvalue().splitlines()
+        row = json.loads(line)
+        self.assertEqual((row['fam'], row['act'], row['f']['leashed']), ('waypoint', 'status', 8))
+
+
 if __name__ == '__main__':
     unittest.main()

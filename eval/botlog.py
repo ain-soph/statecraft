@@ -14,6 +14,8 @@
     python3 eval/botlog.py econ LOG...                         economy forecast (FASTTRACK L2): one JSON object per
                                                                mining summary (`ft op=0 g=gm/gx`) with income
                                                                labels 1800/3600/7200 frames on and the income break
+    python3 eval/botlog.py lanes LOG... [--kind K]...           lane text lines (FASTTRACK D3/Y/M/T1/J, `LANES`): one
+                                                               JSON object per line with its fam, act and fields
 
 A LOG is one sim-bench output. Bot lines reach it as U1's `module_log tick=N <file> (seat L): <body>` (vera20k
 6fe0d88f4e; L is the engine's launch seat); the `bot seat=N ... launch_seat=L` end line maps L to the --bot seat N.
@@ -257,6 +259,155 @@ def parse_module_log(line):
     return ('module', tick, rest)
 
 
+# ------------------------------------------------------------------------------------- lane text lines
+
+# The FASTTRACK lanes after D1/L2 log their decisions and state as text lines (`SC <lane> ...`), not SC1 records.
+# `LANES` is their vocabulary: each kind's line prefix, the SC1 `fam` word it belongs to (schema vocabulary; M's
+# march is `waypoint`, T1's air strike `air`), its `act` (what the line is: a candidate, an event, a status) and
+# its leading fields in order as (key in the line, type, name in the row). Types: `i` integer, `pt` a cell `x,y`,
+# `s` text without spaces (may be empty). A line of a known kind must carry these fields in this order; fields
+# after them (a lane adding one) are kept with a guessed type. Lines of other kinds stay plain text.
+_F = ('f', 'i', 'f')
+_SEAT = ('seat', 'i', 'seat')
+
+
+def _ints(*names):
+    return tuple((n, 'i', n) for n in names)
+
+
+def _pts(*names):
+    return tuple((n, 'pt', n) for n in names)
+
+
+LANES = OrderedDict([
+    # D3 (ft/d3-anticipate): incoming ground attacks, the fronts. Candidate: one per incoming track, `sel` its
+    # front (-1 none, 0 home guard, 1 second front).
+    ('d3_cand', ('SC d3 cand ', 'front', 'cand',
+                 (_F, _SEAT) + _ints('trk', 'own', 'val', 'fd', 'rate', 'eta', 'army_eta', 'arr', 'sel')
+                 + _pts('entr', 'stand', 'fb'))),
+    ('d3_in', ('SC d3 in ', 'front', 'in',
+               (_F, _SEAT) + _ints('trk', 'own', 'val', 'fd', 'rate', 'eta') + _pts('at', 'entr', 'def', 'stand', 'key'))),
+    ('d3_post', ('SC d3 post ', 'front', 'post',
+                 (_F, _SEAT) + _ints('front', 'trk', 'score', 'fallback', 'army_eta', 'en_eta')
+                 + _pts('stand', 'entr', 'def', 'from'))),
+    ('d3_ready', ('SC d3 ready ', 'front', 'ready',
+                  (_F, _SEAT) + _ints('front', 'trk', 'took', 'fallback', 'army_eta', 'en_eta', 'en_left', 'val')
+                  + _pts('stand'))),
+    ('d3_arrive', ('SC d3 arrive ', 'front', 'arrive', (_F, _SEAT) + _ints('trk', 'val', 'since_in') + _pts('at'))),
+    ('d3_repel', ('SC d3 repel ', 'front', 'repel', (_F, _SEAT) + _ints('trk', 'peak', 'now', 'rate') + _pts('at'))),
+    ('d3_out', ('SC d3 out ', 'front', 'out', (_F, _SEAT) + _ints('trk', 'why', 'val', 'rate', 'fd') + _pts('at'))),
+    ('d3_gone', ('SC d3 gone ', 'front', 'gone', (_F, _SEAT) + _ints('trk', 'arrived', 'peak', 'last'))),
+    ('d3_clear', ('SC d3 clear ', 'front', 'clear', (_F, _SEAT) + _ints('front', 'trk') + _pts('stand'))),
+    ('d3_status', ('SC d3 f=', 'front', 'status',
+                   (_F, _SEAT) + _ints('field', 'builds', 'trk', 'inc', 'ins', 'outs', 'arr', 'ready', 'late', 'fallb',
+                                       'rer', 'split', 'repel') + _pts('f0', 'f1'))),
+    # Y (ft/y-aa): the mobile anti-air's status lines and the AA towers' aim.
+    ('aa_status', ('SC aa f=', 'aa', 'status',
+                   (_F, _SEAT) + _ints('ready', 'kirov_mem', 'air_hp', 'need', 'have', 'fixed', 'fixed_n', 'raids',
+                                       'bombs', 'home', 'escort', 'icpt', 'ship', 'escort_want', 'claimed',
+                                       'released', 'asked', 'attacks', 'sidesteps', 'ship_rate', 'ship_counted'))),
+    ('aa_tower', ('SC aa tower ', 'aa', 'tower', (_F,) + _pts('cell', 'dir') + _ints('cos_pct', 'out'))),
+    ('aa_status2', ('SC aa2 f=', 'aa', 'status2',
+                    (_F, _SEAT) + _ints('icpt_go', 'icpt_contacts', 'icpt_done', 'icpt_aborts', 'stay_danger',
+                                        'stay_late', 'stay_weak', 'held_fire', 'leaps') + _pts('mid')
+                    + _ints('err_n', 'err_curved', 'err_straight') + _pts('dir'))),
+    # M (ft/m-march): the march's status line; `why` the progress watchdog's reasons `k:n,`.
+    ('march_status', ('SC march f=', 'waypoint', 'status',
+                      (_F, _SEAT) + _ints('paths', 'loops', 'wps', 'issue_rf', 'commits', 'rf_wp', 'rf_conn',
+                                          'rf_commit', 'arrived', 'stagger', 'cleared', 'expired', 'stalls',
+                                          'recovered', 'stragglers', 'waves', 'absorbed', 'routes', 'leashed',
+                                          'max_ahead') + (('why', 's', 'why'),))),
+    # T1 (ft/t1-air): the air field's threats (feature airtrace) and a lost jet (`air loss2`: what the field knew
+    # of its killer; no frame field, the line's tick is the frame).
+    ('air_threat', ('SC air threat ', 'air', 'threat',
+                    (_F,) + _ints('built', 'h', 'x', 'y', 'r') + (('f', 'i', 'rate'),) + _ints('unit'))),
+    ('air_loss', ('SC air loss ', 'air', 'loss',
+                  (_F, _SEAT) + _ints('jet', 'killer') + (('kty', 's', 'kty'),) + _pts('kat'))),
+    ('air_loss2', ('SC air loss2 ', 'air', 'loss2',
+                   _ints('jet', 'en_now', 'bld_now', 'in_snap', 'snap_f', 'snap_n', 'built_at', 'in_map', 'map_reach',
+                         'map_rate', 'anti_air', 'armed', 'hits', 'reach', 'rate', 'en_len', 'en_bld_len'))),
+    # J (ft/j-place on ft/main): the expansion site search, one line a check (fields by danger, the best field,
+    # whether it pays and has a deploy site).
+    ('site_cand', ('SC expand f=', 'site', 'cand',
+                   (_F, _SEAT) + _ints('why', 'top', 'small', 'danger', 'most_field', 'least_danger', 'best_field',
+                                       'pays', 'site', 'money', 'lost', 'sites', 'nosite'))),
+])
+LANE_INT = re.compile(r'-?[0-9]+\Z')
+LANE_PT = re.compile(r'(-?[0-9]+),(-?[0-9]+)\Z')
+
+
+class LaneError(ValueError):
+    """Why a line of a known lane kind does not read: `code` (`field` a missing or misnamed field, `value` a value
+    of the wrong type, `text` a word that is not key=value), `at` the field index."""
+
+    def __init__(self, code, at=None):
+        super().__init__(code if at is None else f'{code}({at})')
+        self.code = code
+        self.at = at
+
+
+def lane_kind(body):
+    """The `LANES` kind of a line body, or None. The longest matching prefix wins (`SC air loss2` over `SC air
+    loss`)."""
+    best = None
+    for kind, (prefix, *_rest) in LANES.items():
+        if body.startswith(prefix) and (best is None or len(prefix) > len(LANES[best][0])):
+            best = kind
+    return best
+
+
+def _lane_value(text, ty):
+    if ty == 'i':
+        return int(text) if LANE_INT.match(text) else None
+    if ty == 'pt':
+        m = LANE_PT.match(text)
+        return (int(m.group(1)), int(m.group(2))) if m else None
+    return text
+
+
+def parse_lane(body, kind=None):
+    """(kind, fields OrderedDict) of a lane line body; LaneError if a known kind's line does not read, None if the
+    line is no known kind."""
+    kind = kind or lane_kind(body)
+    if kind is None:
+        return None
+    prefix, _fam, _act, spec = LANES[kind]
+    # The prefix's own `f=` (status lines) belongs to the fields.
+    rest = body[len(prefix) - 2:] if prefix.endswith('f=') else body[len(prefix):]
+    words = rest.split(' ')
+    f = OrderedDict()
+    for i, (key, ty, name) in enumerate(spec):
+        if i >= len(words) or not words[i].startswith(key + '='):
+            raise LaneError('field', i)
+        v = _lane_value(words[i][len(key) + 1:], ty)
+        if v is None:
+            raise LaneError('value', i)
+        f[name] = v
+    for i, w in enumerate(words[len(spec):], len(spec)):
+        key, eq, text = w.partition('=')
+        if not eq or not key:
+            raise LaneError('text', i)
+        for ty in ('i', 'pt', 's'):
+            v = _lane_value(text, ty)
+            if v is not None:
+                break
+        f[key if key not in f else f'{key}_{i}'] = v
+    return kind, f
+
+
+def lanes(run, kinds=None):
+    """Every lane line of `run` (`read_run`) in log order: {file, seat, tick, kind, fam, act, f}."""
+    out = []
+    for seat in run['seats'].values():
+        for tick, kind, f in seat.lanes:
+            if kinds and kind not in kinds:
+                continue
+            _prefix, fam, act, _spec = LANES[kind]
+            out.append(OrderedDict([('file', run['path']), ('seat', seat.key), ('tick', tick), ('kind', kind),
+                                    ('fam', fam), ('act', act), ('f', f)]))
+    return out
+
+
 # ----------------------------------------------------------------------------------------------- one run
 
 class SeatLog:
@@ -268,6 +419,8 @@ class SeatLog:
         self.ticks = []      # module_log tick of each Rec
         self.text = 0        # other lines of this bot (banter, legacy `SC ...` lines)
         self.bad = []        # (tick, body, LineError)
+        self.lanes = []      # (tick, kind, fields) of the text lines of a `LANES` kind
+        self.lane_bad = []   # (tick, body, LaneError)
         self.q_jumps = []    # (tick of the line before, tick of this line, lines missing in between)
         self.nolog = True    # no line at all from this seat
         self._q = None
@@ -277,6 +430,12 @@ class SeatLog:
         self.nolog = False
         if not is_sc1(body, schema):
             self.text += 1
+            kind = lane_kind(body)
+            if kind is not None:
+                try:
+                    self.lanes.append((tick,) + parse_lane(body, kind))
+                except LaneError as e:
+                    self.lane_bad.append((tick, body, e))
             return
         try:
             rec = parse_body(body, schema)
@@ -701,16 +860,23 @@ def main(argv=None):
     dc.add_argument('logs', nargs='+')
     ec = sub.add_parser('econ', help='economy forecast: mining summaries with income labels (JSON lines)')
     ec.add_argument('logs', nargs='+')
+    ln = sub.add_parser('lanes', help='lane text lines (D3/Y/M/T1/J) with fam, act and fields (JSON lines)')
+    ln.add_argument('logs', nargs='+')
+    ln.add_argument('--kind', action='append', choices=list(LANES))
     args = ap.parse_args(argv)
 
     if args.cmd == 'check':
-        bad = mism = 0
+        bad = mism = lane_bad = lane_n = 0
         for path in args.logs:
             run = read_run(path)
             for seat in run['seats'].values():
                 for tick, body, err in seat.bad:
                     print(f'{path}: tick={tick} seat={seat.key}: {err}: {body}')
                     bad += 1
+                for tick, body, err in seat.lane_bad:
+                    print(f'{path}: tick={tick} seat={seat.key}: lane {lane_kind(body)} {err}: {body}')
+                    lane_bad += 1
+                lane_n += len(seat.lanes)
                 for before, tick, n in seat.q_jumps:
                     print(f'{path}: ticks {before}..{tick} seat={seat.key}: {n} line(s) lost (q jump)')
             for tick in run['full']:
@@ -720,8 +886,9 @@ def main(argv=None):
                     print(f"{path}: seat={row['seat']}: {row['eng_closed']} engagements of closed operations "
                           f"(parser) vs sum of oc eng= {row['eng_oc']} (eng_mismatch)")
                     mism += 1
-        print(f'check: {len(args.logs)} file(s), {bad} invalid SC1 line(s), {mism} engagement count mismatch(es)')
-        return 1 if bad or mism else 0
+        print(f'check: {len(args.logs)} file(s), {bad} invalid SC1 line(s), {mism} engagement count mismatch(es), '
+              f'{lane_n} lane line(s), {lane_bad} invalid lane line(s)')
+        return 1 if bad or mism or lane_bad else 0
     if args.cmd == 'summary':
         rows = [row for path in args.logs for row in summarize(read_run(path))]
         if rows:
@@ -732,6 +899,11 @@ def main(argv=None):
         if args.json:
             with open(args.json, 'w') as fh:
                 json.dump(rows, fh, indent=1)
+        return 0
+    if args.cmd == 'lanes':
+        for path in args.logs:
+            for row in lanes(read_run(path), args.kind):
+                print(json.dumps(row, separators=(',', ':')))
         return 0
     if args.cmd in ('decisions', 'econ'):
         fn = decisions if args.cmd == 'decisions' else econ

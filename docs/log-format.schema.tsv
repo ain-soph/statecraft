@@ -27,7 +27,7 @@ rec	err	core	code:tok/code at:tok/erat a:i? b:i?
 rec	bud	core	kind:tok/kind used:u lim:u task:tok/task n:n
 rec	gap	core	lost:u from:u to:u
 rec	cx	decide	th:n k:n act:tok/act n:n val:u bud:u pri:i eta:n? def:u en:u
-vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint prod_bld prod_def prod_veh prod_inf prod_air prod_nav
+vocab	fam	main harass air amphib naval infil super defend siege scout road emerg reserve sniper push sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint prod_bld prod_def prod_veh prod_inf prod_air prod_nav front aa site
 vocab	rej	low budget res excl prereq timing cap risk hold other
 vocab	res	done fail wiped retr rway noc cancel recall merge
 vocab	why	goal timeout ratio urgent budget tgone nounits other

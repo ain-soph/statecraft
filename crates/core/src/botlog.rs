@@ -536,6 +536,17 @@ vocab! {
         ProdAir = "prod_air",
         /// The naval yard.
         ProdNav = "prod_nav",
+        // FASTTRACK lanes after D1/L2 (their decisions are text lines for
+        // now, read by eval/botlog.py `lanes`; these words let them become
+        // `cd` records). M's march is `waypoint`, T1's air strike `air`.
+        // Appended: the words above keep their indices.
+        /// D3: incoming ground attacks read ahead, the home guard's front
+        /// (stand at the entrance or fall back) and the second front.
+        Front = "front",
+        /// Y: mobile anti-air (stations, escort, interception, ship AA).
+        Aa = "aa",
+        /// J: base and expansion siting (fields, deploy sites).
+        Site = "site",
     }
 }
 

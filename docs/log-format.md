@@ -84,7 +84,7 @@ SC1 <rec> q=<seq> t=<frame> <field>=<value> <field>=<value> ...
 
 | 词表 | 词 |
 | --- | --- |
-| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push`，再加 FASTTRACK §4.2 括号里的族名 `sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint`（超过 8 字母的缩写：guardrail → `guardrl`、prism-mirage → `prism`、ungarrison → `ungarr`），再加生产队列 `prod_bld prod_def prod_veh prod_inf prod_air prod_nav`（FASTTRACK L2：基地建筑、防御建筑、战车工厂、兵营、机场、船厂各一个决策，§6 末）。新词只加在末尾，旧词序号不变 |
+| `fam` | `main harass air amphib naval infil super defend siege scout road`（DESIGN §3.1 各族），加参照臂旧行动 `emerg reserve sniper push`，再加 FASTTRACK §4.2 括号里的族名 `sw ivan deffire bunker crew guard disguise steal fwdbuild aegis aakite retreat guardrl garrison prism ungarr schp dogpost towercap waypoint`（超过 8 字母的缩写：guardrail → `guardrl`、prism-mirage → `prism`、ungarrison → `ungarr`），再加生产队列 `prod_bld prod_def prod_veh prod_inf prod_air prod_nav`（FASTTRACK L2：基地建筑、防御建筑、战车工厂、兵营、机场、船厂各一个决策，§6 末），再加后来车道的 `front`（D3 预判来袭、前线）、`aa`（Y 机动防空）、`site`（J 选址）（M 行军用已有的 `waypoint`，T1 空袭用 `air`；这些车道目前写的是文本行，见 §7 `lanes`）。新词只加在末尾，旧词序号不变 |
 | `act`（`cx`） | `go hold retr other`：思考的候选是 `go`（该族按它的兵力去它的目标）；交战决策的两个候选是 `hold`（继续打）和 `retr`（撤）。生产决策（L2）的候选：建筑 `power refinery barracks warfact radar depot lab purifier plant defense aadef airfield navyard sw`，单位类别 `tank antiinf aa inf harv mcv guard ask air ship unit`，以及 `save`（不造，存钱） |
 | `rej`（放弃原因） | `low budget res excl prereq timing cap risk hold other` |
 | `res`（行动结果） | `done fail wiped retr rway noc cancel recall merge`；`rway` = 途中撤退（未接触就撤），`noc` = 无接触结束 |
@@ -293,6 +293,15 @@ if w.enabled(class::LEARN) { /* 开了才去算特征 */ }
 
 **Python**（`eval/botlog.py`，只用标准库）：`parse_body`、`format_rec`、`parse_module_log`、`read_run`（含 `pair.parse_log` 的
 结果 `['end']`）、`engagements`、`operations`、`summarize`、`labels`；命令行见 §5、§6。
+
+**车道文本行**（FASTTRACK D1/L2 之后的车道还没写成 SC1 记录）：`eval/botlog.py` 的 `LANES` 是它们的词表，每种行一条：行前缀、
+所属 `fam`（上面的 SC1 词）、`act`（这行是什么：`cand` 候选、事件名、`status` 状态）、开头字段的顺序和类型（`i` 整数、`pt` 格
+`x,y`、`s` 不含空格的文本）。现有种类：D3 `SC d3 cand|in|post|ready|arrive|repel|out|gone|clear` 和状态行 `SC d3 f=`（fam
+`front`）；Y `SC aa f=`、`SC aa2 f=`、`SC aa tower`（`aa`）；M 状态行 `SC march f=`（`waypoint`）；T1 `SC air threat`（airtrace 构建）、
+`SC air loss`、`SC air loss2`（`air`）；J 选址 `SC expand f=`（`site`）。`read_run` 把这些行解析进 `SeatLog.lanes`，读不出的进
+`lane_bad`；`check` 报告车道行数和读不出的行（有就退出 1）；`lanes LOG... [--kind K]` 每行输出一个 JSON（file、seat、tick、kind、
+fam、act、字段）。已知字段之后多出来的字段照样保留（猜类型），所以车道加字段不会让旧解析器报错；改已知字段的顺序或类型要同步
+改 `LANES` 和 `eval/tests/test_botlog.py` 的样例。
 
 ## 8. 版本和改动规则
 
