@@ -60,6 +60,8 @@ def collect(args, rows):
             cmd.extend(['--d2-exit', args.d2_exit])
         with path.open('x') as log:
             rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
+        with Path(str(path) + '.exit').open('x') as marker:
+            print(rc, file=marker)
         return dict(source='selfplay', game=name, exit=rc, command=cmd)
 
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -82,6 +84,11 @@ def collect(args, rows):
                 failed = True
             failed |= record['exit'] != 0
             print(json.dumps(record), file=f)
+    with (args.out / 'manifest.tsv').open('x', newline='') as f:
+        writer = csv.writer(f, delimiter='\t', lineterminator='\n')
+        writer.writerow(['out', 'opp', 'seed', 'exit'])
+        for row, record in zip(rows, records):
+            writer.writerow([record['game'] + '.txt', record['source'], row['seed'], record['exit']])
     print(dict(counts), 'decisive', counts['win1'] + counts['win2'], '/', len(rows))
     return int(failed)
 

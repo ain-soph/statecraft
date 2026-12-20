@@ -1,9 +1,25 @@
+import csv
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from selfplay import outcome
+import pair
+from selfplay import collect, outcome
+
+
+class ManifestTest(unittest.TestCase):
+    def test_exit_matches_manifest_even_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('selfplay.subprocess.call', return_value=7):
+            args = SimpleNamespace(out=Path(tmp), jobs=1, wrapper='', sim='', data='', bot='', d2_exit=None)
+            self.assertEqual(collect(args, [dict(game='g', seed='42', args='[]')]), 1)
+            with (args.out / 'manifest.tsv').open() as f:
+                rows = list(csv.DictReader(f, delimiter='\t'))
+            self.assertEqual(rows, [dict(out='g.txt', opp='selfplay', seed='42', exit='7')])
+            self.assertEqual(pair.read_exit(str(args.out / rows[0]['out'])), '7')
 
 
 class EndTest(unittest.TestCase):
