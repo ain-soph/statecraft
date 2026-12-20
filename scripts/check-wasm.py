@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Checks .wasm files against what vera20k needs to seat them as bots.
 
-Mirrors the load checks of vera20k bbc59d12b3 that a bot meets
+Mirrors the load checks of vera20k bbc59d12b3 that a bot meets (imports
+updated to RFC 0001 0.6.7 / SDK f7ba08a and RFC 0003 `vera:sim@1.1`)
 (crates/wasm-ext/src/module.rs `check` and `SimModuleOn::load`,
 src/sim/ext_modules/rules.rs `add_bot`; RFC 0001 sections 3, 6j, 15.4) and
 the Bots file-name rule, without the engine:
 
 - file name: at most 64 bytes, ends in .wasm, first character a letter or
   digit, only letters, digits, '-', '_', '.' and space; at most 8 MiB;
-- imports: functions of module "vera:sim@1.0" with known names only;
+- imports: functions of module "vera:sim@1.0" or "vera:sim@1.1" (one of
+  them per module) with known names only; the inference imports only from
+  1.1, and only with a `vera.models` section;
 - no start section; the memory, if any, exported as "memory" and at most
   32 MiB initially;
 - lifecycle exports with the engine's signatures; no `on_rules`;
@@ -32,14 +35,19 @@ import re
 import sys
 
 SIM_MODULE = "vera:sim@1.0"
-# crates/wasm-ext/abi/src/lib.rs IMPORTS at bbc59d12b3.
+SIM_MODULE_1_1 = "vera:sim@1.1"
+# crates/wasm-ext/abi/src/lib.rs IMPORTS at bbc59d12b3, plus budget_left
+# (RFC 0001 0.6.7, vera20k main 0fea5e4bb6).
 IMPORTS = {
     "frame", "random", "log", "has_kind", "lookup", "name_of", "get",
     "get_many", "set", "modify", "unmodify", "var_get", "var_set", "find",
     "action", "trigger_create", "trigger_remove", "trigger_bind",
     "trigger_unbind", "rules_get", "rules_set", "send_notify", "order",
-    "ini_register",
+    "ini_register", "budget_left",
 }
+# RFC 0003 (vera:sim@1.1): INFER_IMPORTS of crates/wasm-ext/abi/src/lib.rs
+# (feature/deterministic-int-inference 8b8e84c3ca).
+INFER_IMPORTS = {"infer_info", "infer_run", "infer_submit", "infer_take"}
 I32, I64 = 0x7F, 0x7E
 # Export name -> (params, results) the engine calls it with.
 LIFECYCLE = {
@@ -195,6 +203,7 @@ def check(path, name=None):
         return errors + ["not a Wasm 1 module"]
     r = Reader(data, 8)
     types, func_types, imported_funcs = [], [], 0
+    import_modules, infer_used = set(), False
     exports, memories, customs = {}, [], {}
     while r.pos < r.end:
         sid = r.byte()
@@ -225,12 +234,16 @@ def check(path, name=None):
                     s.limits()
                 elif kind == 3:
                     s.bytes(2)
-                if module != SIM_MODULE:
-                    errors.append("imports %s::%s; only %s is available" % (module, field, SIM_MODULE))
-                elif kind != 0:
+                if module not in (SIM_MODULE, SIM_MODULE_1_1):
+                    errors.append("imports %s::%s; only %s or %s is available" % (module, field, SIM_MODULE, SIM_MODULE_1_1))
+                    continue
+                import_modules.add(module)
+                if kind != 0:
                     errors.append("imports non-function %s" % field)
+                elif field in INFER_IMPORTS and module == SIM_MODULE_1_1:
+                    infer_used = True
                 elif field not in IMPORTS:
-                    errors.append("imports unknown function %s" % field)
+                    errors.append("imports unknown function %s from %s" % (field, module))
         elif sid == 3:  # function
             func_types = [s.u32() for _ in range(s.u32())]
             if len(func_types) > MAX_FUNCTIONS:
@@ -290,6 +303,10 @@ def check(path, name=None):
             errors.append("export %s does not have the engine's signature" % ename)
     if "vera.vars" in customs:
         errors.append("declares variables (vera.vars); a bot declares none")
+    if len(import_modules) > 1:
+        errors.append("imports from both %s and %s; one module uses one version" % (SIM_MODULE, SIM_MODULE_1_1))
+    if infer_used and "vera.models" not in customs:
+        errors.append("imports %s inference without declaring vera.models" % SIM_MODULE_1_1)
     return errors
 
 
