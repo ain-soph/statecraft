@@ -54,3 +54,4 @@
 | `fasttrack/src/base/layout.rs` | statecraft-draft `ce50636`:`src/base/layout.rs` | 原样 |
 | `fasttrack/src/base/mod.rs` | statecraft-draft `ce50636`:`src/base/mod.rs` | 原样 |
 | `fasttrack/src/base/shore.rs` | statecraft-draft `ce50636`:`src/base/shore.rs` | 原样 |
+| `fasttrack/src/base/sites.rs` | statecraft-draft `ce50636`:`src/base/sites.rs` | 原样 |
