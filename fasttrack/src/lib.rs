@@ -294,6 +294,13 @@ fn start() {
     for s in 0..seats().len {
         explore::start(s);
     }
+    // Cold weapon parsing competes with the first yard forecast and AA
+    // pass. Populate the existing immutable rules cache after setup.
+    breaker::warm_air_rules(vera20k_sdk::budget_left, |name| {
+        if let Ok(ty) = TypeRef::techno_type(name) {
+            base::threat::arms(ty.0);
+        }
+    });
     Line::new()
         .text("SC: StateCraft AI (Forces + Production + SuperWeapons domains)")
         .kv("bot", i64::from(bot_house != 0))

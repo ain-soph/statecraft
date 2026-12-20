@@ -2,6 +2,17 @@
 const EXIT: i32 = 20_000;
 const MARGIN: i32 = 10_000;
 
+/// Optional scenario-start work. Keep a full frame in reserve for the
+/// last cold rules lookup and return. Missing types still load on demand.
+pub fn warm_air_rules(mut left: impl FnMut() -> i32, mut load: impl FnMut(&str)) {
+    for name in ["ZEP", "DISK", "ORCA", "BEAG", "JUMPJET", "HORNET", "ASW"] {
+        if left() <= 500_000 {
+            break;
+        }
+        load(name);
+    }
+}
+
 // Extra slack for scans inside an admitted lane. In large fights
 // work scales with both armies (especially member x target loops).
 // Empirical only, kept separate from the mandatory flush reserve.
@@ -155,6 +166,18 @@ mod runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn air_rules_recheck_room_between_types() {
+        let mut room = [600_000, 500_001, 500_000].into_iter();
+        let mut loaded = Vec::new();
+        warm_air_rules(|| room.next().unwrap(), |name| loaded.push(name.to_owned()));
+        assert_eq!(loaded, ["ZEP", "DISK"]);
+        warm_air_rules(|| 0, |_| panic!("no startup headroom"));
+        let mut count = 0;
+        warm_air_rules(|| 5_000_000, |_| count += 1);
+        assert_eq!(count, 7);
+    }
 
     #[test]
     fn pressure_preserves_light_frames_and_caps_large_fights() {
