@@ -1,0 +1,13 @@
+# Host unit tests of StateCraft's SDK-free rules (src/logic.rs):
+#   cd tests/host && cargo test --target "$(rustc -vV | sed -n 's/^host: //p')"
+# (the crate's .cargo/config.toml makes wasm32 the default target).
+[package]
+name = "statecraft-host-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[workspace]
