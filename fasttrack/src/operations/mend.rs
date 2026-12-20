@@ -1,0 +1,667 @@
+//! ft/k-crew K-02 (DESIGN §6 row 36, FASTTRACK §4e): repair IFVs. An
+//! engineer in an IFV turns its gun into `RepairBullet`; with bot seats
+//! keeping their own targets (keeps-ally, local engine), an `Attack` on
+//! our own damaged vehicle mends it.
+//!
+//! Up to `MAX_MEDICS` medics (one per `PER_MEDIC` damaged vehicles): an
+//! engineer on foot near home boards the nearest empty idle IFV (or an
+//! IFV that already has one is taken as it is). The IFV is `OP_MEND`'s;
+//! the engineer is a support unit (no roster entry), and `reserved` keeps
+//! the raids (`infiltrate`) off it while it walks.
+//!
+//! Each tactics pass a medic takes the most hurt vehicle within `REACH`
+//! cells it can reach without driving over or next to an enemy vehicle
+//! (H3: its repair shots would mend them): `Attack` when the straight way
+//! is clear, else `Move` to a side waypoint whose two legs are clear. A
+//! medic with no patient waits at home.
+//!
+//! K-03 (row 36, parked notes §3): the repair round trip. A unit under
+//! `repair_pct` (40) goes, in this order, to a medic within `REACH` cells
+//! (it moves to it; the medic takes it as a patient), to the service
+//! depot (vehicles) or shipyard (ships) it can reach, while we have money
+//! to pay, else to a Yuri grinder when the refund beats what is left of
+//! it, else home. Each pass decides again from the unit as it is now
+//! (`send` keeps no state of its own); mended units go to the home guard
+//! (the skeleton's `repairs`).
+
+use vera20k_sdk::prelude::*;
+use vera20k_sdk::get;
+
+use super::{OP_MEND, OP_POOL, Ops};
+use crate::exec::{COST_FIND_PAGE, COST_FIND_ROW, COST_GET, COST_STEP, Exec, charge};
+use crate::perception::{OwnUnit, WorldView};
+use crate::squad::crew_events::{aboard, may_board};
+use crate::squad::kinds::{kind, type_named};
+use crate::tactics::{M_ENGAGE, M_IDLE};
+use crate::util::{F_DEPOT, Line, cell_at, cx, cy, dist, dist2, type_info};
+
+const MAX_MEDICS: usize = 2;
+/// Damaged vehicles per medic wanted.
+const PER_MEDIC: i32 = 3;
+/// A vehicle under this health (percent) is a patient; mended at `DONE`.
+pub const MEND_PCT: i32 = 75;
+const DONE: i32 = 95;
+/// Medics look this far for patients and engineers (cells).
+pub const REACH: i64 = 40;
+const BOARD_MAX: i32 = 900;
+const DETOUR: i64 = 10;
+
+const S_BOARD: u8 = 1;
+const S_WORK: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct Medic {
+    ifv: i64,
+    eng: i64,
+    step: u8,
+    since: i32,
+    patient: i64,
+    patient_hp: i32,
+}
+
+const MEDIC_EMPTY: Medic = Medic { ifv: 0, eng: 0, step: 0, since: 0, patient: 0, patient_hp: 0 };
+
+pub struct State {
+    house: i64,
+    medics: [Medic; MAX_MEDICS],
+    n: usize,
+    pub formed: i32,
+    pub board_fail: i32,
+    pub lost: i32,
+    /// Health points (percent) our patients gained while a medic worked
+    /// on them, patients finished, passes a medic stood in enemy reach,
+    /// patients skipped for fire on the way.
+    pub healed: i32,
+    pub mended: i32,
+    pub exposed: i32,
+    pub skipped_fire: i32,
+    pub orders: i32,
+}
+
+const STATE_EMPTY: State = State {
+    house: 0,
+    medics: [MEDIC_EMPTY; MAX_MEDICS],
+    n: 0,
+    formed: 0,
+    board_fail: 0,
+    lost: 0,
+    healed: 0,
+    mended: 0,
+    exposed: 0,
+    skipped_fire: 0,
+    orders: 0,
+};
+
+const SEATS: usize = 8;
+static mut ST: [State; SEATS] = [STATE_EMPTY; SEATS];
+
+fn state(house: i64) -> &'static mut State {
+    // SAFETY: single-threaded module; callers keep no reference across calls.
+    let all = unsafe { &mut *(&raw mut ST) };
+    let k = all.iter().position(|s| s.house == house).or_else(|| all.iter().position(|s| s.house == 0)).unwrap_or(0);
+    all[k].house = house;
+    &mut all[k]
+}
+
+/// FV, then the engineers.
+static mut TYPES: [i64; 4] = [0; 4];
+
+fn types() -> &'static [i64; 4] {
+    // SAFETY: written once at scenario start.
+    unsafe { &*(&raw const TYPES) }
+}
+
+pub fn resolve_types() {
+    // SAFETY: scenario start, single-threaded.
+    unsafe {
+        TYPES = [type_named("FV"), type_named("ENGINEER"), type_named("SENGINEER"), type_named("YENGINEER")];
+    }
+}
+
+fn fv() -> i64 {
+    types()[0]
+}
+
+/// An engineer a medic holds (boarding or aboard): not a raid's rider.
+pub fn reserved(house: i64, h: i64) -> bool {
+    let st = state(house);
+    st.medics[..st.n].iter().any(|m| m.eng == h)
+}
+
+/// K-03: a damaged unit's first choice. The working medic nearest `cell` within `REACH` cells, in ground zone
+/// `zone` (reachable; K-03 smoke: one across water drew a patient that
+/// could never get there).
+pub fn medic_near(house: i64, world: &WorldView, cell: i64, zone: i32) -> Option<i64> {
+    let st = state(house);
+    let mut best = (REACH * REACH + 1, None);
+    for m in &st.medics[..st.n] {
+        if m.step != S_WORK {
+            continue;
+        }
+        if let Some(u) = unit(world, m.ifv).filter(|u| u.zone == zone) {
+            let d = dist2(u.cell, cell);
+            if d < best.0 {
+                best = (d, Some(m.ifv));
+            }
+        }
+    }
+    best.1
+}
+
+fn unit(world: &WorldView, h: i64) -> Option<&OwnUnit> {
+    world.own_units().iter().find(|u| u.handle == h && u.hp > 0)
+}
+
+/// ft/cap2: the one ownership rule (`operations::claim::free`).
+fn idle_op(ops: &Ops, op: u8) -> bool {
+    crate::operations::claim::free(ops, op)
+}
+
+fn set_op(ops: &mut Ops, h: i64, op: u8, frame: i32) {
+    if let Some(e) = ops.roster[..ops.len].iter_mut().find(|e| e.handle == h) {
+        if e.op != op {
+            e.op = op;
+            e.joined = frame;
+        }
+    }
+}
+
+/// A vehicle a medic can mend: ours, on the ground (not a ship), hurt.
+fn patient(u: &OwnUnit, under: i32) -> bool {
+    u.category == Category::Vehicle as i8 && !u.air && !u.carried && u.hp > 0 && u.hp < under && !kind(u.ty).naval
+}
+
+// ---------------------------------------------------------------- plan
+
+pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
+    let fv = fv();
+    if fv == 0 || world.home == 0 {
+        return;
+    }
+    let st = state(world.me);
+    // Medics gone: the IFV died, or lost its engineer.
+    let mut k = 0;
+    while k < st.n {
+        let m = st.medics[k];
+        let alive = unit(world, m.ifv).is_some();
+        let lost = !alive || (m.step == S_WORK && aboard(m.ifv) == 0);
+        if lost {
+            st.lost += 1;
+            Line::new().text("SC mend lost f=").num(i64::from(frame)).kv("ifv", m.ifv).kv("ifv_alive", i64::from(alive)).log();
+            set_op(ops, m.ifv, OP_POOL, frame);
+            st.medics[k] = st.medics[st.n - 1];
+            st.n -= 1;
+            continue;
+        }
+        set_op(ops, m.ifv, OP_MEND, frame);
+        k += 1;
+    }
+    let damaged = world.own_units().iter().filter(|u| patient(u, MEND_PCT) && u.ty != fv).count() as i32;
+    let want = ((damaged + PER_MEDIC - 1) / PER_MEDIC).min(MAX_MEDICS as i32) as usize;
+    if st.n < want {
+        form(s, st, ops, world, frame, want);
+    }
+    let op = &mut ops.ops[OP_MEND as usize];
+    op.launched = st.n > 0;
+    if st.n > 0 && op.squad.mode != M_ENGAGE {
+        op.squad.set_mode(M_ENGAGE, frame);
+    } else if st.n == 0 && op.squad.mode != M_IDLE {
+        op.squad.stand_down(M_IDLE, frame);
+    }
+}
+
+/// New medics: an IFV that already carries an engineer, else an engineer
+/// on foot near home and the nearest empty idle IFV.
+fn form(s: usize, st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32, want: usize) {
+    let fv = fv();
+    let mut page = [NO_HANDLE; 16];
+    for &ty in &types()[1..] {
+        if ty == 0 || st.n >= want {
+            continue;
+        }
+        let n = Find::objects().owned_by(House(world.me)).of_type(TypeRef(ty)).page(&mut page, 0).map_or(0, |r| r.0);
+        charge(COST_FIND_PAGE + COST_FIND_ROW * n as i64);
+        for &h in &page[..n] {
+            if st.n >= want || st.medics[..st.n].iter().any(|m| m.eng == h) || !may_board(h) {
+                continue;
+            }
+            charge(COST_GET * 3);
+            let t = get(Techno(h), Prop::Transport).unwrap_or(0);
+            if t != 0 {
+                // Aboard an idle IFV already: a medic as it is.
+                let ok = get(Techno(t), Prop::Type).unwrap_or(0) == fv
+                    && ops.roster[..ops.len].iter().any(|e| e.handle == t && idle_op(ops, e.op));
+                if ok {
+                    add(st, ops, t, h, S_WORK, frame);
+                }
+                continue;
+            }
+            let Some(eu) = unit(world, h) else { continue };
+            // Busy (walking into something, capturing): not ours to take.
+            let mission = get(Techno(h), Prop::Mission).unwrap_or(-1);
+            if mission == Mission::Enter as i64 || mission == Mission::Capture as i64 || dist2(eu.cell, world.home) > REACH * REACH {
+                continue;
+            }
+            let mut best = (REACH * REACH + 1, 0i64);
+            for e in &ops.roster[..ops.len] {
+                let v = &world.own[e.idx as usize];
+                if v.ty != fv || v.hp < 50 || !idle_op(ops, e.op) || v.zone != eu.zone {
+                    continue;
+                }
+                let d = dist2(v.cell, eu.cell);
+                if d < best.0 {
+                    best = (d, v.handle);
+                }
+            }
+            charge(COST_STEP * 3 * ops.len as i64);
+            // K-01: past 10 IFVs half stay empty.
+            if best.1 == 0 || aboard(best.1) != 0 || !crate::squad::crew::may_board(s) {
+                continue;
+            }
+            add(st, ops, best.1, h, S_BOARD, frame);
+        }
+    }
+}
+
+fn add(st: &mut State, ops: &mut Ops, ifv: i64, eng: i64, step: u8, frame: i32) {
+    if st.n >= MAX_MEDICS {
+        return;
+    }
+    st.medics[st.n] = Medic { ifv, eng, step, since: frame, patient: 0, patient_hp: 0 };
+    st.n += 1;
+    st.formed += 1;
+    set_op(ops, ifv, OP_MEND, frame);
+    Line::new()
+        .text("SC mend form f=")
+        .num(i64::from(frame))
+        .kv("ifv", ifv)
+        .kv("eng", eng)
+        .kv("aboard", i64::from(step == S_WORK))
+        .log();
+}
+
+// ------------------------------------------------------------- tactics
+
+pub fn tactics(s: usize, ops: &mut Ops, world: &WorldView, exec: &mut Exec, frame: i32) {
+    if fv() == 0 {
+        return;
+    }
+    let st = state(world.me);
+    if st.n == 0 {
+        return;
+    }
+    let _ = s;
+    let mut k = 0;
+    while k < st.n {
+        let mut m = st.medics[k];
+        let Some(v) = unit(world, m.ifv).copied() else {
+            k += 1;
+            continue;
+        };
+        // The skeleton's repair trip has it (the medic is hurt itself).
+        if ops.roster[..ops.len].iter().any(|e| e.handle == m.ifv && e.repair_until > frame) {
+            k += 1;
+            continue;
+        }
+        if m.step == S_BOARD {
+            if aboard(m.ifv) > 0 {
+                m.step = S_WORK;
+                m.since = frame;
+                Line::new().text("SC mend aboard f=").num(i64::from(frame)).kv("ifv", m.ifv).kv("eng", m.eng).log();
+            } else if frame - m.since > BOARD_MAX || unit(world, m.eng).is_none() {
+                st.board_fail += 1;
+                set_op(ops, m.ifv, OP_POOL, frame);
+                st.medics[k] = st.medics[st.n - 1];
+                st.n -= 1;
+                continue;
+            } else {
+                if v.moving {
+                    exec.issue(m.ifv, Command::Stop, 0, frame, false);
+                }
+                exec.issue(m.eng, Command::Enter, m.ifv, frame, false);
+                st.medics[k] = m;
+                k += 1;
+                continue;
+            }
+        }
+        work(st, &mut m, &v, k, world, exec, frame);
+        st.medics[k] = m;
+        k += 1;
+    }
+}
+
+/// Whether the segment `a`-`b` passes within one cell of a foe.
+fn crosses(foes: &[(i64, i64)], a: (i64, i64), b: (i64, i64)) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = (dx * dx + dy * dy).max(1);
+    foes.iter().any(|f| {
+        // The nearest point of the segment, in 1/1000ths of its length.
+        let t = (((f.0 - a.0) * dx + (f.1 - a.1) * dy) * 1000 / len2).clamp(0, 1000);
+        let (px, py) = (a.0 * 1000 + dx * t, a.1 * 1000 + dy * t);
+        let (ex, ey) = (f.0 * 1000 - px, f.1 * 1000 - py);
+        ex * ex + ey * ey <= 2_250_000
+    })
+}
+
+/// The first waypoint from `a` to `b` that keeps off enemy vehicles: `b`
+/// itself when the straight way is clear, else a side point `DETOUR`
+/// cells off the midpoint (either side) with both legs clear.
+fn clear_way(foes: &[(i64, i64)], a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
+    charge(COST_STEP * 12 * foes.len() as i64);
+    if !crosses(foes, a, b) {
+        return Some(b);
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let d = crate::squad::logic::isqrt(dx * dx + dy * dy).max(1);
+    let mid = ((a.0 + b.0) / 2, (a.1 + b.1) / 2);
+    for k in [1i64, -1, 2, -2] {
+        let w = (mid.0 - dy * DETOUR * k / d, mid.1 + dx * DETOUR * k / d);
+        if w.0 < 1 || w.1 < 1 {
+            continue;
+        }
+        if !crosses(foes, a, w) && !crosses(foes, w, b) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn work(st: &mut State, m: &mut Medic, v: &OwnUnit, k: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
+    // The patient so far: credit what it gained; done when mended.
+    if m.patient != 0 {
+        match unit(world, m.patient) {
+            Some(p) => {
+                st.healed += (p.hp - m.patient_hp).max(0);
+                m.patient_hp = p.hp;
+                if p.hp >= DONE.min(crate::params::p().repair_done_pct) {
+                    st.mended += 1;
+                    m.patient = 0;
+                }
+            }
+            None => m.patient = 0,
+        }
+    }
+    // Patients the other medics have.
+    let others: [i64; MAX_MEDICS] = core::array::from_fn(|i| if i < st.n && i != k { st.medics[i].patient } else { 0 });
+    let under = if m.patient != 0 { DONE } else { MEND_PCT };
+    let mut best: Option<(i64, i64, (i64, i64))> = None;
+    let from = (cx(v.cell), cy(v.cell));
+    // Enemy vehicles (H3), nearest 24 to the medic.
+    let mut foes = [(0i64, 0i64); 24];
+    let mut nf = 0;
+    for e in world.enemy_units() {
+        if e.category == Category::Vehicle as i8 && !e.air && nf < foes.len() && dist2(e.cell, v.cell) <= (REACH + 10) * (REACH + 10) {
+            foes[nf] = (cx(e.cell), cy(e.cell));
+            nf += 1;
+        }
+    }
+    let foes = &foes[..nf];
+    if foes.iter().any(|f| crate::squad::logic::d2(*f, from) <= 2) {
+        st.exposed += 1;
+    }
+    for u in world.own_units() {
+        if u.handle == m.ifv || !patient(u, under) || others.contains(&u.handle) || dist2(u.cell, v.cell) > REACH * REACH {
+            continue;
+        }
+        // Units on a repair trip (K-03) until `repair_done_pct`.
+        if u.handle != m.patient && !patient(u, MEND_PCT.max(crate::params::p().repair_done_pct)) {
+            continue;
+        }
+        let to = (cx(u.cell), cy(u.cell));
+        let Some(way) = clear_way(foes, from, to) else {
+            st.skipped_fire += 1;
+            continue;
+        };
+        // Most hurt first, then nearest; the current patient a little
+        // ahead (no switching back and forth).
+        let mut score = i64::from(u.hp) * 4 + dist(u.cell, v.cell);
+        if u.handle == m.patient {
+            score -= 40;
+        }
+        if best.is_none_or(|b| score < b.0) {
+            best = Some((score, u.handle, way));
+        }
+    }
+    charge(COST_STEP * 40 * world.own_len as i64);
+    match best {
+        Some((_, p, way)) => {
+            if p != m.patient {
+                m.patient = p;
+                m.patient_hp = unit(world, p).map_or(0, |u| u.hp);
+                Line::new()
+                    .text("SC mend patient f=")
+                    .num(i64::from(frame))
+                    .kv("ifv", m.ifv)
+                    .kv("p", p)
+                    .kv("hp", i64::from(m.patient_hp))
+                    .kv("cells", unit(world, p).map_or(-1, |u| dist(u.cell, v.cell)))
+                    .log();
+            }
+            let pc = unit(world, p).map_or(0, |u| u.cell);
+            if way == (cx(pc), cy(pc)) {
+                st.orders += 1;
+                exec.issue(m.ifv, Command::Attack, p, frame, false);
+            } else {
+                exec.issue(m.ifv, Command::Move, cell_at(way.0, way.1), frame, false);
+            }
+        }
+        None => {
+            m.patient = 0;
+            if dist2(v.cell, world.home) > 64 {
+                exec.issue(m.ifv, Command::Move, world.home, frame, false);
+            }
+        }
+    }
+}
+
+pub fn status(house: i64, frame: i32) {
+    trips_status(house, frame);
+    if cfg!(feature = "play") || fv() == 0 {
+        return;
+    }
+    let st = state(house);
+    if st.formed == 0 {
+        return;
+    }
+    Line::new()
+        .text("SC mend f=")
+        .num(i64::from(frame))
+        .kv("medics", st.n as i64)
+        .kv("formed", i64::from(st.formed))
+        .kv("board_fail", i64::from(st.board_fail))
+        .kv("lost", i64::from(st.lost))
+        .kv("healed", i64::from(st.healed))
+        .kv("mended", i64::from(st.mended))
+        .kv("orders", i64::from(st.orders))
+        .kv("exposed", i64::from(st.exposed))
+        .kv("skipped_fire", i64::from(st.skipped_fire))
+        .log();
+}
+
+// ------------------------------------------------- K-03: the round trip
+
+/// Shipyards (ships repair there) and the Yuri grinder.
+const SHIPYARDS: &[&str] = &["GAYARD", "NAYARD", "YAYARD"];
+const GRINDERS: &[&str] = &["YAGRND"];
+
+#[derive(Clone, Copy, Default)]
+pub struct Trips {
+    pub medic: i32,
+    pub depot: i32,
+    pub yard: i32,
+    /// cap1: ships left on their Enter (on the way in or docked).
+    pub yard_kept: i32,
+    pub grind: i32,
+    pub home: i32,
+    pub broke: i32,
+    pub unreachable: i32,
+    /// Back from a trip, mended (home guard or reserve) / timed out.
+    pub back_mended: i32,
+    pub back_timeout: i32,
+}
+
+static mut TRIPS: [(i64, Trips); SEATS] = [(0, Trips { medic: 0, depot: 0, yard: 0, yard_kept: 0, grind: 0, home: 0, broke: 0, unreachable: 0, back_mended: 0, back_timeout: 0 }); SEATS];
+
+fn trips(house: i64) -> &'static mut Trips {
+    // SAFETY: single-threaded module; callers keep no reference across calls.
+    let all = unsafe { &mut *(&raw mut TRIPS) };
+    let k = all.iter().position(|t| t.0 == house).or_else(|| all.iter().position(|t| t.0 == 0)).unwrap_or(0);
+    all[k].0 = house;
+    &mut all[k].1
+}
+
+fn named(ty: i64, names: &[&str]) -> bool {
+    let mut buf = [0u8; 32];
+    let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("");
+    names.contains(&name)
+}
+
+/// Whether a ground unit in zone `zone` can drive up to building `b`
+/// (a cell 2 out from its cell in one of 8 directions shares the zone).
+fn reachable(b: i64, zone: i32) -> bool {
+    // No zone known for the unit (an edge cell): do not rule it out.
+    if !(0..65535).contains(&zone) {
+        return true;
+    }
+    const DIRS: [(i64, i64); 8] = [(2, 0), (2, 2), (0, 2), (-2, 2), (-2, 0), (-2, -2), (0, -2), (2, -2)];
+    for (dx, dy) in DIRS {
+        let c = cell_at(cx(b) + dx, cy(b) + dy);
+        charge(COST_GET);
+        if get(Cell(c), Prop::Zone_Crusher).is_ok_and(|z| z == i64::from(zone)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `RefundPercent=` of the rules, percent (50 in YR).
+fn refund_pct() -> i64 {
+    static mut PCT: i64 = -1;
+    // SAFETY: single-threaded module.
+    unsafe {
+        if PCT < 0 {
+            let mut b = [0u8; 16];
+            PCT = vera20k_sdk::Rules::get("General", "RefundPercent", &mut b)
+                .ok()
+                .and_then(|t| {
+                    let t = t.split(';').next().unwrap_or("").trim();
+                    // "50%" or ".5"
+                    if t.contains('%') { crate::params::parse_int(t) } else { crate::params::parse_pct(t) }
+                })
+                .map_or(50, i64::from);
+        }
+        PCT
+    }
+}
+
+/// The repair trip of damaged unit `u` this pass (replaces the skeleton's
+/// `send_to_repair`; `refused`: its depot `Enter` came back refused
+/// lately).
+pub fn send(world: &WorldView, u: &OwnUnit, exec: &mut Exec, frame: i32, refused: bool) {
+    let t = trips(world.me);
+    let naval = kind(u.ty).naval;
+    // 1. A medic near (vehicles on land).
+    if u.category == Category::Vehicle as i8 && !naval {
+        if let Some(m) = medic_near(world.me, world, u.cell, u.zone) {
+            if let Some(mu) = unit(world, m) {
+                t.medic += 1;
+                if dist2(mu.cell, u.cell) > 4 {
+                    // Next to it, not onto its cell (an order onto an
+                    // occupied cell went nowhere, K-03 smoke).
+                    exec.issue(u.handle, Command::Move, crate::util::toward(mu.cell, u.cell, 2), frame, false);
+                }
+                return;
+            }
+        }
+    }
+    charge(COST_GET);
+    let money = get(House(world.me), Prop::Money).unwrap_or(0);
+    // 2. Depot (vehicles) or shipyard (ships) we can reach and pay for.
+    if u.category == Category::Vehicle as i8 && !refused {
+        if money <= 0 {
+            t.broke += 1;
+        } else {
+            let site = world.own_bld[..world.own_bld_len]
+                .iter()
+                .filter(|b| b.hp > 0 && if naval { named(b.ty, SHIPYARDS) } else { type_info(b.ty).has(F_DEPOT) })
+                .min_by_key(|b| dist2(b.cell, u.cell));
+            if let Some(b) = site {
+                if naval || reachable(b.cell, u.zone) {
+                    if naval {
+                        t.yard += 1;
+                        // cap1: a ship already on its way in or docked
+                        // (Mission Enter) keeps its order: a fresh Enter
+                        // took a docked destroyer off the shipyard mid-repair
+                        // (K-03-ship: 180 -> 212 of 600 in 3000 frames; one
+                        // Enter alone repaired it to full in 800).
+                        if i32::from(u.mission) == Mission::Enter as i32 {
+                            t.yard_kept += 1;
+                            return;
+                        }
+                        exec.issue(u.handle, Command::Enter, b.handle, frame, false);
+                    } else if b.handle == world.depot {
+                        // The skeleton's trip (verified r4).
+                        t.depot += 1;
+                        crate::tactics::send_to_repair(world, u, exec, frame, refused);
+                    } else {
+                        t.depot += 1;
+                        exec.issue(u.handle, Command::Enter, b.handle, frame, false);
+                    }
+                    return;
+                }
+                t.unreachable += 1;
+            }
+        }
+    }
+    // 3. The grinder, when the refund beats what is left of it.
+    if !naval && i64::from(u.hp) < refund_pct() {
+        let g = world.own_bld[..world.own_bld_len].iter().filter(|b| b.hp > 0 && named(b.ty, GRINDERS)).min_by_key(|b| dist2(b.cell, u.cell));
+        if let Some(b) = g {
+            if reachable(b.cell, u.zone) {
+                t.grind += 1;
+                exec.issue(u.handle, Command::Enter, b.handle, frame, false);
+                return;
+            }
+        }
+    }
+    // 4. Home.
+    t.home += 1;
+    if world.home != 0 && dist2(u.cell, world.home) > 25 {
+        exec.issue(u.handle, Command::Move, world.home, frame, false);
+    }
+}
+
+pub fn trips_status(house: i64, frame: i32) {
+    if cfg!(feature = "play") {
+        return;
+    }
+    let t = *trips(house);
+    if t.medic + t.depot + t.yard + t.grind + t.home == 0 {
+        return;
+    }
+    Line::new()
+        .text("SC mend trips f=")
+        .num(i64::from(frame))
+        .kv("medic", i64::from(t.medic))
+        .kv("depot", i64::from(t.depot))
+        .kv("yard", i64::from(t.yard))
+        .kv("yard_kept", i64::from(t.yard_kept))
+        .kv("grind", i64::from(t.grind))
+        .kv("home", i64::from(t.home))
+        .kv("broke", i64::from(t.broke))
+        .kv("unreachable", i64::from(t.unreachable))
+        .kv("back_mended", i64::from(t.back_mended))
+        .kv("back_timeout", i64::from(t.back_timeout))
+        .log();
+}
+
+/// A unit back from its trip (`mended`: at `repair_done_pct`).
+pub fn back(house: i64, mended: bool) {
+    let t = trips(house);
+    if mended {
+        t.back_mended += 1;
+    } else {
+        t.back_timeout += 1;
+    }
+}
