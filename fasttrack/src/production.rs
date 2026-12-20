@@ -872,13 +872,23 @@ enum Work {
     Allocate(QIn, BaseIn, i64, i32, i32, i64),
 }
 
+#[derive(Clone, Copy, Default)]
+struct Purchase {
+    ask_id: u32,
+    ty: i64,
+    cost: i64,
+    priority: i64,
+    start: i64,
+    head: i64,
+}
+
 pub struct Prod {
     work: Option<Work>,
     released: i32,
     generation: i32,
     place_turn: usize,
     placements: [Placement; 2],
-    purchases: [(i64, i64, i64, u32); 6],
+    purchases: [Purchase; 6],
     purchase_frame: i32,
     purchase_next: crate::commit::Cursor,
     tech_count: i32,
@@ -907,7 +917,7 @@ pub struct Prod {
     cancel_after: [i32; KINDS],
     heads: [slot::Head; KINDS],
     cheap: [i64; 2],
-    ready_seen: [bool; KINDS],
+    ready_seen: [i64; KINDS],
     place_fails: [i32; 2],
     last_place: u8,
     /// ft/j-place J-01: the last placement (type, cell), cells refused
@@ -1155,11 +1165,11 @@ impl Prod {
         cancel_after: [0; KINDS],
         heads: [slot::Head::EMPTY; KINDS],
         cheap: [0; 2],
-        ready_seen: [false; KINDS],
+        ready_seen: [0; KINDS],
         place_fails: [0; 2],
         work: None, released: 0, generation: 0, place_turn: 0,
         placements: [Placement::EMPTY; 2],
-        purchases: [(0, 0, 0, 0); 6],
+        purchases: [Purchase { ask_id: 0, ty: 0, cost: 0, priority: 0, start: 0, head: 0 }; 6],
         purchase_frame: 0,
         purchase_next: crate::commit::Cursor { next: 6 },
         tech_count: 0,
@@ -2222,12 +2232,8 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
 
     // Finished units out (when still waiting a think later), buildings placed.
     for k in [K_INFANTRY, K_VEHICLE, K_NAVAL, K_AIRCRAFT] {
-        let ready = prod.fq[k as usize][2] != 0;
-        if ready && prod.ready_seen[k as usize] {
+        if slot::take_ready(&mut prod.ready_seen[k as usize], prod.fq[k as usize]) {
             let _ = order(me, &Order::take_product(i64::from(k)));
-            prod.ready_seen[k as usize] = false;
-        } else {
-            prod.ready_seen[k as usize] = ready;
         }
     }
     for kind in [K_BUILDING, K_DEFENSE] {
@@ -3018,7 +3024,7 @@ fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: u
         prod.money = get(me, Prop::Money).unwrap_or(0);
         bi.money = prod.money;
         charge(COST_GET);
-        read_factories(prod, me, world);
+        read_factories(prod, me, s, now, world);
         for (q, kind) in QKIND.iter().enumerate() {
             let k = *kind as usize;
             prod.heads[k].observe(prod.fq[k][0]);
@@ -3072,7 +3078,7 @@ fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: u
     );
     prod.purchase_frame = now;
     prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
-    prod.purchases.fill((0, 0, 0, 0));
+    prod.purchases.fill(Purchase::default());
     prod.purchase_next = crate::commit::Cursor::EMPTY;
     let cancel = reserves::manage(prod, world, me, s, frame, &qs, bud, threatened, what, pick_held, rq.open, shore, mix.air_reach, raid_reach);
     for (q, queue) in qs.iter().enumerate() {
@@ -3098,9 +3104,9 @@ fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: u
                 }
             } else { 0 };
         }
-        prod.purchases[q] = (ty, cost, c.dec, c.ask_id);
+        prod.purchases[q] = Purchase { ask_id: c.ask_id, ty, cost, priority: c.dec, start: c.start, head: prod.fq[QKIND[q] as usize][0] };
     }
-    drain(prod, world, me, s, frame);
+    drain(prod, world, me, s, now);
 
     prof!("pt.orders");
     // W1b: the idle harvesters' orders and the MCVs go on the next two
@@ -3119,7 +3125,7 @@ fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: u
             harvest_idle(prod, world, exec, frame, s);
         }
         prod.sale_next = Some((world.frame, crate::commit::Cursor::EMPTY));
-        drain(prod, world, me, s, frame);
+        drain(prod, world, me, s, now);
     }
     if !split {
         // W1c: the MCVs now, the site scan's pages all on this frame (at
@@ -4189,12 +4195,32 @@ fn harvest_idle(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: i32,
 /// P0 continuation. Freeze selected types and costs before sending any.
 /// No yield between a host result and its accounting.
 pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize, frame: i32) {
+    let live = slot::current(prod.generation, world.frame, prod.released, frame);
     while prod.purchase_next.next < 6 {
-        if !prod.purchase_next.take(crate::commit::room(25_000)) { return; }
-        let q = prod.purchase_next.next - 1;
-        let (ty, cost, priority, ask_id) = prod.purchases[q];
+        let Some(q) = slot::claim_queue(&mut prod.purchase_next, live, || crate::commit::room(25_000)) else {
+            if !live { sample!("expired_buy", frame - prod.released); }
+            return;
+        };
+        let Purchase { ask_id, ty, cost, priority, start, head } = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
+        if frame != prod.purchase_frame {
+            // Recheck only the selected type and its queue. Re-running
+            // read_factories here could toggle the primary a second time.
+            let props = FACTORY_PROPS[kind as usize].map(|p| p.0);
+            let mut queue = [0; 4];
+            charge(COST_GET * 2 + crate::exec::COST_ROW_PROP * 4);
+            if get_many(&[me.0], &props, &mut queue).is_err() { continue; }
+            let Ok(cash) = get(me, Prop::Money) else { continue };
+            let buildable = Find::types(TypeRef(ty)).seen_by(me).where_prop(Prop::Buildable, Op::Eq, 1).first() == ty;
+            charge(COST_FIND_PAGE + COST_FIND_ROW);
+            if !slot::can_resume(q, head, start, cash, queue, buildable) || spend::holding(s) { continue; }
+            if kind == K_VEHICLE && prod.purchase_factory != 0 {
+                let factory = Techno(prod.purchase_factory);
+                charge(COST_GET * 2);
+                if get(factory, Prop::Owner) != Ok(me.0) || get(factory, Prop::Health).unwrap_or(0) <= 0 { continue; }
+            }
+        }
         if kind >= K_INFANTRY && !prod.ledger.reserve(ask_id, ty, frame) { continue; }
         if kind == K_VEHICLE && prod.purchase_factory != 0 && prod.post_primary == 0
             && let Some(home) = crate::operations::bunker::factory_in_zone(world, world.home_zone)

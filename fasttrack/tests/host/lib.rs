@@ -38,9 +38,8 @@ pub mod post_logic;
 #[path = "../../src/breaker.rs"]
 mod breaker;
 
-#[cfg(test)]
 #[path = "../../src/commit.rs"]
-mod commit;
+pub mod commit;
 
 #[path = "../../src/spatial.rs"]
 pub mod spatial;

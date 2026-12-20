@@ -257,3 +257,54 @@ fn refresh_accepts_the_last_role_beyond_six_full_pages() {
         assert_eq!(result, Some((count, count)));
     }
 }
+
+/// Two observations must refer to the same ready type. A send consumes
+/// both observations, even if the engine refuses it.
+pub fn take_ready(seen: &mut i64, [ty, _, ready, _]: [i64; 4]) -> bool {
+    let current = if ready != 0 { ty } else { 0 };
+    let take = current != 0 && *seen == current;
+    *seen = if take { 0 } else { current };
+    take
+}
+
+/// Expiration discards the unclaimed suffix. A budget refusal preserves it.
+pub fn claim_queue(cursor: &mut crate::commit::Cursor, live: bool, room: impl FnOnce() -> bool) -> Option<usize> {
+    if !live {
+        cursor.next = 6;
+    }
+    let q = cursor.next;
+    (q < 6 && cursor.take(room())).then_some(q)
+}
+
+pub fn can_resume(q: usize, head: i64, start: i64, cash: i64, queue: [i64; 4], buildable: bool) -> bool {
+    cash >= start && queue[0] == head && available(q, queue) && buildable
+}
+
+#[test]
+fn ready_observations_do_not_cross_type_changes_or_empty_heads() {
+    let mut seen = 0;
+    for (ty, ready, send) in [(5,1,false),(7,1,false),(7,1,true),(7,1,false),(7,0,false),(7,1,false),(0,1,false)] {
+        assert_eq!(take_ready(&mut seen, [ty, 100, ready, 0]), send);
+    }
+}
+
+#[test]
+fn six_queue_resume_preserves_denials_and_expires_only_unsent_work() {
+    for stop in 0..=6 {
+        let mut c = crate::commit::Cursor::EMPTY;
+        for q in 0..stop {
+            for _ in 0..3 {
+                assert_eq!(claim_queue(&mut c, true, || false), None);
+            }
+            assert_eq!(claim_queue(&mut c, true, || true), Some(q));
+            assert!(can_resume(q, 0, 50, 50, [0; 4], true));
+            assert!(!can_resume(q, 0, 50, 49, [0; 4], true));
+            assert!(!can_resume(q, 0, 50, 50, [7, 0, 0, 0], true));
+            assert!(!can_resume(q, 0, 50, 50, [0, 0, 0, 1], true));
+            assert!(!can_resume(q, 0, 50, 50, [0; 4], false));
+        }
+        assert_eq!(claim_queue(&mut c, current(30, 30, 45, 60), || true), None);
+        assert_eq!(claim_queue(&mut c, true, || panic!("reopened expired batch")), None);
+        assert_eq!(c.next, 6);
+    }
+}

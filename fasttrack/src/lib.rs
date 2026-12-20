@@ -788,7 +788,7 @@ fn tick() {
             prof!("ahead");
         }
         #[cfg(not(feature = "play"))]
-        if split && seat.prod.on && (19..=23).contains(&phase)
+        if split && seat.prod.on && (19..=29).contains(&phase)
             && production::log_pending(&seat.prod, s) && crate::breaker::admit(100_000) {
             production::log_step(&mut seat.prod, &seat.world, &seat.strat, s, frame, 0);
         }
