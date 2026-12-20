@@ -36,12 +36,14 @@ const fn disks<const N: usize>(r: i64) -> [u64; N] {
 fn disk(r: i64) -> &'static [u64] {
     static CLOSE: [u64; 144] = disks(2);
     static SHORT: [u64; 400] = disks(6);
+    static MOBILE: [u64; 676] = disks(9);
     static MEDIUM: [u64; 784] = disks(10);
     static LONG: [u64; 1024] = disks(12);
     static SHIP: [u64; 1600] = disks(16);
     match r {
         2 => &CLOSE,
         6 => &SHORT,
+        9 => &MOBILE,
         10 => &MEDIUM,
         12 => &LONG,
         16 => &SHIP,
@@ -246,7 +248,7 @@ fn disk_and_fallback_queries_match_scalar_reach() {
     for i in 0..64 {
         map.add(DISK, 80 + i as i64 % 8, 80 + i as i64 / 8, i);
     }
-    for r in [2, 6, 7, 10, 12, 16] {
+    for r in [2, 6, 7, 9, 10, 12, 16] {
         for y in 62i64..=105 {
             for x in 62i64..=105 {
                 let expected = (0..64usize).find(|&i| {
@@ -344,4 +346,43 @@ fn nearest_floor_matches_scalar_including_diagonal_fringe() {
     }
     assert_eq!(a.nearest_floor(OTHER, 337, 329, 10), Some(10));
     assert_eq!(a.nearest_floor(OTHER, 338, 328, 10), None);
+}
+
+/// A station keeps its roster slot across passes. After a death or
+/// reorder, build one fallback index for all stale slots in this pass.
+pub struct Slots<const N: usize> {
+    keys: [(i64, u16); N],
+    built: bool,
+}
+
+impl<const N: usize> Slots<N> {
+    pub const EMPTY: Self = Self { keys: [(0, 0); N], built: false };
+
+    pub fn resolve(&mut self, hint: u16, h: i64, len: usize, handle: impl Fn(usize) -> i64) -> Option<usize> {
+        let i = hint as usize;
+        if i < len && handle(i) == h {
+            return Some(i);
+        }
+        let keys = &mut self.keys[..len];
+        if !self.built {
+            for (j, key) in keys.iter_mut().enumerate() {
+                *key = (handle(j), j as u16);
+            }
+            if !keys.is_sorted() { keys.sort_unstable(); }
+            self.built = true;
+        }
+        keys.binary_search_by_key(&h, |k| k.0).ok().map(|j| keys[j].1 as usize)
+    }
+}
+
+#[test]
+fn station_slots_validate_replacements_and_reuse_one_index() {
+    let roster = [88, 42, 17, 88 + (1i64 << 32)];
+    let mut slots = Slots::<4>::EMPTY;
+    assert_eq!(slots.resolve(1, 42, 4, |i| roster[i]), Some(1));
+    assert!(!slots.built);
+    assert_eq!(slots.resolve(0, roster[3], 4, |i| roster[i]), Some(3));
+    assert_eq!(slots.resolve(4, 17, 4, |_| panic!("rebuilt")), Some(2));
+    assert_eq!(slots.resolve(2, 777, 4, |i| roster[i]), None);
+    assert_eq!(Slots::<4>::EMPTY.resolve(0, 42, 0, |_| unreachable!()), None);
 }

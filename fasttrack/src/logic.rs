@@ -1955,3 +1955,32 @@ fn attack_lock_allows_changes_and_restoring_after_a_staged_order() {
     assert!(!keep_attack(false, false, 7, 7, 1));
     assert!(!keep_attack(false, true, 0, 0, 1));
 }
+
+/// Cheap negative filter for the three ground tactics passes. Unknown
+/// type references leave the corresponding full check enabled.
+pub fn ground_passes(
+    units: impl Iterator<Item = (i64, bool)>,
+    mirage: Option<i64>,
+    chrono: Option<i64>,
+) -> (bool, bool, bool) {
+    let mut m = mirage.is_none();
+    let mut c = chrono.is_none();
+    let mut vehicles = false;
+    for (ty, ground_vehicle) in units {
+        m |= Some(ty) == mirage;
+        c |= Some(ty) == chrono;
+        vehicles |= ground_vehicle;
+        if m && c && vehicles { break; }
+    }
+    (m, c, vehicles)
+}
+
+#[test]
+fn ground_passes_preserve_specialists_and_unknown_types() {
+    let scan = |rows: &[(i64, bool)]| ground_passes(rows.iter().copied(), Some(1), Some(2));
+    assert_eq!(scan(&[(3, false); 100]), (false, false, false));
+    assert_eq!(scan(&[(1, true)]), (true, false, true));
+    assert_eq!(scan(&[(2, false)]), (false, true, false));
+    assert_eq!(scan(&[(3, true)]), (false, false, true));
+    assert_eq!(ground_passes(core::iter::empty(), None, None), (true, true, false));
+}

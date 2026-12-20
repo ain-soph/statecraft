@@ -480,13 +480,19 @@ pub fn tactics(world: &WorldView, exec: &mut Exec, frame: i32, ops: &crate::oper
     if gate!("ungarrison", crate::breaker::urgent(100_000)) {
         measured!("ungarrison", ungarrison(world, exec, frame));
     }
-    if gate!("mirage", crate::breaker::urgent(100_000)) {
+    let (has_mirage, has_chrono, has_vehicle) = crate::logic::ground_passes(
+        world.own_units().iter().map(|u| (u.ty, !u.air && u.category == Category::Vehicle as i8)),
+        TypeRef::techno_type("MGTK").ok().map(|t| t.0),
+        TypeRef::techno_type("CLEG").ok().map(|t| t.0),
+    );
+    charge(2 * crate::exec::COST_GET + COST_STEP * world.own_len as i64);
+    if has_mirage && gate!("mirage", crate::breaker::urgent(100_000)) {
         measured!("mirage", mirage(world, exec, frame));
     }
-    if gate!("chrono", crate::breaker::urgent(100_000)) {
+    if has_chrono && gate!("chrono", crate::breaker::urgent(100_000)) {
         measured!("chrono", chrono(world, exec, frame));
     }
-    if gate!("crush", crate::breaker::urgent(100_000)) {
+    if has_vehicle && gate!("crush", crate::breaker::urgent(100_000)) {
         measured!("crush", crush(world, exec, frame));
     }
     if gate!("cleanup", crate::breaker::admit(100_000)) {

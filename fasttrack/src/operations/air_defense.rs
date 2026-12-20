@@ -234,11 +234,6 @@ fn unit_aa_rate(u: &OwnUnit) -> i64 {
     i64::from(rate)
 }
 
-/// `unit_aa_rate` of our unit `h` (0 when gone).
-fn member_aa_rate(world: &WorldView, h: i64) -> i64 {
-    world.own_units().iter().find(|u| u.handle == h).map_or(0, unit_aa_rate)
-}
-
 fn aa(t: i64) -> Aa {
     if t == 0 {
         return AA_EMPTY;
@@ -273,6 +268,7 @@ fn aa_rate(t: i64) -> i64 {
 #[derive(Clone, Copy)]
 struct Member {
     h: i64,
+    slot: u16,
     role: u8,
     since: i32,
     station: i64,
@@ -281,7 +277,7 @@ struct Member {
     spot: i64,
 }
 
-const MEMBER_EMPTY: Member = Member { h: 0, role: R_HOME, since: 0, station: 0, spot: 0 };
+const MEMBER_EMPTY: Member = Member { slot: 0, h: 0, role: R_HOME, since: 0, station: 0, spot: 0 };
 
 /// An enemy air group (clustered each think), with its lead's track.
 #[derive(Clone, Copy)]
@@ -1033,17 +1029,25 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
     // air: the strategy's borrow took the home HTKs out under the Kirovs).
     ops.ops[OP_AA as usize].launched = true;
     // Members still ours (dead or taken away: dropped).
+    let mut slots = crate::squad::intercept::Slots::<{ crate::perception::MAX_OWN }>::EMPTY;
     let mut k = 0;
     while k < st.n {
         let h = st.m[k].h;
-        let ours = ops.roster[..ops.len].iter().any(|e| e.handle == h && e.op == OP_AA);
-        if ours {
+        let slot = slots.resolve(st.m[k].slot, h, ops.len, |i| ops.roster[i].handle);
+        if let Some(i) = slot.filter(|&i| ops.roster[i].op == OP_AA) {
+            st.m[k].slot = i as u16;
             k += 1;
         } else {
             st.m[k] = st.m[st.n - 1];
             st.n -= 1;
         }
     }
+    // Retained and newly claimed members have validated roster slots.
+    // Recheck the perception handle before reading the current weapon.
+    let rate_of = |m: &Member, ops: &Ops| {
+        let idx = ops.roster[m.slot as usize].idx as usize;
+        world.own_units().get(idx).filter(|u| u.handle == m.h).map_or(0, unit_aa_rate)
+    };
     // How many to keep: the whole need at home (fixed AA counted), plus
     // the escort; the rest goes back to the pool for the army.
     let attack = &ops.ops[OP_ATTACK as usize];
@@ -1060,7 +1064,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         if m.role == R_ESCORT {
             escorts += 1;
         } else if m.role != R_SHIP {
-            rate += member_aa_rate(world, m.h);
+            rate += rate_of(m, ops);
         }
     }
     // Y-06: AA ships guard the naval yard while the enemy has air.
@@ -1073,7 +1077,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         let u = &world.own[e.idx as usize];
         if u.handle == e.handle && st.yard != 0 && air_now && ships < SHIPS_MOST && takes(u, true) && kind_of(u.ty).is_some_and(ship_kind) {
             if !ops.roster[i].transfer(OP_AA, world.frame, frame) { continue; }
-            st.m[st.n] = Member { h: u.handle, role: R_SHIP, since: frame, station: st.yard, spot: 0 };
+            st.m[st.n] = Member { slot: i as u16, h: u.handle, role: R_SHIP, since: frame, station: st.yard, spot: 0 };
             st.n += 1;
             st.claimed += 1;
             ships += 1;
@@ -1090,7 +1094,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
             continue;
         };
         if !ops.roster[i].transfer(OP_AA, world.frame, frame) { continue; }
-        st.m[st.n] = Member { h: u.handle, role, since: frame, station: 0, spot: 0 };
+        st.m[st.n] = Member { slot: i as u16, h: u.handle, role, since: frame, station: 0, spot: 0 };
         st.n += 1;
         st.claimed += 1;
         if role == R_HOME {
@@ -1115,11 +1119,11 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, frame: i32) {
         if m.role != R_HOME {
             continue;
         }
-        let r = member_aa_rate(world, m.h);
+        let r = rate_of(&m, ops);
         if rate - r < home_rate || rate <= 0 {
             break;
         }
-        if let Some(i) = ops.roster[..ops.len].iter().position(|e| e.handle == m.h) {
+        if let Some(i) = slots.resolve(m.slot, m.h, ops.len, |i| ops.roster[i].handle) {
             if !ops.roster[i].finish(OP_AA, world.frame, frame) { continue; }
         }
         rate -= r;
@@ -1480,12 +1484,15 @@ pub fn tactics(s: usize, ops: &Ops, world: &WorldView, exec: &mut Exec, frame: i
     } else {
         for i in 0..world.en_len { add(i); }
     }
+    let mut slots = crate::squad::intercept::Slots::<{ crate::perception::MAX_OWN }>::EMPTY;
     for k in 0..st.n {
         if !crate::breaker::urgent(75_000) {
             return;
         }
         let m = st.m[k];
-        let Some(e) = ops.roster[..ops.len].iter().find(|e| e.handle == m.h) else { continue };
+        let Some(i) = slots.resolve(m.slot, m.h, ops.len, |i| ops.roster[i].handle) else { continue };
+        st.m[k].slot = i as u16;
+        let e = &ops.roster[i];
         if e.repair_until > frame {
             continue;
         }
