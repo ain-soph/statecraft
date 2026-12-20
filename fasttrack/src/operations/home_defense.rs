@@ -198,6 +198,8 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                     sq.retreat(frame);
                 }
                 Fight::Hold => {
+                    // All defenders here use the same goal and visible roster.
+                    let mut nearest = [None; 4];
                     let muster = muster_point(sq, world, members, frame);
                     for (n, &i) in members.iter().enumerate() {
                         if !crate::breaker::admit(75_000) {
@@ -231,15 +233,19 @@ pub fn tactics(ops: &mut Ops, world: &WorldView, _strat: &mut Strategy, exec: &m
                         }
                         if u.hp > 0 && u.air {
                             // Air defenders take the nearest armed enemy.
-                            let mut best = (i64::MAX, 0i64);
-                            for e in world.enemy_units() {
-                                if e.armed && !e.cloaked && crate::logic::can_hit(u.hits, e.air) {
-                                    let d = dist2(e.cell, sq.goal);
-                                    if d < best.0 {
-                                        best = (d, e.handle);
+                            let k = (u.hits & crate::logic::HIT_ANY) as usize;
+                            let best = *nearest[k].get_or_insert_with(|| {
+                                let mut best = (i64::MAX, 0i64);
+                                for e in world.enemy_units() {
+                                    if e.armed && !e.cloaked && crate::logic::can_hit(u.hits, e.air) {
+                                        let d = dist2(e.cell, sq.goal);
+                                        if d < best.0 {
+                                            best = (d, e.handle);
+                                        }
                                     }
                                 }
-                            }
+                                best
+                            });
                             if best.1 != 0 && best.0 <= 100 {
                                 exec.issue(u.handle, Command::Attack, best.1, frame, false);
                             }

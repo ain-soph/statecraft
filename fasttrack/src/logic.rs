@@ -710,6 +710,31 @@ pub fn can_hit(hits: u8, target_air: bool) -> bool {
     hits & if target_air { HIT_AIR } else { HIT_GROUND } != 0
 }
 
+/// Bit positions are the original focus candidate order. Iterating low
+/// bits first preserves the first winner on equal scores.
+pub fn focus_mask(hits: u8, ground: u64, air: u64) -> u64 {
+    let mut mask = 0;
+    if can_hit(hits, false) { mask |= ground; }
+    if can_hit(hits, true) { mask |= air; }
+    mask
+}
+
+#[test]
+fn focus_mask_preserves_all_capabilities_and_high_slots() {
+    let air = 0xaaaa_aaaa_aaaa_u64;
+    let ground = 0x5555_5555_5555_u64;
+    for hits in 0..=HIT_ANY {
+        let mut mask = focus_mask(hits, ground, air);
+        for j in 0..48 {
+            if can_hit(hits, j % 2 != 0) {
+                assert_eq!(mask.trailing_zeros(), j);
+                mask &= mask - 1;
+            }
+        }
+        assert_eq!(mask, 0);
+    }
+}
+
 // --------------------------------------------------------- Refused orders
 
 pub const REFUSE_KEYS: usize = 24;

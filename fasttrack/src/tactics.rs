@@ -771,6 +771,7 @@ pub fn fight(sq: &mut Squad, world: &WorldView, members: &[u16], exec: &mut Exec
         // Idle ground units take the building, else press on to the goal.
         // (Not one focus fire just ordered: r1's later AttackMove here
         // replaced every focus order.)
+        if yard_cell == 0 && u.mission == Mission::Attack as i8 { continue; }
         let idle = !u.moving
             && !exec.ordered_now(u.handle, frame)
             && !crate::squad::target::pulled(u.handle, frame)
@@ -818,6 +819,8 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
     use crate::squad::target::{Cand, counters, key, shot, stats};
     let p = p();
     let reach = i64::from(p.fight_radius + p.focus_radius);
+    let mut classes = [0u64; 2];
+    let mut armor = [0u8; 48];
     let mut cand = [0u16; 48];
     let mut cc = [Cand { handle: 0, left: 0, pending: 0, armed: false, controlled: false }; 48];
     let mut n = 0;
@@ -832,8 +835,11 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
                 counters().dead_skipped += 1;
                 continue;
             }
+            let es = stats(e.ty);
+            classes[e.air as usize] |= 1u64 << n;
+            armor[n] = es.armor;
             cand[n] = k as u16;
-            cc[n] = Cand { handle: e.handle, left: crate::squad::target::health(&stats(e.ty), e.hp), pending: 0, armed: e.armed, controlled: false };
+            cc[n] = Cand { handle: e.handle, left: crate::squad::target::health(&es, e.hp), pending: 0, armed: e.armed, controlled: false };
             n += 1;
             armed |= e.armed;
         }
@@ -867,28 +873,28 @@ pub fn focus_fire(world: &WorldView, members: &[u16], exec: &mut Exec, at: i64, 
         if u.air || u.hits == 0 {
             continue;
         }
-        if crate::squad::target::pulled(u.handle, frame) {
-            continue;
-        }
-        let us = stats(u.ty);
         if u.mission == Mission::Attack as i8 && (building == 0 || exec.last_target(u.handle) != building) {
             continue;
         }
+        let mut mask = crate::logic::focus_mask(u.hits, classes[0], classes[1]);
+        if mask == 0 || crate::squad::target::pulled(u.handle, frame) { continue; }
+        let us = stats(u.ty);
         let mut best = (i64::MAX, usize::MAX, false, 0i64);
         let mut skipped_over = false;
-        for j in 0..n {
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let e = &world.en[cand[j] as usize];
-            if dist2(e.cell, u.cell) > f2 || !can_hit(u.hits, e.air) {
+            if dist2(e.cell, u.cell) > f2 {
                 continue;
             }
-            let es = stats(e.ty);
             let eff = if us.damage <= 0 {
                 1
-            } else if us.verses[es.armor as usize] < 10 {
+            } else if us.verses[armor[j] as usize] < 10 {
                 counters().armor_skipped += 1;
                 continue;
             } else {
-                shot(&us, &es).max(1)
+                us.shot_at(armor[j]).max(1)
             };
             let k = if us.mind_control {
                 // One controller per target; the most valuable first.

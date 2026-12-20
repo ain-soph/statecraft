@@ -658,13 +658,14 @@ impl Ops {
                 continue;
             }
             e.return_until = 0;
-            let refused = self.enter_refused.refused(u.handle, frame, p.repair_refused_frames);
+            // Only a repair order consumes the depot refusal history.
+            let refused = || self.enter_refused.refused(u.handle, frame, p.repair_refused_frames);
             // A ship at a yard's berth stays until the yard has finished
             // it (cheap and quick there; taking it off at 85% left the
             // berth to the next ship with 14% to go, K-03-ship).
-            let done_pct = if mend::at_berth(world.me, u) { 100 } else { p.repair_done_pct };
+            let done_pct = if e.repair_until != 0 && mend::at_berth(world.me, u) { 100 } else { p.repair_done_pct };
             match crate::logic::repair_step(e.repair_until, u.hp, frame, done_pct) {
-                RepairStep::Away => mend::send(world, u, exec, frame, refused), // ft/k-crew K-03
+                RepairStep::Away => mend::send(world, u, exec, frame, refused()), // ft/k-crew K-03
                 // A single medic services its queue serially. Allow one
                 // extra half-timeout only for patients already beside it.
                 // A yard line moves one ship at a time; its own stall check
@@ -712,7 +713,7 @@ impl Ops {
                         && (e.plan_id == 0 || e.borrow(SERVICE, frame + p.repair_timeout, world.frame, frame))
                     {
                         e.repair_until = frame + p.repair_timeout;
-                        mend::send(world, u, exec, frame, refused); // ft/k-crew K-03
+                        mend::send(world, u, exec, frame, refused()); // ft/k-crew K-03
                     }
                 }
             }

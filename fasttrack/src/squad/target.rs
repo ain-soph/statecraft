@@ -174,7 +174,13 @@ fn read(ty: i64) -> Stats {
 
 /// Damage of one shot of `shooter` on `target` (its armor).
 pub fn shot(shooter: &Stats, target: &Stats) -> i64 {
-    i64::from(shooter.damage.max(0)) * i64::from(shooter.verses[target.armor as usize]) / 100
+    shooter.shot_at(target.armor)
+}
+
+impl Stats {
+    pub fn shot_at(&self, armor: u8) -> i64 {
+        i64::from(self.damage.max(0)) * i64::from(self.verses[armor as usize]) / 100
+    }
 }
 
 /// Health left (absolute) of a target of `ty` at `hp_pct`.
