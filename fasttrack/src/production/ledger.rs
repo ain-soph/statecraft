@@ -33,7 +33,7 @@ pub struct Birth {
     pub ty: i64,
     pub cell: i64,
     pub clone: bool,
-    pub vat_present: bool,
+    pub vat: i64,
     pub attempts: u8,
     #[cfg(not(feature = "play"))]
     pub visible: i32,
@@ -47,17 +47,20 @@ impl Birth {
         ty: 0,
         cell: 0,
         clone: false,
-        vat_present: false,
+        vat: 0,
         attempts: 0,
         #[cfg(not(feature = "play"))]
         visible: -1,
     };
 }
 
+const TWIN_SLOTS: usize = 4;
+
 pub struct Ledger {
     births: [Birth; 128],
     nbirth: usize,
-    twin: Option<(i32, Mark)>,
+    twins: [Option<(i32, Mark, i64)>; TWIN_SLOTS],
+    uncertain_until: i32,
     rows: [Ask; 64],
     len: usize,
     serial: u32,
@@ -72,7 +75,8 @@ impl Ledger {
     pub const EMPTY: Self = Self {
         births: [Birth::EMPTY; 128],
         nbirth: 0,
-        twin: None,
+        twins: [None; TWIN_SLOTS],
+        uncertain_until: -1,
         rows: [Ask {
             id: 0,
             plan_id: 0,
@@ -117,8 +121,10 @@ impl Ledger {
         if h == 0
             || (self.used == 0
                 && !self
-                    .twin
-                    .is_some_and(|(f, _)| (0..=150).contains(&(frame - f))))
+                    .twins
+                    .iter()
+                    .flatten()
+                    .any(|(f, _, _)| (0..=150).contains(&(frame - f))))
             || self.births[..self.nbirth].iter().any(|b| b.h == h)
         {
             return;
@@ -170,7 +176,8 @@ impl Ledger {
                 // never skip an earlier same-type slot to resolve uncertainty.
                 if m.progress < 0
                     || !(m.ready || m.gone)
-                    || self.twin.is_some_and(|(f, t)| {
+                    || b.frame <= self.uncertain_until
+                    || self.twins.iter().flatten().any(|(f, t, _)| {
                         t.ty == b.ty && t.house == b.house && (0..=150).contains(&(b.frame - f))
                     })
                 {
@@ -211,8 +218,15 @@ impl Ledger {
             self.full = 0;
         }
         let n = self.nbirth;
-        if self.twin.is_some_and(|(f, _)| frame - f > 150 && n == 0) {
-            self.twin = None;
+        let earliest = self.births[..n]
+            .iter()
+            .map(|b| b.frame)
+            .min()
+            .unwrap_or(frame);
+        for slot in &mut self.twins {
+            if slot.is_some_and(|(f, _, _)| earliest - f > 150) {
+                *slot = None;
+            }
         }
         if n == 0 {
             return;
@@ -240,20 +254,28 @@ impl Ledger {
                 continue;
             }
             if b.clone {
-                if let Some((_, m)) = self.twin.filter(|(f, m)| {
-                    (0..=150).contains(&(b.frame - *f))
-                        && m.ty == b.ty
-                        && m.house == b.house
+                let mut possible = self.twins.iter().enumerate().filter(|(_, slot)| {
+                    slot.is_some_and(|(f, m, vat)| {
+                        (0..=150).contains(&(b.frame - f))
+                            && m.ty == b.ty
+                            && m.house == b.house
+                            && (b.producer == 0 || vat == b.producer || vat < 0)
+                    })
+                });
+                if let Some((j, &Some((_, m, _)))) = possible.next() {
+                    if possible.next().is_none()
+                        && b.frame > self.uncertain_until
                         && !self.births[..n].iter().any(|other| {
                             other.h != 0
                                 && !other.clone
                                 && other.ty == b.ty
                                 && other.frame == b.frame
                         })
-                }) {
-                    self.twin = None;
-                    attach(b, Some(m));
-                    self.births[i].h = 0;
+                    {
+                        self.twins[j] = None;
+                        attach(b, Some(m));
+                        self.births[i].h = 0;
+                    }
                 }
                 continue;
             }
@@ -272,9 +294,7 @@ impl Ledger {
                     self.member(m.plan_id, m.owner, m.role, m.ty, frame);
                 }
                 self.births[i].h = 0;
-                if m.kind == 2 && b.vat_present {
-                    self.twin = Some((b.frame, m));
-                }
+                let mut paired = false;
                 for c in &mut self.births[..n] {
                     if c.h != 0
                         && c.frame == b.frame
@@ -283,13 +303,25 @@ impl Ledger {
                         && (c.clone || c.producer == 0 || c.producer == b.producer)
                     {
                         // Unknown second exit cannot establish another completion.
-                        if c.clone {
-                            self.twin = None;
+                        if c.clone && !paired {
+                            paired = true;
                             attach(*c, Some(m));
                         } else {
                             attach(Birth { attempts: 2, ..*c }, None);
                         }
                         c.h = 0;
+                    }
+                }
+                if !paired && m.kind == 2 && b.vat != 0 {
+                    if let Some(slot) = self.twins.iter_mut().find(|slot| slot.is_none()) {
+                        *slot = Some((b.frame, m, b.vat));
+                    } else {
+                        // An untracked primary makes later singleton matches unsafe.
+                        self.uncertain_until = self.uncertain_until.max(b.frame + 150);
+                        #[cfg(not(feature = "play"))]
+                        {
+                            self.full += 1;
+                        }
                     }
                 }
             }
@@ -312,38 +344,64 @@ impl Ledger {
         self.nbirth = keep;
     }
 
-    /// A missing callback is never a queue completion. Only the companion
-    /// of a primary resolved in this publication can inherit its assignment.
-    pub fn infer_twin(
+    /// Only one primary and one new unit may qualify per type and vat.
+    /// A barracks callback cannot identify which of two standing vats cloned it.
+    pub fn infer_visible(
         &mut self,
-        primary: u32,
         owner: u8,
-        _frame: i32,
-        mut candidates: impl Iterator<Item = (i64, i64)>,
-    ) -> Option<(Birth, Mark)> {
-        let (born, m) = self.twin?;
-        if m.seq != primary || m.owner != owner || m.plan_id == 0 {
-            return None;
+        frame: i32,
+        candidates: impl Iterator<Item = (i64, i64, i64)> + Clone,
+        mut attach: impl FnMut(Birth, Mark),
+    ) {
+        if frame <= self.uncertain_until {
+            return;
         }
-        let mut matching = candidates.by_ref().filter(|&(_, ty)| ty == m.ty);
-        let (h, _) = matching.next()?;
-        if matching.next().is_some() {
-            return None;
+        for i in 0..TWIN_SLOTS {
+            let Some((born, m, vat)) = self.twins[i] else {
+                continue;
+            };
+            if vat <= 0
+                || m.owner != owner
+                || m.plan_id == 0
+                || !(0..=150).contains(&(frame - born))
+            {
+                continue;
+            }
+            if self.twins.iter().enumerate().any(|(j, t)| {
+                j != i
+                    && t.is_some_and(|(f, other, v)| {
+                        other.ty == m.ty
+                            && other.house == m.house
+                            && (v == vat || v < 0)
+                            && (0..=150).contains(&(frame - f))
+                    })
+            }) {
+                continue;
+            }
+            let mut matching = candidates
+                .clone()
+                .filter(|&(_, ty, v)| ty == m.ty && v == vat);
+            let Some((h, _, _)) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_some() {
+                continue;
+            }
+            self.twins[i] = None;
+            attach(
+                Birth {
+                    h,
+                    frame: born,
+                    house: m.house,
+                    ty: m.ty,
+                    clone: true,
+                    #[cfg(not(feature = "play"))]
+                    visible: frame,
+                    ..Birth::EMPTY
+                },
+                m,
+            );
         }
-        self.twin = None;
-        Some((
-            Birth {
-                h,
-                frame: born,
-                house: m.house,
-                ty: m.ty,
-                clone: true,
-                #[cfg(not(feature = "play"))]
-                visible: _frame,
-                ..Birth::EMPTY
-            },
-            m,
-        ))
     }
 
     pub fn forget_birth(&mut self, h: i64) {
@@ -376,9 +434,14 @@ impl Ledger {
     }
 
     pub fn awaiting(&self, h: i64, ty: i64, frame: i32) -> bool {
-        self.marks[..self.used]
+        (self.marks[..self.used]
             .iter()
             .any(|m| m.ty == ty && m.plan_id != 0 && m.issued < frame)
+            || self
+                .twins
+                .iter()
+                .flatten()
+                .any(|(f, m, _)| m.ty == ty && m.plan_id != 0 && (0..=150).contains(&(frame - f))))
             && !self.births[..self.nbirth].iter().any(|b| b.h == h)
     }
 
@@ -431,8 +494,10 @@ impl Ledger {
                 n += 1;
             } else {
                 dropped += i32::from(a.count > 0);
-                if self.twin.is_some_and(|(_, m)| m.ask_id == a.id) {
-                    self.twin = None;
+                for slot in &mut self.twins {
+                    if slot.is_some_and(|(_, m, _)| m.ask_id == a.id) {
+                        *slot = None;
+                    }
                 }
                 for m in &mut self.marks[..self.used] {
                     if m.ask_id == a.id {
@@ -649,7 +714,7 @@ mod tests {
     fn inspect(b: &mut Birth) -> bool {
         b.ty = 11;
         b.cell = 100;
-        b.vat_present = true;
+        b.vat = 99;
         b.clone = b.producer == 99;
         true
     }
@@ -787,17 +852,96 @@ mod tests {
             |_, _| None,
             |_, m| assert_eq!(m.unwrap().seq, 1),
         );
-        let one = || [(690, 11)].into_iter();
-        assert!(b.infer_twin(2, 10, 210, one()).is_none());
-        assert!(b.infer_twin(1, 7, 210, one()).is_none());
-        assert!(
-            b.infer_twin(1, 10, 210, [(690, 11), (691, 11)].into_iter())
-                .is_none()
+        let one = || [(690, 11, 99)].into_iter();
+        b.infer_visible(7, 210, one(), |_, _| panic!());
+        b.infer_visible(
+            10,
+            210,
+            [(690, 11, 99), (691, 11, 99)].into_iter(),
+            |_, _| panic!(),
         );
-        let (c, m) = b.infer_twin(1, 10, 210, one()).unwrap();
-        assert_eq!((c.h, c.clone, m.seq), (690, true, 1));
-        assert!(b.infer_twin(1, 10, 210, one()).is_none());
+        let mut hit = None;
+        b.infer_visible(10, 210, one(), |c, m| hit = Some((c.h, c.clone, m.seq)));
+        assert_eq!(hit, Some((690, true, 1)));
+        b.infer_visible(10, 210, one(), |_, _| panic!());
         assert_eq!((b.used, b.marks[0].seq), (1, 2));
+    }
+
+    fn primary_at(b: &mut Ledger, f: i32, vat: i64) {
+        issue(b, 1, f - 1);
+        b.birth(1000 + i64::from(f), 7, f, 42);
+        b.publish(
+            f,
+            |e| {
+                inspect(e);
+                e.vat = vat;
+                true
+            },
+            |_, _| None,
+            |_, m| assert!(m.is_some()),
+        );
+    }
+
+    #[test]
+    fn late_companion_without_another_queue_head() {
+        for delay in [1, 30, 149, 150, 151] {
+            let mut b = Ledger::EMPTY;
+            b.refresh(10, 17, 2, 11, 1, 30, 0);
+            primary_at(&mut b, 10, 99);
+            let f = 10 + delay;
+            assert_eq!(b.awaiting(21, 11, f), delay <= 150);
+            b.publish(f, inspect, |_, _| None, |_, _| panic!());
+            let mut got = None;
+            b.infer_visible(10, f, [(21, 11, 99)].into_iter(), |_, m| got = Some(m.seq));
+            assert_eq!(got, (delay <= 150).then_some(1));
+            assert_eq!(b.used, 0);
+        }
+    }
+
+    #[test]
+    fn consecutive_primaries_keep_independent_vat_evidence() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 3, 30, 0);
+        primary_at(&mut b, 10, 99);
+        primary_at(&mut b, 20, 98);
+        issue(&mut b, 1, 21);
+        let mut hits = Vec::new();
+        b.infer_visible(10, 30, [(23, 11, 98), (24, 11, 99)].into_iter(), |e, m| {
+            hits.push((e.h, m.seq))
+        });
+        assert_eq!(hits, [(24, 1), (23, 2)]);
+        assert_eq!((b.used, b.marks[0].seq), (1, 3));
+    }
+
+    #[test]
+    fn ambiguous_vats_or_primaries_never_guess() {
+        for vats in [[99, 99], [-1, -1]] {
+            let mut b = Ledger::EMPTY;
+            b.refresh(10, 17, 2, 11, 2, 30, 0);
+            primary_at(&mut b, 10, vats[0]);
+            primary_at(&mut b, 20, vats[1]);
+            b.infer_visible(10, 30, [(21, 11, 99)].into_iter(), |_, _| panic!());
+            assert_eq!(b.used, 0);
+        }
+    }
+
+    #[test]
+    fn twin_capacity_never_overwrites_or_misattributes() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 6, 30, 0);
+        for f in 10..15 {
+            primary_at(&mut b, f, 99);
+        }
+        assert_eq!(b.twins[0].unwrap().1.seq, 1);
+        #[cfg(not(feature = "play"))]
+        assert_eq!(b.full, 1);
+        b.infer_visible(10, 20, [(21, 11, 99)].into_iter(), |_, _| panic!());
+        primary_at(&mut b, 200, 99);
+        let mut got = None;
+        b.infer_visible(10, 201, [(22, 11, 99)].into_iter(), |_, m| {
+            got = Some(m.seq)
+        });
+        assert_eq!(got, Some(6));
     }
 
     #[test]

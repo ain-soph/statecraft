@@ -313,7 +313,6 @@ impl Ops {
                 crate::earmark_log::member("drop",e,OP_POOL,4);
             }
         };
-        let mut primary = None;
         ledger.publish(world.frame, |b| {
             let Some((i,u)) = world.own_units().iter().enumerate().find(|(_,u)| u.handle == b.h) else { return false };
             if restored[i] || previous[..known].contains(&b.h) { return false; }
@@ -325,7 +324,9 @@ impl Ops {
                 // Missing, lost or foreign producer is not exact evidence.
                 b.producer = 0;
             }
-            b.vat_present = world.own_bld[..world.own_bld_len].iter().any(|p| bunker::is_vat(p.ty));
+            let mut vats = world.own_bld[..world.own_bld_len].iter().filter(|p| bunker::is_vat(p.ty));
+            b.vat = vats.next().map_or(0, |p| p.handle);
+            if vats.next().is_some() { b.vat = -1; }
             b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
                 (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
             true
@@ -333,26 +334,15 @@ impl Ops {
             if exit == 0 || dist2(exit, cell) > 36 { return None; }
             let zone = bunker::zone_near(exit);
             (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
-        }, |b, mark| {
-            if let Some(m) = mark {
-                if !b.clone && m.kind == 2 {
-                    primary = Some(m.seq);
-                }
-            }
-            attach(b, mark);
+        }, &mut attach);
+        let nearby = world.own_units().iter().enumerate().filter_map(|(i, u)| {
+            if !missing_event[i] || u.cell == 0 { return None; }
+            let mut vats = world.own_bld[..world.own_bld_len].iter().filter(|p|
+                p.cell != 0 && dist2(p.cell, u.cell) <= 9 && bunker::is_vat(p.ty));
+            let vat = vats.next()?.handle;
+            vats.next().is_none().then_some((u.handle, u.ty, vat))
         });
-        // Some vat exits are visible without a Birth callback. Exclude
-        // returning riders, existing members and units with actual events.
-        if let Some(seq) = primary {
-            let nearby = world.own_units().iter().enumerate().filter_map(|(i, u)| {
-                (missing_event[i] && u.cell != 0 && world.own_bld[..world.own_bld_len]
-                    .iter().any(|p| p.cell != 0 && dist2(p.cell, u.cell) <= 9 && bunker::is_vat(p.ty)))
-                    .then_some((u.handle, u.ty))
-            });
-            if let Some((b, m)) = ledger.infer_twin(seq, OP_POST, world.frame, nearby) {
-                attach(b, Some(m));
-            }
-        }
+        ledger.infer_visible(OP_POST, world.frame, nearby, |b, m| attach(b, Some(m)));
         #[cfg(not(feature = "play"))]
         prof!("earmark.sync.end");
         #[cfg(not(feature = "play"))]

@@ -243,6 +243,8 @@ struct Post {
     key: i64,
     next_ask: i32,
     last_missing: i32,
+    #[cfg(not(feature = "play"))]
+    logged_vacancies: i32,
     queued: bool,
     kind: u8,
     /// 0: none standing (a battle bunker's crew waits at `site`).
@@ -261,7 +263,7 @@ struct Post {
     built: bool,
 }
 
-const POST_EMPTY: Post = Post { key: 0, next_ask: 0, last_missing: -1, queued: false, kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
+const POST_EMPTY: Post = Post { key: 0, next_ask: 0, last_missing: -1, #[cfg(not(feature = "play"))] logged_vacancies: -1, queued: false, kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
 
 pub struct State {
     posts: [Post; MAX_POSTS],
@@ -858,16 +860,22 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let target = if p.queued { crew_n } else { want };
         let missing = target.saturating_sub(have) as i32;
         let n = post_logic::dedicated(p.kind, missing, st.cloning);
-        if ty != 0 && (frame >= p.next_ask || n != p.last_missing) {
+        let refresh = ty != 0 && (frame >= p.next_ask || n != p.last_missing);
+        if refresh {
             prod.ledger.refresh(OP_POST, p.key, p.kind, ty, n, ASK_PRIORITY, frame);
             st.asked += n;
             st.posts[i].next_ask = frame + ASK_EVERY;
             st.posts[i].last_missing = n;
-            #[cfg(not(feature = "play"))]
-            if p.kind == REACTOR && n > 0 {
-                let cloning = i64::from(st.cloning);
-                st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("site", p.key).kv("have", have as i64).kv("target", target as i64).kv("missing", i64::from(missing)).kv("train", i64::from(n)).kv("cloning", cloning));
-            }
+        }
+        #[cfg(not(feature = "play"))]
+        if p.kind == REACTOR && (refresh || p.logged_vacancies != missing) {
+            st.posts[i].logged_vacancies = missing;
+            let mut line = Line::new();
+            line.text("SC post rask f=").num(i64::from(frame)).text(" ask")
+                .kv("site", p.key).kv("have", have as i64).kv("target", target as i64)
+                .kv("missing", missing.into()).kv("train", n.into())
+                .kv("cloning", st.cloning.into()).kv("refresh", refresh.into());
+            st.rlog(&line);
         }
     }
 }
