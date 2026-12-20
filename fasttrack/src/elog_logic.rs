@@ -92,6 +92,16 @@ impl Grid {
     /// Marks every block within `reach` cells of cell (x, y).
     pub fn mark_square(&mut self, x: i64, y: i64, reach: i64) {
         let Some((x0, x1, y0, y1)) = Self::span(x, y, reach) else { return };
+        // Most weapon footprints fit in one word per row.
+        let w = x0 / 64;
+        if w == x1 / 64 {
+            let bits = (u64::MAX << (x0 % 64)) & (u64::MAX >> (63 - x1 % 64));
+            for row in &mut self.rows[y0..=y1] {
+                row[w] |= bits;
+            }
+            self.touch(y0, y1);
+            return;
+        }
         // Every row covers the same horizontal interval.
         for w in x0 / 64..=x1 / 64 {
             let bits = Self::mask(w, x0, x1);
@@ -379,6 +389,18 @@ mod tests {
                 });
                 assert_eq!(g.has(2 * x, 2 * y), hit);
             }
+        }
+    }
+
+    #[test]
+    fn square_single_word_keeps_both_endpoints_and_clears() {
+        let mut g = Grid::EMPTY;
+        for x in [0, 126, 128, 254, 256, 510] {
+            g.mark_square(x, 20, 0);
+            assert!(g.has(x, 20));
+            assert!(!g.has(x ^ 2, 20));
+            g.clear();
+            assert!(!g.has(x, 20));
         }
     }
 
