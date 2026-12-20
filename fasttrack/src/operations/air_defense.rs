@@ -1007,7 +1007,7 @@ pub(super) fn attach_birth(s: usize, u: &OwnUnit, frame: i32) -> bool {
     if st.n == MAX_M { return false; }
     let ship = kind_of(u.ty).is_some_and(ship_kind);
     let role = if ship { R_SHIP } else { R_HOME };
-    st.m[st.n] = Member { h: u.handle, role, since: frame, station: if ship { st.yard } else { 0 }, spot: 0 };
+    st.m[st.n] = Member { slot: u16::MAX, h: u.handle, role, since: frame, station: if ship { st.yard } else { 0 }, spot: 0 };
     st.n += 1;
     st.claimed += 1;
     true
