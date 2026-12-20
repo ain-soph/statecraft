@@ -204,6 +204,11 @@ pub struct Ops {
     pub now: i32,
     /// r4: units whose depot `Enter` was refused as gone (lib.rs).
     pub enter_refused: crate::logic::EnterRefused,
+    /// cap4 item 4: the home core's main battle tanks (`home_defense::
+    /// guard`, nearest home first up to the core floor): the allocation
+    /// neither releases nor hands them to another operation.
+    pub core: [i64; 4],
+    pub core_n: usize,
 }
 
 const ENTRY_EMPTY: Entry = Entry {
@@ -234,6 +239,8 @@ impl Ops {
         lost_units: 0,
         enter_refused: crate::logic::EnterRefused::EMPTY,
         now: 0,
+        core: [0; 4],
+        core_n: 0,
     };
 
     /// Matches the roster to the units perception found (both in creation
@@ -408,7 +415,7 @@ impl Ops {
                 if excess <= 0 {
                     break;
                 }
-                if e.op == o && e.loan_from == 0 {
+                if e.op == o && e.loan_from == 0 && !(o == OP_HOME && self.core[..self.core_n].contains(&e.handle)) {
                     excess -= i64::from(e.value);
                     e.op = OP_POOL;
                     e.joined = frame;
@@ -465,6 +472,7 @@ impl Ops {
                     if e.op == giver
                         && e.loan_from == 0
                         && Self::suitability(world, taker, e.idx) > 0
+                        && !(giver == OP_HOME && self.core[..self.core_n].contains(&e.handle))
                     {
                         self.roster[k].op = taker;
                         self.roster[k].joined = frame;

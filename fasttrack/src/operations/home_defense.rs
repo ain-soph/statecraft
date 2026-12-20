@@ -373,6 +373,32 @@ const GUARD_MIN: i64 = 2000;
 const GUARD_FROM: i32 = 0;
 const TECH_PCT: i64 = 150;
 const GUARD_MOST_PCT: i64 = 60;
+/// cap4 item 4 (vera20k HomeTanks, its defaults, not tuned): the core
+/// keeps at least this many main battle tanks, this many when the enemy
+/// has ground units reaching `LONG_CELLS` or more; asked of production
+/// every `CORE_ASK_EVERY` frames when short.
+const CORE_MIN: i32 = 2;
+const CORE_MIN_LONG: i32 = 3;
+const LONG_CELLS: i64 = 8;
+const CORE_ASK_EVERY: i32 = 450;
+const CORE_ASK_PRIORITY: i32 = 55;
+
+/// cap4 item 4: production is asked for the main battle tanks the home
+/// core lacks (lib.rs, after `guard`): the war factory's cheapest tank-role
+/// vehicle that is no Prism or Mirage tank.
+pub fn core_ask(s: usize, prod: &mut crate::production::Prod, frame: i32) {
+    let g = guard_state(s);
+    if g.need == 0 || g.mbt_in >= g.core_min || frame < g.next_ask {
+        return;
+    }
+    let ty = crate::production::main_tank(prod, &tech_types());
+    if ty == 0 {
+        return;
+    }
+    g.next_ask = frame + CORE_ASK_EVERY;
+    crate::production::ask(prod, ty, g.core_min - g.mbt_in, CORE_ASK_PRIORITY, OP_HOME, frame);
+    g.asked += g.core_min - g.mbt_in;
+}
 
 pub struct Guard {
     pub need: i64,
@@ -381,10 +407,20 @@ pub struct Guard {
     pub tank_value: i64,
     /// cap3 item 3: next frame of the candidate line.
     pub next_cand: i32,
+    /// cap4 item 4: the core's floor in main battle tanks, ours at home
+    /// (main battle tanks, Prism/Mirage), the enemy's ground value and its
+    /// long-range ground units (reach >= `LONG_CELLS`), production asks.
+    pub core_min: i32,
+    pub mbt_in: i32,
+    pub tech_in: i32,
+    pub en_ground: i64,
+    pub long_n: i32,
+    pub next_ask: i32,
+    pub asked: i32,
 }
 
 const MAX_SEATS: usize = 8;
-static mut GUARD: [Guard; MAX_SEATS] = [const { Guard { need: 0, tech: false, tanks_in: 0, tank_value: 0, next_cand: 0 } }; MAX_SEATS];
+static mut GUARD: [Guard; MAX_SEATS] = [const { Guard { need: 0, tech: false, tanks_in: 0, tank_value: 0, next_cand: 0, core_min: 0, mbt_in: 0, tech_in: 0, en_ground: 0, long_n: 0, next_ask: 0, asked: 0 } }; MAX_SEATS];
 
 fn guard_state(s: usize) -> &'static mut Guard {
     // SAFETY: single-threaded module; no reference is kept across calls.
@@ -416,7 +452,23 @@ pub fn guard(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame
     }
     let tech = tech_types();
     g.tech = world.enemy_units().iter().any(|e| e.ty != 0 && tech.contains(&e.ty));
-    crate::exec::charge(crate::exec::COST_STEP * world.en_len as i64);
+    // cap4 item 4 (vera20k HomeTanks): the
+    // enemy's armed ground value and its long-range ground units; the core
+    // floor is `CORE_MIN` main battle tanks, `CORE_MIN_LONG` against those.
+    let (mut en_ground, mut long_n) = (0i64, 0i32);
+    for e in world.enemy_units() {
+        if !e.armed || e.air || e.harvester {
+            continue;
+        }
+        en_ground += i64::from(e.value);
+        if i64::from(crate::squad::target::stats(e.ty).range10) >= LONG_CELLS * 10 {
+            long_n += 1;
+        }
+    }
+    g.en_ground = en_ground;
+    g.long_n = long_n;
+    g.core_min = if long_n > 0 { CORE_MIN_LONG } else { CORE_MIN };
+    crate::exec::charge(crate::exec::COST_STEP * 3 * world.en_len as i64);
     let threat = strat.reach * if g.tech { TECH_PCT } else { 100 } / 100;
     let need = (threat - world.defense_value / 2).max(GUARD_MIN).min(world.army_value * GUARD_MOST_PCT / 100);
     g.need = need;
@@ -430,6 +482,7 @@ pub fn guard(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame
     // Main battle tanks first, then Mirage / Prism tanks (user 12-19: some
     // of the home tanks may be those).
     let (mut n, mut v) = (0, 0i64);
+    let mut kinds = [0i32; 2];
     for pass in 0..2 {
         for k in 0..ops.len {
             let e = ops.roster[k];
@@ -441,6 +494,12 @@ pub fn guard(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame
             if e.op == OP_HOME {
                 n += 1;
                 v += i64::from(u.value);
+                kinds[pass] += 1;
+                continue;
+            }
+            // cap4 item 4 (vera20k HomeTanks): Prism and Mirage tanks at
+            // most half of the home tanks.
+            if pass == 1 && kinds[1] >= kinds[0] {
                 continue;
             }
             if owned < need && e.op == super::OP_POOL && e.repair_until <= frame && u.zone == world.home_zone {
@@ -449,7 +508,35 @@ pub fn guard(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame
                 owned += i64::from(e.value);
                 n += 1;
                 v += i64::from(u.value);
+                kinds[pass] += 1;
             }
+        }
+    }
+    g.mbt_in = kinds[0];
+    g.tech_in = kinds[1];
+    // cap4 item 4 (vera20k HomeTanks: the core stays; when the attack goes
+    // out, the tanks nearest home stay): the home's main battle tanks
+    // nearest home, up to the floor, are kept from the allocation.
+    let mut core = [(i64::MAX, 0i64); 4];
+    for e in &ops.roster[..ops.len] {
+        let u = &world.own[e.idx as usize];
+        if e.op != OP_HOME || u.handle != e.handle || u.air || u.ty == 0 || tech.contains(&u.ty) || crate::production::class(u.ty).uroles & crate::econ::R_TANK == 0 {
+            continue;
+        }
+        let d = crate::util::dist2(u.cell, world.home);
+        if let Some(k) = (0..core.len()).max_by_key(|&k| core[k].0) {
+            if d < core[k].0 {
+                core[k] = (d, u.handle);
+            }
+        }
+    }
+    let floor = (g.core_min as usize).min(core.len());
+    core.sort_unstable_by_key(|c| c.0);
+    ops.core_n = 0;
+    for c in core.iter().take(floor) {
+        if c.1 != 0 {
+            ops.core[ops.core_n] = c.1;
+            ops.core_n += 1;
         }
     }
     crate::exec::charge(crate::exec::COST_STEP * 4 * ops.len as i64);
@@ -515,6 +602,34 @@ fn tank_candidates(s: usize, ops: &Ops, world: &WorldView, tanks_in: i32, need: 
     crate::exec::charge(crate::exec::COST_STEP * 3 * (world.en_len + ops.len) as i64);
     let mean = if tn > 0 { (tv / tn).max(1) } else { 0 };
     let tanks = |v: i64| if mean > 0 { ((v + mean - 1) / mean).min(tn) } else { 0 };
+    // cap4 item 4: the same tiers as D1 candidates (fam guard), with the
+    // vera20k HomeTanks core (half the enemy's ground value, at least the
+    // floor, at most half the army) beside them; the rule's count `sel`.
+    {
+        use crate::botlog::{Act, Fam, Reject};
+        let g = guard_state(s);
+        let core = i64::from(g.core_min);
+        let half = tanks(g.en_ground / 2).max(core).min(core.max(tn / 2));
+        let ks = [0, tanks(near[0]), tanks(near[1]), tanks(near[2]), half, tn, i64::from(tanks_in)];
+        let mut c = [crate::engage_log::Choice::new(Fam::Guard, Act::Hold); 7];
+        let mut picked = false;
+        for (i, x) in c.iter_mut().enumerate() {
+            x.n = ks[i];
+            x.net = ks[i] - i64::from(tanks_in);
+            x.val = ks[i] * mean;
+            x.bud = g.en_ground;
+            x.pri = i64::from(g.long_n);
+            x.def = world.defense_value;
+            x.en = [inside[1], near[0], near[1], near[2], g.en_ground, inside[2], near[1]][i];
+            x.act = if ks[i] > 0 { Act::Hold } else { Act::Go };
+            // The rule's pick: the last candidate (its own count); an
+            // earlier one with the same count takes it.
+            x.sel = !picked && ks[i] == i64::from(tanks_in);
+            picked |= x.sel;
+            x.rej = if ks[i] < i64::from(tanks_in) { Reject::Risk } else { Reject::Res };
+        }
+        crate::engage_log::choice(s, frame, world.home, span, &c);
+    }
     crate::util::Line::new()
         .text("SC guard cand f=")
         .num(i64::from(frame))
@@ -536,6 +651,9 @@ fn tank_candidates(s: usize, ops: &Ops, world: &WorldView, tanks_in: i32, need: 
         .kv("kall", tn)
         .kv("rule", i64::from(tanks_in))
         .kv("need", need)
+        .kv("en_ground", guard_state(s).en_ground)
+        .kv("long", i64::from(guard_state(s).long_n))
+        .kv("core", i64::from(guard_state(s).core_min))
         .log();
 }
 
@@ -556,5 +674,11 @@ pub fn guard_status(s: usize, ops: &Ops, frame: i32) {
         .kv("budget", home.budget)
         .kv("tanks", i64::from(g.tanks_in))
         .kv("tank_pct", if home.owned > 0 { g.tank_value * 100 / home.owned } else { 0 })
+        .kv("mbt", i64::from(g.mbt_in))
+        .kv("pm", i64::from(g.tech_in))
+        .kv("core", i64::from(g.core_min))
+        .kv("kept", ops.core_n as i64)
+        .kv("long", i64::from(g.long_n))
+        .kv("asked", i64::from(g.asked))
         .log();
 }

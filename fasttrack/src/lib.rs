@@ -426,6 +426,8 @@ fn tick() {
             prof!("p6.post");
             // ft/d-defense item 7: the home guard's size, tanks first.
             operations::home_defense::guard(s, &mut seat.ops, &seat.world, &seat.strat, frame);
+            // cap4 item 4: the main battle tanks the home core lacks.
+            operations::home_defense::core_ask(s, &mut seat.prod, frame);
             // ft/d3-anticipate: the fronts, the second front's units, the
             // guard's budget for what is coming.
             operations::anticipate::set_seat(s);

@@ -4639,6 +4639,16 @@ pub fn best_unit(prod: &Prod, kind: u8, roles: u8) -> i64 {
 }
 
 /// ft/i-special: whether an ask for `ty` can be built now.
+/// cap4 item 4: the cheapest buildable tank-role vehicle not in `skip`
+/// (the home core's main battle tank), 0 when none.
+pub fn main_tank(prod: &Prod, skip: &[i64]) -> i64 {
+    prod.cands[..prod.cands_len]
+        .iter()
+        .filter(|c| c.kind == K_VEHICLE && c.roles & R_TANK != 0 && !skip.contains(&c.ty))
+        .min_by_key(|c| c.cost)
+        .map_or(0, |c| c.ty)
+}
+
 pub fn buildable(prod: &Prod, ty: i64) -> bool {
     ty != 0 && (prod.cands[..prod.cands_len].iter().any(|c| c.ty == ty) || prod.ask_only[..prod.ask_only_len].contains(&ty))
 }
