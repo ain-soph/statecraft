@@ -1,12 +1,33 @@
-//! Log-only production lifetimes. Sample a bounded slice each frame for
+//! Shared births and log-only production lifetimes. Sample a bounded slice each frame for
 //! departures without a Killed event. A missing handle alone proves no kill.
 use super::*;
 
-pub const KILLED: i32 = 104;
 pub const BIRTH: i32 = 101;
+
+#[cfg(feature = "play")]
+pub fn install() {
+    let Ok(birth) = Trigger::on(Event::BIRTH).enqueue(BIRTH).done() else { return };
+    let mut find = Find::types(TypeRef::any(NameKind::TechnoType));
+    let mut page = [0; 64];
+    let mut after = 0;
+    while let Ok((n, next)) = find.page(&mut page, after) {
+        for &ty in &page[..n] {
+            let _ = birth.bind(TypeRef(ty));
+        }
+        if next == 0 { break; }
+        after = next;
+    }
+}
+
+#[cfg(not(feature = "play"))]
+pub const KILLED: i32 = 104;
+#[cfg(not(feature = "play"))]
 pub const BOARD: i32 = 102;
+#[cfg(not(feature = "play"))]
 pub const TRANSFER: i32 = 103;
+#[cfg(not(feature = "play"))]
 const CAP: usize = 512;
+#[cfg(not(feature = "play"))]
 #[derive(Clone, Copy, Default)]
 struct Unit {
     h: i64,
@@ -14,6 +35,7 @@ struct Unit {
     seen: bool,
     exit: Option<(i32, &'static str)>,
 }
+#[cfg(not(feature = "play"))]
 struct Ledger {
     units: [Unit; CAP],
     used: usize,
@@ -22,6 +44,7 @@ struct Ledger {
     now: i32,
 }
 
+#[cfg(not(feature = "play"))]
 fn ledger() -> &'static mut Ledger {
     static mut BOOK: Ledger = Ledger {
         units: [Unit {
@@ -39,6 +62,7 @@ fn ledger() -> &'static mut Ledger {
     unsafe { &mut *(&raw mut BOOK) }
 }
 
+#[cfg(not(feature = "play"))]
 pub fn install() {
     // Separate from the gameplay Killed trigger, whose lazy subscriptions
     // and statistics must stay identical in play and log builds.
@@ -79,13 +103,21 @@ pub fn birth(r: &EventRecord) {
         return;
     }
     let obj = Techno(r.subject);
-    let Ok(owner) = get(obj, Prop::Owner) else {
-        return;
-    };
+    let owner = get(obj, Prop::Owner).unwrap_or(0);
     let g = seats();
-    if !g.list[..g.len].iter().any(|s| s.house == owner) {
-        return;
+    for seat in &mut g.list[..g.len] {
+        if owner == 0 || seat.house == owner {
+            seat.prod.ledger.birth(r.subject, r.other, r.frame, owner);
+        }
     }
+    #[cfg(not(feature = "play"))]
+    if owner != 0 && g.list[..g.len].iter().any(|s| s.house == owner) {
+        log_birth(r, obj, owner);
+    }
+}
+
+#[cfg(not(feature = "play"))]
+fn log_birth(r: &EventRecord, obj: Techno, owner: i64) {
     let Ok(ty) = get(obj, Prop::Type) else { return };
     let book = ledger();
     if book.units[..book.used].iter().any(|u| u.h == r.subject) {
@@ -116,6 +148,7 @@ pub fn birth(r: &EventRecord) {
         .log();
 }
 
+#[cfg(not(feature = "play"))]
 fn close(u: &mut Unit, frame: i32, reason: &str) {
     Line::new()
         .text("SC life ")
@@ -126,6 +159,7 @@ fn close(u: &mut Unit, frame: i32, reason: &str) {
     *u = Unit::default();
 }
 
+#[cfg(not(feature = "play"))]
 pub fn depart(r: &EventRecord) {
     if r.subject == 0 {
         return;
@@ -140,6 +174,7 @@ pub fn depart(r: &EventRecord) {
     }
 }
 
+#[cfg(not(feature = "play"))]
 pub fn killed(r: &EventRecord) {
     if r.subject == 0 {
         return;
@@ -154,6 +189,7 @@ pub fn killed(r: &EventRecord) {
     }
 }
 
+#[cfg(not(feature = "play"))]
 pub fn removed(loss: loss_join::Loss) {
     let b = ledger();
     match b.join.removed(loss, b.now) {
@@ -163,8 +199,10 @@ pub fn removed(loss: loss_join::Loss) {
     }
 }
 
+#[cfg(not(feature = "play"))]
 const STRIDE: usize = 8;
 
+#[cfg(not(feature = "play"))]
 pub fn step(frame: i32) {
     let b = ledger();
     b.now = frame;

@@ -39,6 +39,7 @@ use crate::tactics::{MAX_MEMBERS, Squad, needs_repair};
 use crate::util::dist2;
 
 pub const OP_POOL: u8 = 0;
+const OP_PENDING: u8 = 13;
 pub const OP_HOME: u8 = 1;
 pub const OP_ATTACK: u8 = 2;
 pub const OP_HARASS: u8 = 3;
@@ -78,7 +79,7 @@ pub const OP_FRONT: u8 = 20;
 /// ft/y-aa: mobile anti-air (`air_defense`).
 pub const OP_AA: u8 = 21;
 pub const OPS: usize = 22;
-pub const OP_NAMES: [&str; OPS] = ["pool", "home", "attack", "harass", "emerg", "reserve", "sniper", "push", "naval", "air", "post", "ivan", "steal", "-", "crew", "mend", "fwdbase", "-", "-", "-", "front", "aa"];
+pub const OP_NAMES: [&str; OPS] = ["pool", "home", "attack", "harass", "emerg", "reserve", "sniper", "push", "naval", "air", "post", "ivan", "steal", "pending", "crew", "mend", "fwdbase", "-", "-", "-", "front", "aa"];
 
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -86,6 +87,9 @@ pub struct Entry {
     /// Index into `world.own` since the last sync.
     pub idx: u16,
     pub op: u8,
+    pub purpose: u8,
+    pub plan_id: u32,
+    pub role: u8,
     /// The operation a borrowed unit returns to (0: not borrowed).
     pub loan_from: u8,
     pub repair_until: i32,
@@ -218,6 +222,9 @@ const ENTRY_EMPTY: Entry = Entry {
     handle: 0,
     idx: 0,
     op: 0,
+    purpose: 0,
+    plan_id: 0,
+    role: 0,
     loan_from: 0,
     repair_until: 0,
     repair_rest: 0,
@@ -251,7 +258,7 @@ impl Ops {
     /// Matches the roster to the units perception found (both in creation
     /// order, so one merge pass), books the dead as losses of their
     /// operation, adds new combat units to the pool, and credits kills.
-    pub fn sync(&mut self, world: &WorldView) {
+    pub fn sync(&mut self, world: &WorldView, ledger: &mut crate::production::ledger::Ledger, seat: usize) {
         self.now = world.frame;
         let mut next = [ENTRY_EMPTY; MAX_OWN];
         let mut n = 0;
@@ -281,6 +288,7 @@ impl Ops {
                     ..ENTRY_EMPTY
                 }
             };
+            if e.op == OP_PENDING { e.op = OP_POOL; }
             e.idx = i as u16;
             e.value = u.value;
             if n < MAX_OWN {
@@ -291,6 +299,39 @@ impl Ops {
         for dead in r..self.len {
             self.book_loss(dead);
         }
+        for m in &mut ledger.marks[..ledger.used] {
+            if m.factory != 0 && m.exit == 0 {
+                m.exit = world.own_bld[..world.own_bld_len].iter().find(|b| b.handle == m.factory).map_or(0, |b| b.cell);
+            }
+        }
+        ledger.publish(world.frame, |b| {
+            let Some(u) = world.own_units().iter().find(|u| u.handle == b.h) else { return false };
+            if self.roster[..self.len].iter().any(|e| e.handle == b.h && e.op != OP_PENDING) { return false; }
+            b.ty = u.ty;
+            b.cell = u.cell;
+            b.house = world.me;
+            b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
+                (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
+            true
+        }, |exit, cell| {
+            if exit == 0 || dist2(exit, cell) > 36 { return None; }
+            let zone = bunker::zone_near(exit);
+            (zone >= 0 && zone == bunker::zone_near(cell)).then(|| dist2(exit,cell))
+        }, |b, mark| {
+            let Some(e) = next[..n].iter_mut().find(|e| e.handle == b.h) else { return };
+            if e.op == OP_PENDING { e.op = OP_POOL; }
+            let Some(m) = mark else {
+                if b.attempts < 2 { e.op = OP_PENDING; }
+                return;
+            };
+            if m.plan_id == 0 || b.clone && m.owner != OP_POST { return; }
+            if m.owner == OP_POST && !bunker::attach_birth(seat,b.h,b.ty,b.cell,world.own[e.idx as usize].zone) { return; }
+            e.purpose = m.owner;
+            e.plan_id = m.plan_id;
+            e.role = m.role;
+            e.joined = world.frame;
+            e.op = e.purpose;
+        });
         self.roster = next;
         self.len = n;
         charge(COST_STEP * 2 * (n + world.own_len) as i64);
@@ -420,7 +461,7 @@ impl Ops {
                 if excess <= 0 {
                     break;
                 }
-                if e.op == o && e.loan_from == 0 && !(o == OP_HOME && self.core[..self.core_n].contains(&e.handle)) {
+                if e.op == o && e.plan_id == 0 && e.loan_from == 0 && !(o == OP_HOME && self.core[..self.core_n].contains(&e.handle)) {
                     excess -= i64::from(e.value);
                     e.op = OP_POOL;
                     e.joined = frame;
@@ -475,6 +516,7 @@ impl Ops {
                     }
                     let e = self.roster[k];
                     if e.op == giver
+                        && e.plan_id == 0
                         && e.loan_from == 0
                         && Self::suitability(world, taker, e.idx) > 0
                         && !(giver == OP_HOME && self.core[..self.core_n].contains(&e.handle))

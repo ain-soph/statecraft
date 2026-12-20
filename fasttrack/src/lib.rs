@@ -38,7 +38,6 @@ macro_rules! prof {
 }
 
 mod banter;
-#[cfg(not(feature = "play"))]
 mod lifecycle;
 #[cfg(not(feature = "play"))]
 mod loss_join;
@@ -242,7 +241,6 @@ fn start() {
     if let Ok(t) = Trigger::on(Event::KILLED).enqueue(ON_KILLED).done() {
         util::set_kill_trigger(t.0);
     }
-    #[cfg(not(feature = "play"))]
     lifecycle::install();
     match mode {
         logic::SeatMode::Bot(house) => claim_bot_seat(house),
@@ -451,7 +449,7 @@ fn tick() {
                 FullMap::sense(&mut seat.world, frame);
                 engage_log::sensing(s);
                 if crate::breaker::admit(150_000) {
-                    seat.ops.sync(&seat.world);
+                    seat.ops.sync(&seat.world, &mut seat.prod.ledger, s);
                 }
                 if crate::breaker::admit(100_000) {
                     banter::observe(s, seat.house, &seat.world, &seat.ops, &seat.strat, frame);
@@ -471,7 +469,7 @@ fn tick() {
             prof!("p1.derive");
             engage_log::sensing(s);
             if crate::breaker::admit(150_000) {
-                seat.ops.sync(&seat.world);
+                seat.ops.sync(&seat.world, &mut seat.prod.ledger, s);
             }
             prof!("p1.sync");
             if crate::breaker::admit(100_000) {
@@ -1364,7 +1362,7 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
 macro_rules! handlers {
     ($($key:path => $handler:path,)*) => {
         #[cfg(feature = "play")]
-        vera20k_sdk::on_events!($($key => $handler,)*);
+        vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, $($key => $handler,)*);
         #[cfg(not(feature = "play"))]
         vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, lifecycle::KILLED => lifecycle::killed,
             lifecycle::BOARD => lifecycle::depart, lifecycle::TRANSFER => lifecycle::depart,

@@ -361,7 +361,7 @@ fn zone_at(cell: i64) -> i32 {
 }
 
 /// The zone around `cell` (a building's own cells may read none).
-fn zone_near(cell: i64) -> i32 {
+pub(super) fn zone_near(cell: i64) -> i32 {
     for (dx, dy) in [(0, 0), (2, 0), (-2, 0), (0, 2), (0, -2), (2, 2), (-2, -2)] {
         let z = zone_at(cell_at(cx(cell) + dx, cy(cell) + dy));
         if z >= 0 {
@@ -1398,4 +1398,32 @@ fn request_tank(st: &mut State, prod: &mut Prod, factory: i64, frame: i32, ty: i
         st.next_tank = frame + ASK_EVERY;
         st.asked += 1;
     }
+}
+
+pub(super) fn is_vat(ty: i64) -> bool {
+    ty != 0 && tys().cloning.contains(&ty)
+}
+
+/// Register before the next bind_crews pass, including a waiting crew.
+pub(super) fn attach_birth(s: usize, h: i64, ty: i64, cell: i64, zone: i32) -> bool {
+    let st = state(s);
+    if st.crew_has(h) { return true; }
+    let mut best = None;
+    for (i, p) in st.posts[..st.n].iter().enumerate() {
+        if zone >= 0 && p.zone >= 0 && zone != p.zone { continue; }
+        let cap = match p.kind {
+            TANK if p.bunker != 0 && fill_rank(ty).is_some() => 1,
+            DOG if ty == st.dog_ty => want_dogs(st),
+            BATTLE | REACTOR if crew_of(p.kind).0 == ty => crew_of(p.kind).1,
+            _ => continue,
+        };
+        if p.crew_n >= cap.min(MAX_CREW) { continue; }
+        let key = (dist2(cell, p.site), p.site, i);
+        if best.is_none_or(|k| key < k) { best = Some(key); }
+    }
+    let Some((_, _, i)) = best else { return false };
+    let p = &mut st.posts[i];
+    p.crew[p.crew_n] = h;
+    p.crew_n += 1;
+    true
 }

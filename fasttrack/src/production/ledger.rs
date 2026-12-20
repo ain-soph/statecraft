@@ -23,7 +23,33 @@ pub struct Mark {
     pub gone: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct Birth {
+    pub h: i64,
+    pub producer: i64,
+    pub frame: i32,
+    pub house: i64,
+    pub ty: i64,
+    pub cell: i64,
+    pub clone: bool,
+    pub attempts: u8,
+}
+impl Birth {
+    const EMPTY: Self = Self {
+        h: 0,
+        producer: 0,
+        frame: 0,
+        house: 0,
+        ty: 0,
+        cell: 0,
+        clone: false,
+        attempts: 0,
+    };
+}
+
 pub struct Ledger {
+    births: [Birth; 128],
+    nbirth: usize,
     rows: [Ask; 64],
     len: usize,
     serial: u32,
@@ -36,6 +62,8 @@ pub struct Ledger {
 
 impl Ledger {
     pub const EMPTY: Self = Self {
+        births: [Birth::EMPTY; 128],
+        nbirth: 0,
         rows: [Ask {
             id: 0,
             plan_id: 0,
@@ -73,6 +101,139 @@ impl Ledger {
         #[cfg(not(feature = "play"))]
         full: 0,
     };
+
+    pub fn birth(&mut self, h: i64, producer: i64, frame: i32, house: i64) {
+        if h == 0 || self.used == 0 || self.births[..self.nbirth].iter().any(|b| b.h == h) {
+            return;
+        }
+        if self.nbirth == self.births.len() {
+            #[cfg(not(feature = "play"))]
+            {
+                self.full += 1;
+            }
+            return;
+        }
+        self.births[self.nbirth] = Birth {
+            h,
+            producer,
+            frame,
+            house,
+            ..Birth::EMPTY
+        };
+        self.nbirth += 1;
+    }
+
+    // A producer identifies the factory, never a second queue completion
+    // for the same factory in the same frame.
+    fn primary(
+        &mut self,
+        b: Birth,
+        distance: &mut impl FnMut(i64, i64) -> Option<i64>,
+    ) -> Option<Mark> {
+        let mut best = None;
+        let mut rank = i64::MAX;
+        let mut tied = false;
+        for (i, m) in self.marks[..self.used].iter().enumerate() {
+            if m.ty != b.ty || m.house != b.house || m.issued >= b.frame || m.paused {
+                continue;
+            }
+            let score = if b.producer != 0 && m.factory == b.producer {
+                0
+            } else if m.factory == 0 {
+                40
+            } else if b.producer != 0 {
+                continue;
+            } else if let Some(d) = distance(m.exit, b.cell).filter(|&d| d <= 36) {
+                1 + d
+            } else {
+                continue;
+            };
+            if score < rank {
+                best = Some((i, m.factory));
+                rank = score;
+                tied = false;
+            } else if score == rank && best.is_some_and(|(_, f)| f != m.factory) {
+                tied = true;
+            }
+        }
+        if tied {
+            return None;
+        }
+        best.map(|(i, _)| self.remove(i))
+    }
+
+    pub fn publish(
+        &mut self,
+        frame: i32,
+        mut inspect: impl FnMut(&mut Birth) -> bool,
+        mut distance: impl FnMut(i64, i64) -> Option<i64>,
+        mut attach: impl FnMut(Birth, Option<Mark>),
+    ) {
+        let n = self.nbirth;
+        if n == 0 {
+            return;
+        }
+        self.births[..n].sort_unstable_by_key(|b| (b.frame, b.h));
+        // Resolve producers first. A vat may have the lower handle.
+        for i in 0..n {
+            let b = &mut self.births[i];
+            if b.frame > frame {
+                continue;
+            }
+            b.clone = false;
+            b.attempts += 1;
+            if !inspect(b) {
+                b.ty = 0;
+            }
+        }
+        for i in 0..n {
+            let b = self.births[i];
+            if b.frame > frame || b.ty == 0 || b.clone || b.h == 0 {
+                continue;
+            }
+            if !self.marks[..self.used]
+                .iter()
+                .any(|m| m.ty == b.ty && m.issued < b.frame)
+            {
+                self.births[i].h = 0;
+                attach(Birth { attempts: 2, ..b }, None);
+                continue;
+            }
+            let m = self.primary(b, &mut distance);
+            attach(b, m);
+            if let Some(m) = m {
+                self.births[i].h = 0;
+                for c in &mut self.births[..n] {
+                    if c.h != 0
+                        && c.frame == b.frame
+                        && c.ty == b.ty
+                        && c.house == b.house
+                        && (c.clone || c.producer == 0 || c.producer == b.producer)
+                    {
+                        // Unknown second exit cannot establish another completion.
+                        if c.clone {
+                            attach(*c, Some(m));
+                        } else {
+                            attach(Birth { attempts: 2, ..*c }, None);
+                        }
+                        c.h = 0;
+                    }
+                }
+            }
+        }
+        let mut keep = 0;
+        for i in 0..n {
+            let b = self.births[i];
+            if b.clone && b.h != 0 && b.ty != 0 {
+                attach(b, None);
+            }
+            if b.h != 0 && b.attempts < 2 {
+                self.births[keep] = b;
+                keep += 1;
+            }
+        }
+        self.nbirth = keep;
+    }
 
     pub fn asks(&self) -> &[Ask] {
         &self.rows[..self.len]
@@ -283,6 +444,97 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inspect(b: &mut Birth) -> bool {
+        b.ty = 11;
+        b.cell = 100;
+        b.clone = b.producer == 99;
+        true
+    }
+
+    #[test]
+    fn twins_preserve_next_order() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 100, 1, 11, 1, 30, 0);
+        b.refresh(11, 0, 2, 11, 1, 50, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 2, 2);
+        b.birth(22, 7, 30, 42);
+        b.birth(21, 99, 30, 42);
+        b.birth(22, 7, 30, 42);
+        let mut owners = [0; 3];
+        b.publish(
+            31,
+            inspect,
+            |_, _| None,
+            |e, m| owners[(e.h - 21) as usize] = m.unwrap().owner,
+        );
+        assert_eq!(b.used, 1);
+        assert_eq!(b.marks[0].seq, 2);
+        b.birth(23, 7, 60, 42);
+        b.publish(
+            61,
+            inspect,
+            |_, _| None,
+            |e, m| owners[(e.h - 21) as usize] = m.unwrap().owner,
+        );
+        assert_eq!(owners, [10, 10, 11]);
+    }
+
+    #[test]
+    fn delayed_publication_orders_ordinary_before_special() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(11, 0, 2, 11, 1, 50, 0);
+        issue(&mut b, 0, 1);
+        issue(&mut b, 1, 2);
+        b.birth(47, 7, 41, 42);
+        b.birth(48, 7, 25, 42);
+        let mut result = [(0, 0); 2];
+        let mut n = 0;
+        b.publish(
+            45,
+            inspect,
+            |_, _| None,
+            |e, m| {
+                result[n] = (e.h, m.unwrap().owner);
+                n += 1;
+            },
+        );
+        assert_eq!(result, [(48, 0), (47, 11)]);
+        assert_eq!(b.used, 0);
+    }
+
+    #[test]
+    fn tied_exits_wait_then_exact_producer_wins() {
+        let mut b = Ledger::EMPTY;
+        issue(&mut b, 0, 1);
+        issue(&mut b, 0, 2);
+        b.marks[0].factory = 7;
+        b.marks[1].factory = 8;
+        b.birth(21, 0, 30, 42);
+        b.publish(
+            31,
+            inspect,
+            |_, _| Some(4),
+            |e, m| assert!(e.attempts == 1 && m.is_none()),
+        );
+        assert_eq!(b.used, 2);
+        b.publish(
+            61,
+            inspect,
+            |_, _| Some(4),
+            |e, m| assert!(e.attempts == 2 && m.is_none()),
+        );
+        assert_eq!(b.nbirth, 0);
+        b.birth(22, 8, 62, 42);
+        b.publish(
+            63,
+            inspect,
+            |_, _| None,
+            |_, m| assert_eq!(m.unwrap().seq, 2),
+        );
+        assert_eq!(b.marks[0].seq, 1);
+    }
 
     fn issue(b: &mut Ledger, id: u32, frame: i32) {
         assert!(b.reserve(id, 11, frame));
