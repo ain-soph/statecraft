@@ -273,6 +273,12 @@ mod tests {
 
     /// The golden rows (eval/tests/test_features.py has the same).
     #[test]
+    fn family_capacity_v2() {
+        assert_eq!((CAND_VERSION, FAM_AT, LOCAL_LEN, CAND_LEN), (2, 16, 64, 96));
+        assert_eq!(LOCAL_LEN - FAM_AT, 48);
+    }
+
+    #[test]
     fn golden_rows() {
         let row = Vals {
             fam: 1,

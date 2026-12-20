@@ -32,6 +32,7 @@ mod runtime {
     // One single-threaded bot instance. No references held across host calls.
     static mut ACTIVE: bool = false;
     static mut PENDING: i32 = 0;
+    static mut DENSE: bool = false;
     static mut SLACK: i32 = 0;
     static mut TRIPS: i64 = 0;
     static mut MIN_LEFT: i32 = i32::MAX;
@@ -40,13 +41,21 @@ mod runtime {
     pub fn begin(split: bool, phase: i32) {
         unsafe {
             ACTIVE = split;
+            DENSE = false;
             SLACK = 0;
             PENDING = if matches!(phase, 10 | 25) { 80_000 } else { 0 };
         }
     }
 
     pub fn reserve_load(phase: i32, units: usize) {
-        unsafe { SLACK = super::pressure(phase, units) };
+        unsafe {
+            DENSE = units > 72;
+            SLACK = super::pressure(phase, units);
+        }
+    }
+
+    pub fn dense() -> bool {
+        unsafe { DENSE }
     }
 
     pub fn committed() {
@@ -85,6 +94,10 @@ mod runtime {
     }
 
     fn check(next: i32, reserve: i32) -> bool {
+        // Keep the 350k frame target independent of the hard stop. Large
+        // whole-lane estimates already include most of that headroom.
+        let floor = (150_000 - (next - 230_000).max(0)).max(0);
+        let reserve = if !dense() || unsafe { WATCH } { reserve } else { reserve.max(floor) };
         if !active() || super::fits(vera20k_sdk::budget_left(), next, reserve) {
             return true;
         }

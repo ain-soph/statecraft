@@ -970,6 +970,7 @@ fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32)
         st.next_cand = frame + CAND_EVERY;
     }
     for &(zone, centre) in &list[..n_areas] {
+        if !crate::commit::room(90_000) { return; }
         let quota = st.quota(zone);
         let home_area = zone == world.home_zone;
         let count = |st: &State, kind: u8| st.posts[..st.n].iter().filter(|p| p.kind == kind && (p.zone == zone || home_area && p.zone < 0)).count() as i64;

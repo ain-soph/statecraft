@@ -296,7 +296,7 @@ const ORE_PAGES: usize = 1;
 /// call used `ORE_OPS` of the engine's count (a page is at most ~12,000:
 /// 4 x 256 cells at 8 operations, its 64 results). A whole-map page could
 /// examine 16,384 cells: 4 of them took up to 231,000 operations in one
-/// frame (opsaudit `ore`). The cells past the grid (x or y from 256),
+/// frame. The cells past the grid (x or y from 256),
 /// which the block sums drop, are not read.
 #[cfg(not(feature = "ore_one_page"))]
 const ORE_ROWS: i64 = 4;
@@ -3888,7 +3888,10 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
         let (ty, cost) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
-        if order(me, &Order::queue_production(TypeRef(ty))) {
+        let submitted = order(me, &Order::queue_production(TypeRef(ty)));
+        #[cfg(not(feature = "play"))]
+        prod_log::submitted(s, q, submitted);
+        if submitted {
             prod.spent += cost;
             crate::econ_e::note(&mut prod.e, kind, class(ty).role, ty == prod.harv_ty || ty == prod.mcv_ty, prod.tech_count, cost);
             match kind {
@@ -4803,7 +4806,7 @@ fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: 
             let defended = defs.get_or_insert_with(|| EnemyDefs::of(world)).near(u.cell, 9);
             let trip = refs[..nr].iter().map(|&r| dist2(r, u.cell)).min().unwrap_or(0).isqrt();
             let remote = trip > i64::from(p.harv_remote) && prod.ref_n > 0;
-            if avoided || defended || remote {
+            if (avoided || defended || remote) && crate::breaker::admit(145_000) {
                 let at = safe_ore(prod, world, u.cell, frame, s, true);
                 if at != 0 && dist2(at, u.cell) > 6 * 6 {
                     exec.issue(u.handle, Command::Harvest, at, frame, true);
@@ -4821,7 +4824,7 @@ fn harvester_safety(prod: &mut Prod, world: &WorldView, exec: &mut Exec, frame: 
 
 /// ft/ops-bound: `naval_reach` as a job of single probes, so the think's
 /// check (every 3,000 frames: up to 255,000 operations in one frame on an
-/// 8-player map, opsaudit `pt.ore`) can run ahead on light frames of the
+/// 8-player map) can run ahead on light frames of the
 /// same cycle (`naval_pre`) and the think finishes what is left. Same
 /// probes in the same order, the same result: the zone probes around home,
 /// then each enemy base's rings as `squad::logic::approach` (a ring's cell

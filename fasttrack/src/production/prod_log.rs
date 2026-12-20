@@ -69,6 +69,7 @@ struct Snap {
     mix: MixIn,
     qs: [PQueue; 6],
     picks: [Pick; 6],
+    submitted: [bool; 6],
     harvesters: i32,
     committed: i64,
     income: i64,
@@ -150,11 +151,18 @@ pub fn snap(s: usize, t: &Think, frame: i32) {
         mix: *t.mix,
         qs: *t.qs,
         picks: *t.picks,
+        submitted: [false; 6],
         harvesters: t.harvesters,
         committed: t.committed,
         income: t.income,
         enemy_army: t.enemy_army,
     });
+}
+
+pub fn submitted(s: usize, q: usize, ok: bool) {
+    if let Some(sn) = &mut log(s).snap {
+        sn.submitted[q] = ok;
+    }
 }
 
 /// Every frame: the money's rise since the last frame counts as income
@@ -321,6 +329,12 @@ pub fn step(prod: &mut Prod, world: &WorldView, strat: &Strategy, s: usize, fram
     }
     for q in 0..6 {
         if decs[q] {
+            if let Some(c) = sn.qs[q].bought() {
+                crate::util::Line::new().text("SC submit").kv("th", ths[q].into())
+                    .kv("f", sn.frame.into()).kv("owner", world.me).kv("ty", c.ty)
+                    .kv("k", (sn.qs[q].choice.list[..sn.qs[q].choice.len].iter()
+                        .position(|&k| k == sn.qs[q].choice.chosen).unwrap_or(sn.qs[q].choice.len) + 1) as i64).kv("ok", sn.submitted[q] as i64).log();
+            }
             emit_dec(s, frame, due, ths[q], q, &sn.qs[q], &sn.picks[q], bud);
         }
     }

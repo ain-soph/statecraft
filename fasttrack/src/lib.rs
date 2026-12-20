@@ -38,6 +38,11 @@ macro_rules! prof {
 }
 
 mod banter;
+#[cfg(not(feature = "play"))]
+mod lifecycle;
+#[cfg(not(feature = "play"))]
+mod loss_join;
+const _: () = assert!(feat_logic::FAM_AT + botlog::Fam::VOCAB.words.len() <= feat_logic::LOCAL_LEN);
 // ft/j-place: the base (yard evasion, layout).
 mod base;
 // p0/sc-port step 5: the SC1 log format, verbatim from the new repo's
@@ -237,6 +242,8 @@ fn start() {
     if let Ok(t) = Trigger::on(Event::KILLED).enqueue(ON_KILLED).done() {
         util::set_kill_trigger(t.0);
     }
+    #[cfg(not(feature = "play"))]
+    lifecycle::install();
     match mode {
         logic::SeatMode::Bot(house) => claim_bot_seat(house),
         _ => claim_seats(),
@@ -353,6 +360,8 @@ fn tick() {
         return;
     }
     let frame = frame();
+    #[cfg(not(feature = "play"))]
+    lifecycle::step(frame);
     prof!("t0");
     model::begin_frame(seats().len, frame); // FASTTRACK D6: before the D1 lines
     engage_log::begin_frame(seats().len, frame);
@@ -566,6 +575,15 @@ fn tick() {
             // ft/k-crew K-02: repair IFVs.
             if crate::breaker::admit(100_000) {
                 operations::mend::plan(s, &mut seat.ops, &seat.world, frame);
+            }
+        } else if split && seat.world.sensed && breaker::dense()
+            && (phase == 7 || (phase == 8 && squad::air::planning(s, &seat.world)))
+        {
+            // Keep the paged target scan off the allocation frame. Claims
+            // and interception stay at phase 6, before this sortie plan.
+            enter(L_OPERATIONS, frame);
+            if squad::sp().sq_on != 0 && seat.world.home != 0 && breaker::admit(250_000) {
+                squad::air::plan(s, &mut seat.ops, &seat.world, frame);
             }
         } else if phase == 14 && split && seat.prod.on && seat.world.sensed {
             // W1b: `best_site` for the next frame's think.
@@ -887,7 +905,7 @@ fn ahead_part(phase: i32) -> Option<u8> {
 /// and 4, operations 6, tactics 9 and 24, status 12, production 14-17,
 /// slow step 27-29). A scan takes about twice the frames it took.
 fn ore_frame(phase: i32) -> bool {
-    matches!(phase, 3 | 5 | 7 | 8 | 10 | 11 | 13 | 18 | 19 | 20 | 21 | 22 | 23 | 25 | 26)
+    matches!(phase, 3 | 5 | 7 | 8 | 11 | 13 | 18 | 19 | 20 | 21 | 22 | 23 | 26)
 }
 
 /// ft/ops-bound: the light phases after phase 12 on which D3's survey or
@@ -1340,7 +1358,17 @@ fn log_types(seat: &Seat, s: usize, frame: i32) {
     line.log();
 }
 
-vera20k_sdk::on_events!(
+macro_rules! handlers {
+    ($($key:path => $handler:path,)*) => {
+        #[cfg(feature = "play")]
+        vera20k_sdk::on_events!($($key => $handler,)*);
+        #[cfg(not(feature = "play"))]
+        vera20k_sdk::on_events!(lifecycle::BIRTH => lifecycle::birth, lifecycle::KILLED => lifecycle::killed,
+            lifecycle::BOARD => lifecycle::depart, lifecycle::TRANSFER => lifecycle::depart,
+            $($key => $handler,)*);
+    };
+}
+handlers!(
     ON_REFUSED => on_refused,
     ON_KILLED => on_killed,
     squad::sniper::KEY_FIRE => squad::on_fire,

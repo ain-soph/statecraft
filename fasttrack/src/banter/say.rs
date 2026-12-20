@@ -4,7 +4,7 @@
 //! builds against, every line goes to the module log; when it lands, call
 //! it here and keep the log line as the fallback for an error.
 
-use crate::util::Line;
+use crate::util::ChatLine as Line;
 
 use super::logic::Audience;
 

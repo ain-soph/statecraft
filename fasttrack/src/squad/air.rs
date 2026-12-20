@@ -106,7 +106,9 @@ const OPS_SIDES: i32 = 60_000;
 const OPS_SIDES_FLYING: i32 = 160_000;
 const OPS_HOME_LEG: i32 = 40_000;
 const OPS_LOG: i32 = 20_000;
-const OPS_KEEP: i32 = 80_000;
+// Leave headroom for the sortie pick, launch and end-of-frame work
+// even when many candidates complete on the same planning pass.
+const OPS_KEEP: i32 = 215_000;
 
 /// Whether cell `(x, y)` is on the map (the engine ignores a move off it:
 /// the jet circles where it is; T1-air.scn's west sides of the IFV).
@@ -487,6 +489,7 @@ pub struct State {
     scan_rows: [Rows; LAUNCH_SIDES],
     scan_n: usize,
     scan_at: usize,
+    rough_next: Option<(i32, usize)>,
     scan_fields: i32,
     scan_jets: [i64; MAX_JETS],
     scan_nj: usize,
@@ -528,6 +531,7 @@ impl State {
         scan_rows: [Rows { best: 0, ..ROWS_EMPTY }; LAUNCH_SIDES],
         scan_n: 0,
         scan_at: 0,
+        rough_next: None,
         scan_fields: 0,
         scan_jets: [0; MAX_JETS],
         scan_nj: 0,
@@ -885,7 +889,16 @@ fn repairing(handle: i64, hp: i32, frame: i32) -> bool {
 
 /// Every target the lane weighs: enemy buildings (half their cost),
 /// ground units (harvesters 3x), a lone mobile anti-air (`ISO_WORTH`x).
-fn each_target(st: &State, world: &WorldView, mut f: impl FnMut(Tgt)) {
+fn each_target(st: &State, world: &WorldView, f: impl FnMut(Tgt)) {
+    let _ = target_page(st, world, 0, false, f);
+}
+
+pub fn planning(s: usize, world: &WorldView) -> bool {
+    state(s).is_some_and(|st| st.rough_next.is_some_and(|(at, _)| at == world.frame))
+}
+
+// Cursor counts source rows, including targets rejected by the filter.
+fn target_page(st: &State, world: &WorldView, start: usize, paged: bool, mut f: impl FnMut(Tgt)) -> Option<usize> {
     // cap3 item 4: what the owners can repair (money read once a call).
     let (rate_k, pct, rearm) = repair_rules();
     let mut money = [0i64; crate::perception::MAX_ENEMIES];
@@ -893,7 +906,8 @@ fn each_target(st: &State, world: &WorldView, mut f: impl FnMut(Tgt)) {
         money[k] = get(House(e.handle), Prop::Money).unwrap_or(0);
     }
     charge(COST_GET * world.enemies_len as i64);
-    for b in world.enemy_buildings() {
+    for (i, b) in world.enemy_buildings().iter().enumerate().skip(start) {
+        if paged && i % 8 == 0 && !spare(30_000) { return Some(i); }
         if b.cost <= 0 {
             continue;
         }
@@ -910,7 +924,9 @@ fn each_target(st: &State, world: &WorldView, mut f: impl FnMut(Tgt)) {
         f(Tgt { handle: b.handle, ty: b.ty, cell: b.cell, w: i64::from(b.cost) / 2, thp, building: true, iso: false, m, rep });
     }
     charge(COST_STEP * 40 * world.en_bld_len as i64);
-    for e in world.enemy_units() {
+    for (k, e) in world.enemy_units().iter().enumerate().skip(start.saturating_sub(world.en_bld_len)) {
+        let i = world.en_bld_len + k;
+        if paged && i % 8 == 0 && !spare(30_000) { return Some(i); }
         if e.air || e.cloaked || e.value <= 0 {
             continue;
         }
@@ -937,6 +953,7 @@ fn each_target(st: &State, world: &WorldView, mut f: impl FnMut(Tgt)) {
         f(Tgt { handle: e.handle, ty: e.ty, cell: e.cell, w, thp, building: false, iso, m: al::MEND_NONE, rep: false });
     }
     charge(COST_STEP * 40 * world.en_len as i64);
+    None
 }
 
 /// A target weighed: the best side of attack, its gain and loss, the jets
@@ -1399,10 +1416,10 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
     if !same || st.scan_n == 0 {
         // A new scan: the rough pass (the tree's way out and back, the
         // fire around the target, `OVERSHOOT`) picks the targets to weigh.
-        st.scan = [CAND_EMPTY; LAUNCH_SIDES];
-        let mut cands = [CAND_EMPTY; LAUNCH_SIDES];
+        let start = st.rough_next.take().filter(|&(at, _)| same && at == world.frame).map_or(0, |(_, i)| i);
+        let mut cands = if start == 0 { [CAND_EMPTY; LAUNCH_SIDES] } else { st.scan };
         let mut seen = 0;
-        each_target(st, world, |tg| {
+        let next = target_page(st, world, start, crate::breaker::dense(), |tg| {
             seen += 1;
             if st.strikes.iter().any(|k| k.on && k.target == tg.handle) {
                 return;
@@ -1433,6 +1450,15 @@ fn launch(s: usize, st: &mut State, ready: &[usize], world: &WorldView, frame: i
             }
         });
         charge(COST_STEP * st.map.n as i64 * seen);
+        if let Some(i) = next {
+            st.scan = cands;
+            st.scan_n = 0;
+            st.scan_fields = st.fields;
+            st.scan_nj = nr;
+            st.scan_jets[..nr].copy_from_slice(&handles[..nr]);
+            st.rough_next = Some((world.frame, i));
+            return;
+        }
         cands.sort_unstable_by_key(|c| core::cmp::Reverse(c.rough));
         st.scan = cands;
         st.scan_n = cands.iter().filter(|c| c.rough > i64::MIN).count();

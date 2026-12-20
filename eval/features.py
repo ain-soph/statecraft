@@ -30,6 +30,8 @@ LOCAL_LEN = 64
 CTX_LEN = 32
 CAND_VERSION = 2
 FAM_AT = 16
+if FAM_AT + len(botlog.SCHEMA.vocabs['fam']) > LOCAL_LEN:
+    raise ValueError('v2 family vocabulary exceeds the local block')
 ONE = 64
 Q_MAX = 127
 TETA_NONE = 65535
@@ -192,6 +194,21 @@ def rows(decisions, schema=None):
             meta.append((d['file'], d['seat'], d['th'], d['t'], c['k'], c['sel'], v['rule'], c.get('adj'),
                          xp['ctx']))
     return out, meta, skipped
+
+
+def policy_samples(decisions):
+    """One chosen row per validated decision. Preserve milli-nats even for
+    ranks beyond the eight displayed probabilities or p rounded down to 0."""
+    for d in decisions:
+        if not d.get('xp') or botlog.choice_problem(d) or d.get('submit', {}).get('ok') == 0:
+            continue
+        raw = ctx_raw(d.get('ctx'))
+        if raw is None:
+            continue
+        x = d['xp']
+        chosen = d['cands'][x['k'] - 1]
+        yield dict(file=d['file'], seat=d['seat'], th=d['th'], k=x['k'], lp=x['lp'], ex=x['ex'],
+                   row=pack(vals(chosen), raw), act=chosen['cx']['act'])
 
 
 def ctx_rows(contexts):

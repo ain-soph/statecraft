@@ -552,12 +552,23 @@ pub fn sensing(s: usize) {
 /// `ops.sync` booked the loss of `handle` (value `value`) to slot `op`.
 pub fn lost(op: u8, handle: i64, value: i32) {
     // SAFETY: single-threaded module.
-    let g = seat_log(unsafe { CURRENT });
+    let seat = unsafe { CURRENT };
     let o = usize::from(op);
-    if o >= OPS {
+    if o < OPS {
+        let sortie = seat_log(seat).slots[o].id;
+        crate::lifecycle::removed(crate::loss_join::Loss { h: handle, seat, op: o, sortie, value });
+    }
+}
+
+pub(crate) fn confirmed_loss(loss: crate::loss_join::Loss) {
+    let crate::loss_join::Loss { h: handle, seat, op: o, sortie, value } = loss;
+    let g = seat_log(seat);
+    let sl = &mut g.slots[o];
+    if sl.id != sortie {
+        // Never charge a replacement sortie for the previous one's loss.
+        vera20k_sdk::log("SC life_error late_sortie");
         return;
     }
-    let sl = &mut g.slots[o];
     sl.l_val += i64::from(value);
     sl.l_n += 1;
     // A fighter of the last sample, or a participant of the open window:
@@ -1355,12 +1366,11 @@ pub(crate) fn xp(s: usize, frame: i32, due: i32, th: u16, fam: botlog::Fam, pick
 /// M2 S0: the `xp` of a rule's choice `k` among `n` feasible candidates
 /// (log only: no exploration, probability 1).
 pub fn rule_pick(n: usize, k: usize) -> crate::xp_logic::Pick {
-    let mut c = [crate::xp_logic::XCand { score: 0, ok: true, fav: false }; crate::xp_logic::LIST];
-    let n = n.min(c.len());
-    for x in c[n..].iter_mut() {
-        x.ok = false;
+    let mut p = [0; crate::xp_logic::LIST];
+    if k < p.len() {
+        p[k] = 100_000;
     }
-    crate::xp_logic::decide(&c[..n.max(1)], k, 1, 0, || 0)
+    crate::xp_logic::Pick { k, n: n as u16, ex: false, lp: 0, np: n.min(p.len()), p }
 }
 
 /// M2 S0: a log-only go/hold decision of seat `s` (family `fam`): the

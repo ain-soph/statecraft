@@ -335,6 +335,32 @@ class Regressions(Base):
             self.assertEqual(botlog.main(['check', run['path']]), 1)
         self.assertIn('eng_mismatch', buf.getvalue())
 
+    def test_duplicate_open_same_id_needs_one_close(self):
+        seat = botlog.SeatLog(1, 'x', 2)
+        for q in range(2):
+            seat.add(1, f'SC1 eo q={q} t=1 eng=2 op=5 n=1 val=100 en=1 ev=100 at=- who=00000001', botlog.SCHEMA)
+        seat.add(20, 'SC1 ec q=2 t=20 eng=2 op=5 end=gap dur=15 ctc=15 lo=10 ko=20 lc=0 kc=0 join=0 jval=0',
+                 botlog.SCHEMA)
+        engs, dups, orphans = botlog.engagements(seat)
+        self.assertEqual((len(engs), dups, orphans, engs[0]['close']['lo']), (1, 1, 0, 10))
+
+    def test_birth_window_owner_and_end_settlement(self):
+        seat = botlog.SeatLog(1, 'x', 2)
+        run = dict(seats={1: seat}, last_tick=100, end={'bots': {}})
+        for th, owner in enumerate([7, 8], 1):
+            seat.add(11, f'SC submit th={th} f=10 owner={owner} ty=4 k=1 ok=1', botlog.SCHEMA)
+        for h, reason in enumerate(['board', 'transfer', 'offmap', 'gone', 'killed', 'end'], 1):
+            seat.add(25, f'SC life birth f=20 h={h} owner=7 ty=4 factory=42', botlog.SCHEMA)
+            if reason != 'end':
+                seat.add(41, f'SC life {reason} f=40 h={h}', botlog.SCHEMA)
+        self.assertFalse(seat.bad)
+        rows = list(botlog.lifetimes(run, 20, 21))
+        self.assertEqual([r['th'] for r in rows], [1] + [None] * 5)
+        self.assertEqual([r['h'] for r in rows if r['combat_loss']], [5])
+        self.assertEqual([r['until'] for r in rows], [40] * 5 + [100])
+        self.assertEqual(list(botlog.lifetimes(run, 0, 20)), [])
+        self.assertEqual(len(list(botlog.lifetimes(run, 41))), 1)
+
     def test_m1_overlapping_open_windows_are_merged(self):
         seat = botlog.SeatLog(1, 'x.wasm', 2)
         for i, body in enumerate([
@@ -347,7 +373,9 @@ class Regressions(Base):
             seat.add(100 + i, 'SC1 ' + body, botlog.SCHEMA)
         engs, dups, orphans = botlog.engagements(seat)
         self.assertEqual((len(engs), dups, orphans), (2, 1, 1))
-        self.assertEqual((engs[0]['close']['dur'], engs[0]['close']['ctc']), (130, 135))
+        self.assertEqual((engs[0]['close']['dur'], engs[0]['close']['ctc']), (130, 75))
+        self.assertTrue(engs[0]['ambiguous'])
+        self.assertEqual((engs[0]['close']['lo'], engs[0]['close']['ko']), (10, 20))
         self.assertIsNone(engs[1]['close'])  # who=00000002 is another participant set: its own engagement
 
     def test_l4_ec_of_another_op_does_not_close(self):

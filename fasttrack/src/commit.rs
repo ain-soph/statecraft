@@ -20,7 +20,8 @@ impl Cursor {
 #[cfg(target_arch = "wasm32")]
 #[track_caller]
 pub fn room(cost: i32) -> bool {
-    if !crate::breaker::active() || vera20k_sdk::budget_left() >= cost + 40_000 { return true; }
+    let tail = if crate::breaker::dense() { 190_000 } else { 40_000 };
+    if !crate::breaker::active() || vera20k_sdk::budget_left() >= cost + tail { return true; }
     crate::breaker::reject_room(core::panic::Location::caller());
     false
 }

@@ -513,7 +513,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, strat: &Strategy, frame:
     if crate::breaker::admit(120_000) {
         reserve::plan(s, ops, world, strat, frame);
     }
-    if crate::breaker::admit(180_000) {
+    if !crate::breaker::dense() && crate::breaker::admit(180_000) {
         air::plan(s, ops, world, frame);
     }
 }

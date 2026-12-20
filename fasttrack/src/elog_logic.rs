@@ -513,3 +513,25 @@ mod tests {
         assert_eq!(r(EndIn { exit: Exit::Return, contacted: true, ..t }), (Res::Done, Why::Goal));
     }
 }
+
+/// The Birth may precede placement. Only an observed on-map to off-map
+/// transition ends that interval. None of these observations proves combat.
+#[cfg(not(feature = "play"))]
+pub fn departure(original: i64, seen: bool, owner: Option<i64>, on_map: Option<i64>) -> Option<&'static str> {
+    match owner {
+        None => Some("gone"),
+        Some(h) if h != original => Some("transfer"),
+        _ if seen && on_map == Some(0) => Some("offmap"),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, not(feature = "play")))]
+#[test]
+fn birth_before_placement_and_noncombat_departures() {
+    assert_eq!(departure(7, false, Some(7), Some(0)), None);
+    assert_eq!(departure(7, true, Some(7), None), None);
+    assert_eq!(departure(7, true, Some(7), Some(0)), Some("offmap"));
+    assert_eq!(departure(7, true, Some(8), Some(1)), Some("transfer"));
+    assert_eq!(departure(7, true, None, None), Some("gone"));
+}

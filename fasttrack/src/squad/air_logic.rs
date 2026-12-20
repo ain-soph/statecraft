@@ -1233,6 +1233,20 @@ mod tests {
     }
 
     #[test]
+    fn cached_fire_replaces_both_indexes_and_keeps_local_bounds() {
+        let mut source = open_map();
+        source.add(Threat { x: 50, y: 50, reach: 4, rate: 1400, handle: 257, unit: true });
+        let mut dest = AirMap::EMPTY;
+        dest.add(Threat { x: 90, y: 90, reach: 5, rate: 800, handle: 1, unit: true });
+        dest.copy_fire(&source);
+        assert_eq!(dest.threat_index(1), None);
+        assert_eq!(dest.threat_index(257), Some(0));
+        assert_eq!(dest.cover(50, 50, usize::MAX, 0), 1400);
+        assert_eq!(dest.cover(90, 90, usize::MAX, 0), 0);
+        assert!(!dest.open.iter().any(|&v| v));
+    }
+
+    #[test]
     fn weigh_counts_way_and_kill() {
         // Two Harriers (300 damage) on a flak track (180): a kill.
         let (g, l) = weigh_mend(1500, 300, 180, 2400, 0, 0, 280, MEND_NONE);

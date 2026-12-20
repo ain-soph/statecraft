@@ -429,7 +429,7 @@ const VERA_BLD_CELLS: i64 = 12;
 /// object's weapon reach + 2. Text line `SC disg cand`.
 #[allow(clippy::too_many_arguments)]
 fn reveal_cands(s: usize, world: &WorldView, h: i64, ty: i64, cell: i64, frame: i32, why: usize, at: i32, still_since: i32, masked: bool, hidden: i32) {
-    if cfg!(feature = "play") {
+    if cfg!(feature = "play") || !crate::breaker::admit(130_000) {
         return;
     }
     use crate::botlog::{Act, Fam, Reject};

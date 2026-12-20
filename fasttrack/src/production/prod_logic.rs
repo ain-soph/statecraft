@@ -489,6 +489,22 @@ mod tests {
     }
 
     #[test]
+    fn six_queues_log_the_explored_rank() {
+        use crate::xp_logic::{decide, XCand};
+        let mut qs = [queue(&[cand(1, 60, 100, true), cand(2, 30, 100, false)]); QUEUES];
+        allocate(&mut qs, 5000, |_, _, choice| {
+            let xs = [XCand { score: 0, ok: true, fav: false }; 3];
+            let mut draw = [0, 65536].into_iter();
+            let p = decide(&xs, 0, TAU, 1000, || draw.next().unwrap());
+            assert_eq!((p.k, p.n, p.p[1], p.lp), (1, 3, 33333, -1099));
+            choice.list[p.k]
+        });
+        for q in qs {
+            assert_eq!(q.bought().unwrap().act, 2);
+        }
+    }
+
+    #[test]
     fn an_explored_choice_must_be_feasible() {
         let mut qs = empty();
         qs[2] = queue(&[cand(1, 60, 5000, true), cand(2, 30, 300, false)]);

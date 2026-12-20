@@ -103,6 +103,10 @@ class Golden(unittest.TestCase):
 
     def test_vocabulary_fits(self):
         # Every family has its one-hot slot, and act's words are go, hold, retr, other in this order.
+        self.assertEqual(len(botlog.SCHEMA.vocabs['fam']), 44)
+        for i in range(48):
+            packed = features.pack(dict(ROW, fam=i), GOLDEN_CTX)
+            self.assertEqual(packed[16:64], [64 * int(j == i) for j in range(48)])
         self.assertLessEqual(features.FAM_AT + len(botlog.SCHEMA.vocabs['fam']), features.LOCAL_LEN)
         self.assertEqual(botlog.SCHEMA.vocabs['act'][:4], ['go', 'hold', 'retr', 'other'])
 
@@ -157,6 +161,18 @@ class FromTheLog(unittest.TestCase):
         with open(path + '.exit', 'w') as f:
             f.write('0\n')
         return path
+
+    def test_policy_rank_and_submission(self):
+        ds = botlog.decisions(botlog.read_run(self.log()))
+        d = next(d for d in ds if d['th'] == 2)
+        sample, = features.policy_samples([d])
+        self.assertEqual((sample['act'], sample['k'], sample['lp'], sample['ex']), ('tank', 2, -1204, True))
+        d['submit'] = dict(k=1, ok=1)
+        self.assertEqual(botlog.choice_problem(d), 'order differs from selection')
+        d['submit'] = dict(k=2, ok=0)
+        self.assertEqual(list(features.policy_samples([d])), [])
+        d['cands'][0]['rej'] = None
+        self.assertEqual(botlog.choice_problem(d), 'missing production rejection')
 
     def test_rows(self):
         run = botlog.read_run(self.log())

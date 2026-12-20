@@ -30,6 +30,7 @@ the same bytes.
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import os
 import re
@@ -432,6 +433,8 @@ class SeatLog:
         self.bad = []        # (tick, body, LineError)
         self.lanes = []      # (tick, kind, fields) of the text lines of a `LANES` kind
         self.lane_bad = []   # (tick, body, LaneError)
+        self.life = []
+        self.submits = {}
         self.sold = []       # (frame, buildings sold so far) of the legacy `SC prod2 f= ... sold=` lines
         self.q_jumps = []    # (tick of the line before, tick of this line, lines missing in between)
         self.nolog = True    # no line at all from this seat
@@ -442,6 +445,28 @@ class SeatLog:
         self.nolog = False
         if not is_sc1(body, schema):
             self.text += 1
+            if body.startswith(('SC life ', 'SC submit ', 'SC life_error ')):
+                try:
+                    _, tag, *kv = body.split()
+                    if tag == 'life':
+                        tag, *kv = kv
+                    fields = dict(item.split('=') for item in kv)
+                    required = {
+                        'birth': 'f h owner ty factory', 'submit': 'th f owner ty k ok',
+                        'board': 'f h', 'killed': 'f h', 'gone': 'f h', 'transfer': 'f h', 'offmap': 'f h',
+                    }[tag].split()
+                    if list(fields) != required or len(kv) != len(required):
+                        raise ValueError
+                    fields = {k: int(v) for k, v in fields.items()}
+                    if tag == 'submit':
+                        if fields['ok'] not in (0, 1):
+                            raise ValueError
+                        self.submits.setdefault(fields['th'], []).append((tick, fields))
+                    else:
+                        self.life.append((tag, fields))
+                except (KeyError, ValueError):
+                    self.bad.append((tick, body, 'invalid lifecycle record'))
+                return
             kind = lane_kind(body)
             if kind is not None:
                 try:
@@ -519,6 +544,42 @@ def _cgap(seat, schema):
     return schema.consts['contact_gap']
 
 
+def lifetimes(run, start=0, stop=None):
+    """Own production intervals intersecting [start, stop). Exit frames are
+    observations except for Killed. A transfer ends the original owner's credit.
+    Match only unambiguous same-type submissions since the preceding birth.
+    A submission acknowledges the SDK call, not production completion."""
+    if stop is not None and stop <= start:
+        return
+    for key, seat in run['seats'].items():
+        end, stopped = log_end(run, key)
+        active, previous = {}, {}
+        orders = {}
+        for batch in seat.submits.values():
+            for _, order in batch:
+                if order['ok']:
+                    orders.setdefault((order['owner'], order['ty']), []).append(order)
+
+        def events():
+            yield from seat.life
+            for h in list(active):
+                yield 'stopped' if stopped else 'end', dict(f=end, h=h)
+
+        for tag, event in events():
+            h, t = event['h'], event['f']
+            if tag == 'birth':
+                if h in active:
+                    continue
+                ty = (event['owner'], event['ty'])
+                choices = [o for o in orders.get(ty, ()) if previous.get(ty, -1) < o['f'] < t]
+                previous[ty] = t
+                active[h] = dict(event, seat=key, th=choices[0]['th'] if len(choices) == 1 else None)
+            elif h in active:
+                row = active.pop(h)
+                if t >= start and (stop is None or row['f'] < stop):
+                    yield dict(row, until=t, reason=tag, combat_loss=tag == 'killed')
+
+
 def engagements(seat, schema=SCHEMA):
     """The seat's engagements after the parser's de-duplication (docs/log-format.md §5): a list of dicts
     {eng, op, who, open (Rec), close (Rec, None while open), dups}, the number of `eo` lines merged as duplicates,
@@ -528,8 +589,8 @@ def engagements(seat, schema=SCHEMA):
     later contact is a new engagement. The parser merges an `eo` into an earlier engagement with the same
     (op, who) only when (a) that engagement is still open (overlapping windows: the writer opened twice), or
     (b) it ended `end=gap` and the new `eo` comes at most `cgap` frames (the `hi` line's, else the schema's)
-    after its last contact (the writer closed too early). The merged close sums the parts' contact frames,
-    losses, kills, joins and join values, takes the last part's `end`, and runs `dur` from the first open to
+    after its last contact (the writer closed too early). The merged close sums disjoint parts, uses maxima for
+    overlapping counters (their exact intersection is unknown), takes the last part's `end`, and runs `dur` from the first open to
     the last contact."""
     cgap = _cgap(seat, schema)
     out, by_id, by_key = [], {}, {}
@@ -537,6 +598,10 @@ def engagements(seat, schema=SCHEMA):
     for rec in seat.recs:
         if rec.tag == 'eo':
             key = (rec['op'], rec['who'])
+            if rec['eng'] in by_id and by_id[rec['eng']][0] is by_key.get(key):
+                by_key[key]['dups'] += 1
+                dups += 1
+                continue
             prev = by_key.get(key)
             if prev is not None and (prev['pending'] > 0 or (
                     prev['parts'] and prev['parts'][-1]['end'] == 'gap' and rec.t - prev['last'] <= cgap)):
@@ -546,7 +611,7 @@ def engagements(seat, schema=SCHEMA):
                 by_id[rec['eng']] = (prev, rec.t)
                 continue
             e = {'eng': rec['eng'], 'op': rec['op'], 'who': rec['who'], 'open': rec, 'close': None, 'dups': 0,
-                 'parts': [], 'pending': 1, 'last': rec.t}
+                 'parts': [], 'segments': [], 'pending': 1, 'last': rec.t}
             out.append(e)
             by_id[rec['eng']] = (e, rec.t)
             by_key[key] = e
@@ -558,6 +623,7 @@ def engagements(seat, schema=SCHEMA):
             del by_id[rec['eng']]
             e, seg_t = entry
             e['parts'].append(rec)
+            e['segments'].append((seg_t, rec))
             e['pending'] -= 1
             e['last'] = max(e['last'], seg_t + rec['dur'])
     for e in out:
@@ -566,8 +632,16 @@ def engagements(seat, schema=SCHEMA):
         last = e['parts'][-1]
         f = OrderedDict([('eng', e['eng']), ('op', e['op']), ('end', last['end']),
                          ('dur', e['last'] - e['open'].t)])
+        groups = []
+        right = -1
+        for t, part in sorted(e['segments'], key=lambda pair: pair[0]):
+            if t > right:
+                groups.append([])
+            groups[-1].append(part)
+            right = max(right, t + part['dur'])
+        e['ambiguous'] = any(len(group) > 1 for group in groups)
         for k in ('ctc', 'lo', 'ko', 'lc', 'kc', 'join', 'jval'):
-            f[k] = sum(p[k] for p in e['parts'])
+            f[k] = sum(max(p[k] for p in group) for group in groups)
         e['close'] = Rec('ec', last.q, last.t, f)
     return out, dups, orphans
 
@@ -614,7 +688,8 @@ def summarize(run, schema=SCHEMA):
             flags.append('nolog')
         if not bot:
             flags.append('no_end_line')
-        if eng_closed != eng_oc:
+        per_op = Counter(e['op'] for e in engs)
+        if any(per_op[op] != ops[op]['close']['eng'] for op in closed):
             flags.append('eng_mismatch')
         row = OrderedDict([
             ('file', os.path.basename(run['path'])), ('seat', key), ('bot', seat.file),
@@ -693,6 +768,8 @@ def labels(run, horizon=None, schema=SCHEMA):
                 why.append('bot stopped' if stopped else 'run ended')
             if any(e['close'] is None for e, _, _ in mine):
                 why.append('engagement open')
+            if any(e.get('ambiguous') for e, _, _ in mine):
+                why.append('overlapping contact counters')
             if _losses(seat, t, min(need, obs_end), run):
                 why.append('log gap')
             f = feats.get((op, r['th'], t), {})
@@ -753,7 +830,8 @@ def decisions(run, schema=SCHEMA):
         # The latest think-level line of each group (FASTTRACK L2: groups come at different times; the
         # production context `pe pb pc pu pn px` comes before the production decisions it is for).
         last, last_t = OrderedDict(), None
-        for r in seat.recs:
+        submitted = {th: list(reversed(batch)) for th, batch in seat.submits.items()}
+        for index, r in enumerate(seat.recs):
             if r.tag == 'ft' and r['op'] == 0 and r['th'] is not None and r['g'] in CTX_GROUPS + (ECON_OUT_GROUP,):
                 snap = snaps.get(r['th'])
                 if snap is None or (r['g'] in snap and r['g'] != ECON_OUT_GROUP):
@@ -775,6 +853,9 @@ def decisions(run, schema=SCHEMA):
                 d.update((k, v) for k, v in r.f.items() if k != 'th')
                 d['cands'], d['feat'], d['feat_t'], d['ops'], d['pr'] = [], OrderedDict(last), last_t, [], []
                 d['xp'], d['ctx'] = None, None
+                batch = submitted.get(r['th'])
+                if batch and batch[-1][0] <= seat.ticks[index]:
+                    d['submit'] = batch.pop()[1]
                 cur[r['th']] = d
                 rows.append(d)
             elif th is None or th not in cur:
@@ -804,6 +885,8 @@ def decisions(run, schema=SCHEMA):
             d['ctx'] = ctx
         for d in rows:
             d['kind'] = decision_kind(d)
+            if seat.submits and d['kind'] == 'prod' and d['pick'] and 'submit' not in d:
+                d['submit'] = None
         out.extend(rows)
     return out
 
@@ -847,6 +930,57 @@ def contexts(run, schema=SCHEMA):
     return out
 
 
+def propensity_errors(rec):
+    why = []
+    if not 1 <= rec['k'] <= rec['n']:
+        why.append('k outside 1..n')
+    if len(rec['p']) != min(rec['n'], SCHEMA.list_max):
+        why.append('p length is not min(n, 8)')
+    if rec['lp'] > 0:
+        why.append('lp > 0')
+    if not why:
+        p = rec['p']
+        # Each listed probability is floored. lp is rounded to milli-nats.
+        if sum(p) > 100000 or (len(p) == rec['n'] and sum(p) <= 100000 - len(p)):
+            why.append('probability mass')
+        if rec['k'] <= len(p):
+            q = p[rec['k'] - 1]
+            v = math.exp(rec['lp'] / 1000) * 100000
+            if not q * 0.99948 <= v <= (q + 1) * 1.00052:
+                why.append('lp differs from p')
+    return why
+
+
+def choice_problem(d):
+    """Check the listing rank, not tk.pick (buy/save for production)."""
+    x, cs = d['xp'], d['cands']
+    if not x:
+        return 'missing xp' if d['kind'] == 'prod' else None
+    if propensity_errors(x):
+        return 'invalid propensity'
+    if [c['k'] for c in cs] != list(range(1, d['cand'] + 1)) or x['n'] > len(cs):
+        return 'incomplete candidates'
+    if any(c['cx'] is None for c in cs):
+        return 'missing cx'
+    if [c['k'] for c in cs if c['sel']] != [x['k']]:
+        return 'selection differs from xp'
+    chosen = cs[x['k'] - 1]
+    if chosen['fam'] != x['fam'] or chosen['rej'] is not None:
+        return 'selected family or rejection'
+    if d['kind'] == 'prod':
+        if any(not c['sel'] and c['rej'] is None for c in cs):
+            return 'missing production rejection'
+        if d['pick'] != int(chosen['cx']['act'] != 'save'):
+            return 'buy/save mismatch'
+        if 'submit' in d and d['submit'] is None:
+            return 'missing order result'
+        if d.get('submit') and (not d['pick'] or d['submit']['k'] != x['k']):
+            return 'order differs from selection'
+    elif d['pick'] != x['k']:
+        return 'action rank mismatch'
+    return None
+
+
 def xp_problems(seat):
     """Inconsistent `xp` lines of a seat (M2 S0): (tick, body, why) for k outside 1..n, a `p` list whose length is
     not min(n, 8), or lp > 0."""
@@ -854,13 +988,7 @@ def xp_problems(seat):
     for rec, tick in zip(seat.recs, seat.ticks):
         if rec.tag != 'xp':
             continue
-        why = []
-        if not 1 <= rec['k'] <= rec['n']:
-            why.append('k outside 1..n')
-        if len(rec['p']) != min(rec['n'], SCHEMA.list_max):
-            why.append('p length is not min(n, 8)')
-        if rec['lp'] > 0:
-            why.append('lp > 0')
+        why = propensity_errors(rec)
         if why:
             out.append((tick, format_rec(rec), ', '.join(why)))
     return out
@@ -1034,6 +1162,7 @@ def main(argv=None):
     lb.add_argument('--horizon', type=int, default=None)
     dc = sub.add_parser('decisions', help='decision log: thinks with candidates, features, results (JSON lines)')
     dc.add_argument('logs', nargs='+')
+    sub.add_parser('lifetimes', help='own Birth to exit intervals').add_argument('logs', nargs='+')
     ec = sub.add_parser('econ', help='economy forecast: mining summaries with income labels (JSON lines)')
     ec.add_argument('logs', nargs='+')
     ln = sub.add_parser('lanes', help='lane text lines (D3/Y/M/T1/J) with fam, act and fields (JSON lines)')
@@ -1057,6 +1186,16 @@ def main(argv=None):
                     print(f'{path}: ticks {before}..{tick} seat={seat.key}: {n} line(s) lost (q jump)')
                 for tick, body, why in xp_problems(seat):
                     print(f'{path}: tick={tick} seat={seat.key}: xp: {why}: {body}')
+                    bad += 1
+            ds = decisions(run)
+            if sum(len(batch) for seat in run['seats'].values() for batch in seat.submits.values()) != sum(
+                    d.get('submit') is not None for d in ds):
+                print(f'{path}: orphan order result')
+                bad += 1
+            for d in ds:
+                problem = choice_problem(d)
+                if problem and problem != 'invalid propensity':
+                    print(f"{path}: seat={d['seat']} th={d['th']}: {problem}")
                     bad += 1
             for tick in run['full']:
                 print(f'{path}: tick={tick}: module log full, older lines of this frame may be lost')
@@ -1084,8 +1223,8 @@ def main(argv=None):
             for row in lanes(read_run(path), args.kind):
                 print(json.dumps(row, separators=(',', ':')))
         return 0
-    if args.cmd in ('decisions', 'econ'):
-        fn = decisions if args.cmd == 'decisions' else econ
+    if args.cmd in ('decisions', 'econ', 'lifetimes'):
+        fn = {'decisions': decisions, 'econ': econ, 'lifetimes': lifetimes}[args.cmd]
         for path in args.logs:
             for d in fn(read_run(path)):
                 print(json.dumps(d, separators=(',', ':')))

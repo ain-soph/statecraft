@@ -469,15 +469,15 @@ fn weapon_hits(weapon: &str) -> u8 {
 /// A log line without `core::fmt` (which the engine's load checks refuse).
 /// ft/ops-bound: the builder writes in place (`&mut self`): moving the
 /// 240-byte line through every call (`self` by value) took 8,245
-/// operations for an 11-field line, in place 4,187 (opsaudit bench, with
+/// operations for an 11-field line, in place 4,187 (with
 /// the digits pushed as bytes and no character-boundary search unless the
 /// text is cut).
-pub struct Line {
+pub struct ChatLine {
     buf: [u8; 240],
     len: usize,
 }
 
-impl Line {
+impl ChatLine {
     pub fn new() -> Self {
         Self {
             buf: [0; 240],
@@ -507,6 +507,7 @@ impl Line {
         self
     }
 
+    #[cfg(not(feature = "play"))]
     pub fn num(&mut self, value: i64) -> &mut Self {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
@@ -526,18 +527,20 @@ impl Line {
     }
 
     /// `key=value`, with a leading space.
+    #[cfg(not(feature = "play"))]
     pub fn kv(&mut self, key: &str, value: i64) -> &mut Self {
         self.text(" ").text(key).text("=").num(value)
     }
 
+    #[cfg(not(feature = "play"))]
     pub fn cell(&mut self, cell: i64) -> &mut Self {
         self.num(cx(cell)).text(",").num(cy(cell))
     }
 
+    #[cfg(not(feature = "play"))]
     /// A debug, status or probe line: to the module log, except in the
     /// play build (feature `play`, ft/main F2), which logs the banter only.
     pub fn log(&self) {
-        #[cfg(not(feature = "play"))]
         self.say();
     }
 
@@ -547,6 +550,24 @@ impl Line {
             log(text);
         }
     }
+}
+
+#[cfg(not(feature = "play"))]
+pub type Line = ChatLine;
+
+// Keep debug literals out of the play module even when builders escape
+// into a separate function. Banter always uses ChatLine.
+#[cfg(feature = "play")]
+pub struct Line;
+
+#[cfg(feature = "play")]
+impl Line {
+    pub fn new() -> Self { Self }
+    pub fn text(&mut self, _: &str) -> &mut Self { self }
+    pub fn num(&mut self, _: i64) -> &mut Self { self }
+    pub fn kv(&mut self, _: &str, _: i64) -> &mut Self { self }
+    pub fn cell(&mut self, _: i64) -> &mut Self { self }
+    pub fn log(&self) {}
 }
 
 /// One owner-indexed page per house. Never issue a map-wide object scan.
