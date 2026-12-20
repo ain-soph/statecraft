@@ -24,7 +24,8 @@ MAX_BYTES = 32 << 20             # single package <= 32 MiB (§2.2)
 HEADER = struct.Struct("<4sHHQIIII")          # magic, format, contract, file_len, n_values, n_ops, n_outputs, flags
 
 OPCODES = {"linear": 1, "relu": 2, "lut_i8": 3, "softmax": 4, "layernorm": 5, "resadd": 6, "masked_sum": 7,
-           "concat": 8, "embedding": 9}
+           "concat": 8, "embedding": 9, "batch_matmul": 10, "gather": 11, "group_linear": 12,
+           "group_layernorm": 13, "masked_softmax": 14}
 KINDS = {v: k for k, v in OPCODES.items()}
 
 # proof item keys (u32 ids in the package)
@@ -55,6 +56,13 @@ def _f32bits(x: float) -> int:
 
 def _op_body(op) -> bytes:
     u = lambda *v: struct.pack(f"<{len(v)}I", *v)  # noqa: E731
+    if isinstance(op, I.BatchMatMulOp):
+        return u(op.a, op.b, op.dst, op.batch, op.rows, op.inner, op.cols) + struct.pack("<HBB", op.M, op.n, 0)
+    if isinstance(op, I.GatherOp):
+        return u(op.src, op.dst, len(op.indices)) + _arr(op.indices, "<u4")
+    prefix = u(op.groups) if isinstance(op, (I.GroupLinearOp, I.GroupLayerNormOp)) else b""
+    if isinstance(op, I.MaskedSoftmaxOp):
+        prefix = u(op.groups, op.mask)
     if isinstance(op, I.LinearOp):
         C, K = np.shape(op.w)
         scales = np.asarray(op.w_scales, dtype=np.float32).ravel()
@@ -62,16 +70,16 @@ def _op_body(op) -> bytes:
         body += _arr(scales, "<f4") + _arr(op.w, "<i1") + _arr(op.bias, "<i4")
         if op.out_bits != 32:
             body += _arr(op.M, "<u2") + _arr(op.n, "<u1")
-        return body
+        return prefix + body
     if isinstance(op, I.ReluOp):
         return u(op.src, op.dst)
     if isinstance(op, I.LutOp):
         return u(op.src, op.dst) + _arr(op.table, "<i1")
     if isinstance(op, I.SoftmaxOp):
-        return u(op.src, op.dst) + struct.pack("<BBH", op.in_bits, op.ds, 0) + _arr(op.lut, "<u2")
+        return prefix + u(op.src, op.dst) + struct.pack("<BBH", op.in_bits, op.ds, 0) + _arr(op.lut, "<u2")
     if isinstance(op, I.LayerNormOp):
         D = int(np.size(op.gamma))
-        return (u(op.src, op.dst) + struct.pack("<BBH", op.out_bits, int(op.n), int(op.M)) + u(D)
+        return prefix + (u(op.src, op.dst) + struct.pack("<BBH", op.out_bits, int(op.n), int(op.M)) + u(D)
                 + _arr(op.gamma, "<i2") + _arr(op.beta, "<i4"))
     if isinstance(op, I.ResAddOp):
         return u(op.a, op.b, op.dst) + struct.pack("<BBH", op.bits, 0, 0)
@@ -103,7 +111,7 @@ def encode(graph: I.IntGraph, proofs: list) -> bytes:
         for k, v, l in p.items:
             body += struct.pack("<IQQ", ITEM_ID[k], v, l)
     total = HEADER.size + len(body)
-    return HEADER.pack(MAGIC, FORMAT_VERSION, CONTRACT_VERSION, total, len(graph.values), len(graph.ops),
+    return HEADER.pack(MAGIC, FORMAT_VERSION, graph.contract, total, len(graph.values), len(graph.ops),
                        len(graph.outputs), 0) + body
 
 
@@ -157,7 +165,25 @@ def _bits(b: int, allowed=(8, 16, 32)) -> int:
     return b
 
 
-def _decode_op(kind: str, r: _R, name: str):
+def _decode_op(kind: str, r: _R, name: str, values):
+    if kind == "batch_matmul":
+        a, b, dst, batch, rows, inner, cols, M, n, zero = r.u("7IHBB")
+        _zero(zero)
+        if dst >= len(values):
+            raise PackageError("matrix output index")
+        return I.BatchMatMulOp(a, b, dst, batch, rows, inner, cols, M, n, values[dst].bits, name)
+    if kind == "gather":
+        src, dst, count = r.u("3I")
+        return I.GatherOp(src, dst, r.arr(count, "<u4"), name)
+    if kind in ("group_linear", "group_layernorm", "masked_softmax"):
+        groups, = r.u("I")
+        if kind == "masked_softmax":
+            mask, = r.u("I")
+            layer = _decode_op("softmax", r, name, values)
+            return I.MaskedSoftmaxOp(**vars(layer), groups=groups, mask=mask)
+        layer = _decode_op(kind[6:], r, name, values)
+        cls = I.GroupLinearOp if kind == "group_linear" else I.GroupLayerNormOp
+        return cls(**vars(layer), groups=groups)
     if kind == "linear":
         src, dst = r.u("2I")
         in_bits, out_bits, z = r.u("BBH")
@@ -227,7 +253,7 @@ def decode(data: bytes) -> tuple[I.IntGraph, list]:
     magic, fmt, contract, total, nv, no, nout, flags = HEADER.unpack_from(data, 0)
     if magic != MAGIC:
         raise PackageError("bad magic")
-    if fmt != FORMAT_VERSION or contract != CONTRACT_VERSION:
+    if fmt != FORMAT_VERSION or contract not in (1, 2):
         raise PackageError(f"format {fmt} / contract {contract} not supported")
     if total != len(data):
         raise PackageError(f"file length {len(data)} != header {total} (truncated or trailing bytes)")
@@ -253,7 +279,7 @@ def decode(data: bytes) -> tuple[I.IntGraph, list]:
             raise PackageError("non-zero padding")
         sub = _R(data, r.p, r.p + blen)
         r.take(blen)
-        ops.append(_decode_op(KINDS[code], sub, name))
+        ops.append(_decode_op(KINDS[code], sub, name, values))
         if sub.p != sub.end:
             raise PackageError(f"op {name}: {sub.end - sub.p} unread body bytes")
     outputs = list(r.u(f"{nout}I"))
@@ -271,7 +297,7 @@ def decode(data: bytes) -> tuple[I.IntGraph, list]:
         stored.append(items)
     if r.p != len(data):
         raise PackageError("trailing bytes")
-    return I.IntGraph(values=values, ops=ops, outputs=outputs), stored
+    return I.IntGraph(values=values, ops=ops, outputs=outputs, contract=contract), stored
 
 
 def read_package(data: bytes) -> tuple[I.IntGraph, list]:

@@ -12,7 +12,8 @@
 // whole simulation API from `vera:sim@1.1` (RFC 0003; a module imports from
 // one version), which adds the inference imports below.
 #[cfg_attr(not(feature = "sim-1-1"), link(wasm_import_module = "vera:sim@1.0"))]
-#[cfg_attr(feature = "sim-1-1", link(wasm_import_module = "vera:sim@1.1"))]
+#[cfg_attr(all(feature = "sim-1-1", not(feature = "sim-1-2")), link(wasm_import_module = "vera:sim@1.1"))]
+#[cfg_attr(feature = "sim-1-2", link(wasm_import_module = "vera:sim@1.2"))]
 unsafe extern "C" {
     pub fn frame() -> i32;
     pub fn random(lo: i32, hi: i32, out: *mut i32) -> i32;
@@ -90,7 +91,8 @@ unsafe extern "C" {
 // The `vera:sim@1.1` inference imports (RFC 0003 section 1). `model` is
 // the index of the model in the module's `vera.models` section.
 #[cfg(feature = "sim-1-1")]
-#[link(wasm_import_module = "vera:sim@1.1")]
+#[cfg_attr(not(feature = "sim-1-2"), link(wasm_import_module = "vera:sim@1.1"))]
+#[cfg_attr(feature = "sim-1-2", link(wasm_import_module = "vera:sim@1.2"))]
 unsafe extern "C" {
     pub fn infer_info(model: i32, out: *mut u8, cap: i32, len_out: *mut i32) -> i32;
     pub fn infer_run(
@@ -106,6 +108,15 @@ unsafe extern "C" {
         rows: i32,
         input: *const u8,
         in_len: i32,
+        ticket_out: *mut i32,
+    ) -> i32;
+    #[cfg(feature = "sim-1-2")]
+    pub fn infer_submit_at(
+        model: i32,
+        rows: i32,
+        input: *const u8,
+        in_len: i32,
+        k: i32,
         ticket_out: *mut i32,
     ) -> i32;
     pub fn infer_take(ticket: i32, out: *mut u8, cap: i32) -> i32;

@@ -316,13 +316,21 @@ def prove_lut(name: str, table) -> OpProof:
 
 def prove_op(graph: "I.IntGraph", op) -> OpProof:
     name = op.name or op.kind
+    groups = getattr(op, "groups", 1)
+    if isinstance(op, I.BatchMatMulOp):
+        p = OpProof(name=name, kind=op.kind)
+        dot = op.inner * I.a_max(graph.values[op.a].bits) * 128
+        _add(p, "k", op.inner, I.K_MAX)
+        _add(p, "dot_max", dot, I.INT32_MAX)
+        prove_requant(p, dot, op.M, op.n)
+        return p
     if isinstance(op, I.LinearOp):
         return prove_linear(name, op.w, op.bias, op.M, op.n, op.in_bits, op.out_bits, seg_len=op.seg_len,
                             n_scales=int(np.size(op.w_scales)) if op.out_bits == 32 else None)
     if isinstance(op, I.LayerNormOp):
-        return prove_layernorm(name, graph.values[op.src].width, op.gamma, op.beta, op.M, op.n, op.out_bits)
+        return prove_layernorm(name, graph.values[op.src].width // groups, op.gamma, op.beta, op.M, op.n, op.out_bits)
     if isinstance(op, I.SoftmaxOp):
-        return prove_softmax(name, graph.values[op.src].width, op.in_bits, op.ds, op.lut)
+        return prove_softmax(name, graph.values[op.src].width // groups, op.in_bits, op.ds, op.lut)
     if isinstance(op, I.MaskedSumOp):
         return prove_masked_sum(name, op.N, op.in_bits, op.M, op.n, op.out_bits)
     if isinstance(op, I.ResAddOp):
@@ -331,7 +339,7 @@ def prove_op(graph: "I.IntGraph", op) -> OpProof:
         return prove_lut(name, op.table)
     if isinstance(op, I.EmbeddingOp):
         return prove_embedding(name, op.table, op.table_bits)
-    if isinstance(op, (I.ReluOp, I.ConcatOp)):
+    if isinstance(op, (I.ReluOp, I.ConcatOp, I.GatherOp)):
         return OpProof(name=name, kind=op.kind)
     raise BoundError(f"{type(op).__name__}: not in ops-full-v1")
 

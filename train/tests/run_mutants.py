@@ -25,6 +25,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # (name, [(file, exact old text, new text), ...])
 MUTANTS = [
+    ("masked maximum includes padding", [("intref.py", "np.where(valid, scores, in_lim(self.in_bits)[0])", "scores")]),
+    ("matrix proof ignores negative i8 endpoint", [("bounds.py", "I.a_max(graph.values[op.a].bits) * 128",
+                                                   "I.a_max(graph.values[op.a].bits) * 127")]),
+    ("loader permits contract 2 operators in contract 1", [("intref.py", "self.contract == 1 and any(",
+                                                              "False and any(")]),
     ("QAT drops rounding offset", [("qat/layers.py", "a * m + (1 << (n - 1))", "a * m")]),
     ("QAT ignores hidden target", [("qat/layers.py", "layer(x, self[j].in_quant)", "layer(x)")]),
     # --- DECISION §7 Q1b (1): input range and A_max are the full dtype, output saturation is narrow
@@ -130,6 +135,9 @@ def run_one(mutant) -> tuple[str, str, str]:
     with tempfile.TemporaryDirectory() as td:
         dst = os.path.join(td, "train")
         shutil.copytree(ROOT, dst, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"))
+        # test_schema_v2 reads the repository's packer and log vocabulary.
+        for sibling in ("eval", "fasttrack", "docs"):
+            os.symlink(os.path.join(os.path.dirname(ROOT), sibling), os.path.join(td, sibling))
         for rel, old, new in sites:
             p = os.path.join(dst, rel)
             src = open(p).read()
@@ -142,7 +150,9 @@ def run_one(mutant) -> tuple[str, str, str]:
             return name, "SURVIVED", ""
         failed = [ln for ln in r.stdout.splitlines() if ln.startswith("FAILED")]
         last = [ln for ln in r.stdout.splitlines() if ln.strip()]
-        return name, "killed", failed[0][7:] if failed else (last[-1] if last else r.stderr[-200:])
+        if r.returncode != 1 or not failed:
+            return name, "BROKEN", last[-1] if last else r.stderr[-200:]
+        return name, "killed", failed[0][7:]
 
 
 def main() -> int:

@@ -17,9 +17,8 @@
 //!
 //! The decisions use `rule + correction` (`model_mode` 2, the default; 3
 //! the correction alone; 1 logs it and decides by the rule; 0 turns the
-//! layer off: no call, no charge). A model missing (not bound), of another
-//! interface or failing leaves its decisions to the rule: each slot falls
-//! back alone.
+//! layer off: no call, no charge). An unbound optional slot leaves its decisions
+//! to the rule. Invalid bindings fail at launch.
 
 use crate::feat_logic::{CAND_LEN, CTX_LEN};
 use crate::features::{self, FightEval, Row, ThinkCands};
@@ -48,49 +47,50 @@ const FIGHT_STALE: i32 = 30;
 /// Frames between two `SC model` summary lines of a seat.
 const STATS_EVERY: i32 = 900;
 
-/// One `vera.models` entry: name, package format 1, contract 1, optional,
-/// i8 input, one i16 output tensor.
-#[cfg_attr(not(feature = "infer"), allow(dead_code))]
-const fn entry(b: &mut [u8; MODELS_LEN], at: usize, name: &[u8], in_len: usize, out_len: usize) -> usize {
-    let mut i = at;
-    b[i] = name.len() as u8; // name length (u16)
-    i += 2;
-    let mut j = 0;
-    while j < name.len() {
-        b[i] = name[j];
-        i += 1;
-        j += 1;
+/// The loader checks required bindings and every bound interface before start.
+#[cfg(feature = "infer")]
+const fn entry(b: &mut [u8; MODELS_LEN], mut at: usize, name: &[u8], contract: u16, optional: bool, input: u32, outputs: &[(u8, u32)]) -> usize {
+    const fn put(b: &mut [u8; MODELS_LEN], at: usize, bytes: &[u8]) -> usize {
+        let mut j = 0;
+        while j < bytes.len() {
+            b[at + j] = bytes[j];
+            j += 1;
+        }
+        at + j
     }
-    b[i] = 1; // package format (u16)
-    i += 2;
-    b[i] = 1; // contract (u16)
-    i += 2;
-    b[i] = 1; // optional
-    b[i + 1] = 8; // input bits
-    i += 2;
-    b[i] = in_len as u8; // input length (u32)
-    i += 4;
-    b[i] = 1; // outputs (u16)
-    i += 2;
-    b[i] = 16; // output bits
-    b[i + 1] = out_len as u8; // output length (u32)
-    i + 5
+    at = put(b, at, &(name.len() as u16).to_le_bytes());
+    at = put(b, at, name);
+    at = put(b, at, &1u16.to_le_bytes());
+    at = put(b, at, &contract.to_le_bytes());
+    at = put(b, at, &[optional as u8, 8]);
+    at = put(b, at, &input.to_le_bytes());
+    at = put(b, at, &(outputs.len() as u16).to_le_bytes());
+    let mut i = 0;
+    while i < outputs.len() {
+        at = put(b, at, &[outputs[i].0]);
+        at = put(b, at, &outputs[i].1.to_le_bytes());
+        i += 1;
+    }
+    at
 }
 
-#[cfg_attr(not(feature = "infer"), allow(dead_code))]
-const MODELS_LEN: usize = 5 + 3 * 19 + 4 + 4 + 6;
+#[cfg(feature = "infer")]
+const MODELS_LEN: usize = 5 + 3 * 19 + 4 + 4 + 6 + if cfg!(feature = "entity") { 14 + 6 + 10 } else { 0 };
 
-/// `vera.models` (RFC 0003 appendix): format 1, three models.
 #[cfg(feature = "infer")]
 #[unsafe(link_section = "vera.models")]
 #[used]
 static MODELS: [u8; MODELS_LEN] = {
     let mut b = [0u8; MODELS_LEN];
-    b[0] = 1; // format
-    b[1] = SLOTS as u8; // count (u32)
-    let at = entry(&mut b, 5, b"econ", CTX_LEN, ECON_OUT);
-    let at = entry(&mut b, at, b"prod", CAND_LEN, 1);
-    let at = entry(&mut b, at, b"action", CAND_LEN, 1);
+    b[0] = 1;
+    b[1] = SLOTS as u8 + cfg!(feature = "entity") as u8;
+    let (mut at, mut i) = (5, 0);
+    while i < SLOTS {
+        at = entry(&mut b, at, NAMES[i].as_bytes(), 1, true, IN_LEN[i] as u32, &[(16, OUT_LEN[i] as u32)]);
+        i += 1;
+    }
+    #[cfg(feature = "entity")]
+    let at = entry(&mut b, at, b"entity", 2, false, entity::INPUT as u32, &entity::OUTPUTS);
     assert!(at == MODELS_LEN);
     b
 };
@@ -576,6 +576,10 @@ pub fn end_frame(seats: usize, frame: i32) {
     if p().model_mode <= 0 {
         return;
     }
+    #[cfg(feature = "entity")]
+    if seats > 0 {
+        entity::step(frame);
+    }
     for s in 0..seats.min(SEATS) {
         if frame - seat(s).stats_at >= STATS_EVERY {
             seat(s).stats_at = frame;
@@ -658,4 +662,50 @@ fn log_stats(s: usize, frame: i32) {
         .kv("action_errs", i64::from(st.run_errs[ACTION]))
         .kv("last_err", i64::from(st.last_err))
         .log();
+}
+
+/// One synthetic probe per match for the four-token EntityEncoder.
+/// The regular decision models and their tickets stay independent.
+#[cfg(feature = "entity")]
+mod entity {
+    use super::{Line, SLOTS};
+    use vera20k_sdk::sys;
+
+    pub const INPUT: usize = 260;
+    pub const OUTPUTS: [(u8, u32); 2] = [(8, 256), (16, 16)];
+    const DELAY: i32 = 2;
+    static mut REQUEST: Option<(i32, i32)> = None;
+
+    pub fn step(frame: i32) {
+        // SAFETY: one frame callback at a time, buffers live across each call.
+        let pending = unsafe { REQUEST };
+        if let Some((ticket, due)) = pending {
+            if frame != due || ticket == 0 {
+                return;
+            }
+            let mut out = [0u8; 256 + 16 * 2];
+            let status = unsafe { sys::infer_take(ticket, out.as_mut_ptr(), out.len() as i32) };
+            Line::new().text("SC entity take").kv("frame", frame.into()).kv("status", status.into()).log();
+            if status == 0 && !cfg!(feature = "play") {
+                for (i, chunk) in out.chunks(32).enumerate() {
+                    let mut line = Line::new();
+                    line.text("SC entity bytes ").num(i as i64);
+                    for &byte in chunk {
+                        line.text(" ").num(byte.into());
+                    }
+                    line.log();
+                }
+            }
+            return;
+        }
+        let mut row = [0u8; INPUT];
+        for (i, v) in row[..256].iter_mut().enumerate() {
+            *v = ((i % 31) as i8 - 15) as u8;
+        }
+        row[256..].copy_from_slice(&[1, 1, 0, 1]);
+        let mut ticket = 0;
+        let status = unsafe { sys::infer_submit_at(SLOTS as i32, 1, row.as_ptr(), INPUT as i32, DELAY, &mut ticket) };
+        Line::new().text("SC entity submit").kv("frame", frame.into()).kv("status", status.into()).log();
+        unsafe { REQUEST = Some((if status == 0 { ticket } else { 0 }, frame + DELAY)) };
+    }
 }

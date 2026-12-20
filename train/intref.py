@@ -500,7 +500,9 @@ class LinearOp:
         return (self.src,)
 
     def __call__(self, vals):
-        x = vals[self.src]
+        return self.apply(vals[self.src])
+
+    def apply(self, x):
         if self.seg_len:
             acc = linear_segmented(x, self.w, self.bias, self.in_bits, self.seg_len)
         else:
@@ -648,7 +650,90 @@ class EmbeddingOp:
         return embedding(vals[0][:, self.col], self.table)
 
 
-OP_TYPES = (LinearOp, ReluOp, LutOp, SoftmaxOp, LayerNormOp, ResAddOp, MaskedSumOp, ConcatOp, EmbeddingOp)
+@dataclass
+class BatchMatMulOp:
+    a: int
+    b: int
+    dst: int
+    batch: int
+    rows: int
+    inner: int
+    cols: int
+    M: int
+    n: int
+    out_bits: int
+    name: str = ""
+    kind = "batch_matmul"
+
+    def srcs(self):
+        return self.a, self.b
+
+    def __call__(self, vals):
+        a = vals[self.a].reshape(-1, self.batch, self.rows, self.inner)
+        b = vals[self.b].reshape(-1, self.batch, self.inner, self.cols)
+        dot = (a @ b).reshape(len(a), -1)
+        check_range(dot, 32, "batch matrix product")
+        return requant(dot, self.M, self.n, self.out_bits)
+
+
+@dataclass
+class GatherOp:
+    src: int
+    dst: int
+    indices: np.ndarray
+    name: str = ""
+    kind = "gather"
+
+    def srcs(self):
+        return (self.src,)
+
+    def __call__(self, vals):
+        return vals[self.src][:, self.indices]
+
+
+@dataclass
+class GroupLinearOp(LinearOp):
+    groups: int = 1
+    kind = "group_linear"
+
+    def __call__(self, vals):
+        x = vals[self.src]
+        return self.apply(x.reshape(-1, self.w.shape[1])).reshape(len(x), -1)
+
+
+@dataclass
+class GroupLayerNormOp(LayerNormOp):
+    groups: int = 1
+    kind = "group_layernorm"
+
+    def __call__(self, vals):
+        x = vals[self.src]
+        y = layernorm(x.reshape(-1, len(self.gamma)), self.gamma, self.beta, self.M, self.n, self.out_bits)
+        return y.reshape(x.shape)
+
+
+@dataclass
+class MaskedSoftmaxOp(SoftmaxOp):
+    groups: int = 1
+    mask: int = 0
+    kind = "masked_softmax"
+
+    def srcs(self):
+        return self.src, self.mask
+
+    def __call__(self, vals):
+        x = vals[self.src]
+        valid = vals[self.mask].reshape(len(x), -1, x.shape[1] // self.groups) != 0
+        scores = x.reshape(len(x), self.groups, -1)
+        peak = np.where(valid, scores, in_lim(self.in_bits)[0]).max(-1, keepdims=True)
+        index = np.minimum(np.maximum(peak - scores, 0) >> self.ds, 255)
+        weights = np.where(valid, self.lut[index], 0)
+        total = weights.sum(-1, keepdims=True)
+        return udiv(weights * SOFTMAX_ONE, np.maximum(total, 1)).reshape(x.shape)
+
+
+V2_TYPES = (BatchMatMulOp, GatherOp, GroupLinearOp, GroupLayerNormOp, MaskedSoftmaxOp)
+OP_TYPES = V2_TYPES + (LinearOp, ReluOp, LutOp, SoftmaxOp, LayerNormOp, ResAddOp, MaskedSumOp, ConcatOp, EmbeddingOp)
 
 
 @dataclass
@@ -658,6 +743,7 @@ class IntGraph:
     values: list
     ops: list
     outputs: list
+    contract: int = 1
 
     @property
     def in_bits(self) -> int:
@@ -671,6 +757,8 @@ class IntGraph:
         for v in V:
             if v.bits not in DTYPE_BITS or v.width < 1:
                 raise IntSpecError(f"bad value {v}")
+        if self.contract not in (1, 2) or (self.contract == 1 and any(isinstance(o, V2_TYPES) for o in self.ops)):
+            raise IntSpecError("operator incompatible with contract")
         defined = {0}
         for i, op in enumerate(self.ops):
             if not isinstance(op, OP_TYPES):
@@ -728,11 +816,22 @@ def _check_op_types(op, V, i) -> None:
         if not cond:
             raise IntSpecError(f"op {i} ({op.kind} {op.name}): {msg}")
     out = V[op.dst]
-    if isinstance(op, LinearOp):
+    groups = getattr(op, "groups", 1)
+    need(groups > 0 and out.width % groups == 0, "invalid grouping")
+    if isinstance(op, BatchMatMulOp):
+        a, b = V[op.a], V[op.b]
+        B, R, K, C = op.batch, op.rows, op.inner, op.cols
+        need(min(B, R, K, C) > 0 and (a.width, b.width, out.width) == (B * R * K, B * K * C, B * R * C), "matrix shape")
+        need(a.bits in (8, 16) and b.bits == 8 and out.bits == op.out_bits in (8, 16), "matrix dtype")
+    elif isinstance(op, GatherOp):
+        ids = as_i64(op.indices)
+        need(ids.shape == (out.width,) and out.bits == V[op.src].bits, "gather shape/type")
+        need(ids.min() >= 0 and ids.max() < V[op.src].width, "gather index")
+    elif isinstance(op, LinearOp):
         src = V[op.src]
         C, K = np.shape(op.w)
         need(op.in_bits in (8, 16) and src.bits == op.in_bits, "input dtype")
-        need(src.width == K and out.width == C and np.shape(op.bias) == (C,), "shape")
+        need(src.width == K * groups and out.width == C * groups and np.shape(op.bias) == (C,), "shape")
         need(op.out_bits in DTYPE_BITS and out.bits == op.out_bits, "output dtype")
         if op.out_bits == 32:
             need(np.size(op.M) == 0 and np.size(op.n) == 0, "i32 head has no (M, n)")
@@ -746,9 +845,13 @@ def _check_op_types(op, V, i) -> None:
     elif isinstance(op, LutOp):
         need(V[op.src].bits == 8 and out.bits == 8 and V[op.src].width == out.width, "LUT_i8 is i8 -> i8")
     elif isinstance(op, SoftmaxOp):
+        if isinstance(op, MaskedSoftmaxOp):
+            mask = V[op.mask]
+            need(mask.width in (out.width, out.width // groups) and mask.bits in (8, 16), "mask")
         need(V[op.src].bits == op.in_bits and op.in_bits in (8, 16), "softmax input dtype")
         need(out.bits == 16 and out.width == V[op.src].width, "softmax output is i16 of the same width")
     elif isinstance(op, LayerNormOp):
+        need(np.shape(op.gamma) == np.shape(op.beta) == (out.width // groups,), "norm shape")
         need(V[op.src].bits == 8, "layernorm input is i8")
         need(out.bits == op.out_bits and op.out_bits in (8, 16) and out.width == V[op.src].width, "layernorm output")
     elif isinstance(op, ResAddOp):

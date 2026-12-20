@@ -72,3 +72,34 @@ micro-batch、评估每批都调 `gpu_tick()`；STOP 时有未保存的进度就
 
 `tests/` 共 153 项（pytest 约 6 秒）；`tests/run_mutants.py` 有 52 个变异体（全范围改回窄范围、去掉 \|β\| 检查、除法改成
 floor、去掉规范形检查、i32 头放行分段等），要求全部被测试杀死；文件头列了刻意不收的等价变异体。
+
+## 契约 2 实体编码器
+
+`qat.attention.EntityEncoder` 接收按行展开的整数 token 和尾部有效位，零表示无效。
+默认两层、单头、4 个 token、每个 64 个 i8。投影权重刻度固定为 1/16，激活刻度为 1。
+输出按行先写 256 个 i8，再写末层 4×4 注意力概率（小端 i16，刻度 1/32767）。
+在 train 目录用 CPU 生成与 fasttrack 的 `entity` 特性配套的样例包和预期结果：
+
+```python
+from pathlib import Path
+import torch
+import export
+from qat.attention import EntityEncoder
+
+torch.manual_seed(23)
+model = EntityEncoder()
+rows = torch.tensor([[i % 31 - 15 for i in range(256)] + [1, 1, 0, 1]])
+opt = torch.optim.SGD(model.parameters(), lr=.01)
+model(rows)[:, :256].square().mean().backward()
+opt.step()
+graph, _ = export.export_encoder(model)
+export.write_package(graph, "entity.scim")
+out = graph.run(rows.numpy())
+assert (model(rows).detach().numpy() == out).all()
+Path("entity.out").write_bytes(graph.output_bytes(out))
+```
+
+`entity` 构建使用 vera:sim@1.2，启动时必须绑定同名模型。保持 model_mode > 0，
+首帧提交上述合成行，F+2 取回。日志版的 `SC entity bytes` 每行先给块号，再给 32 个十进制字节。
+按块号拼接后与 entity.out 比较。该探针只验证接口，结果不参与决策。
+原 `infer` 构建仍用 1.1 和三个契约 1 可选槽。

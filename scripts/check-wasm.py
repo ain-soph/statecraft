@@ -2,16 +2,16 @@
 """Checks .wasm files against what vera20k needs to seat them as bots.
 
 Mirrors the load checks of vera20k bbc59d12b3 that a bot meets (imports
-updated to RFC 0001 0.6.7 / SDK f7ba08a and RFC 0003 `vera:sim@1.1`)
+updated to RFC 0001 0.6.7 / SDK f7ba08a and RFC 0003 through `vera:sim@1.2`)
 (crates/wasm-ext/src/module.rs `check` and `SimModuleOn::load`,
 src/sim/ext_modules/rules.rs `add_bot`; RFC 0001 sections 3, 6j, 15.4) and
 the Bots file-name rule, without the engine:
 
 - file name: at most 64 bytes, ends in .wasm, first character a letter or
   digit, only letters, digits, '-', '_', '.' and space; at most 8 MiB;
-- imports: functions of module "vera:sim@1.0" or "vera:sim@1.1" (one of
+- imports: functions of module "vera:sim@1.0", "vera:sim@1.1" or "vera:sim@1.2" (one of
   them per module) with known names only; the inference imports only from
-  1.1, and only with a `vera.models` section;
+  1.1 or 1.2 (infer_submit_at requires 1.2), and only with a `vera.models` section;
 - no start section; the memory, if any, exported as "memory" and at most
   32 MiB initially;
 - lifecycle exports with the engine's signatures; no `on_rules`;
@@ -36,6 +36,7 @@ import sys
 
 SIM_MODULE = "vera:sim@1.0"
 SIM_MODULE_1_1 = "vera:sim@1.1"
+SIM_MODULE_1_2 = "vera:sim@1.2"
 # crates/wasm-ext/abi/src/lib.rs IMPORTS at bbc59d12b3, plus budget_left
 # (RFC 0001 0.6.7, vera20k main 0fea5e4bb6).
 IMPORTS = {
@@ -234,13 +235,15 @@ def check(path, name=None):
                     s.limits()
                 elif kind == 3:
                     s.bytes(2)
-                if module not in (SIM_MODULE, SIM_MODULE_1_1):
-                    errors.append("imports %s::%s; only %s or %s is available" % (module, field, SIM_MODULE, SIM_MODULE_1_1))
+                if module not in (SIM_MODULE, SIM_MODULE_1_1, SIM_MODULE_1_2):
+                    errors.append("unsupported import %s::%s" % (module, field))
                     continue
                 import_modules.add(module)
                 if kind != 0:
                     errors.append("imports non-function %s" % field)
-                elif field in INFER_IMPORTS and module == SIM_MODULE_1_1:
+                elif field in INFER_IMPORTS and module in (SIM_MODULE_1_1, SIM_MODULE_1_2):
+                    infer_used = True
+                elif field == "infer_submit_at" and module == SIM_MODULE_1_2:
                     infer_used = True
                 elif field not in IMPORTS:
                     errors.append("imports unknown function %s from %s" % (field, module))
@@ -304,9 +307,9 @@ def check(path, name=None):
     if "vera.vars" in customs:
         errors.append("declares variables (vera.vars); a bot declares none")
     if len(import_modules) > 1:
-        errors.append("imports from both %s and %s; one module uses one version" % (SIM_MODULE, SIM_MODULE_1_1))
+        errors.append("mixed import versions: " + ", ".join(sorted(import_modules)))
     if infer_used and "vera.models" not in customs:
-        errors.append("imports %s inference without declaring vera.models" % SIM_MODULE_1_1)
+        errors.append("imports inference without declaring vera.models")
     return errors
 
 

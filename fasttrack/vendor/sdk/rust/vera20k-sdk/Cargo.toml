@@ -24,3 +24,4 @@ panic-handler = []
 # statecraft-draft local (FASTTRACK D6): import the simulation API from
 # vera:sim@1.1 and declare its inference imports (sys::infer_*).
 sim-1-1 = []
+sim-1-2 = ["sim-1-1"]

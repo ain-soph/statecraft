@@ -56,6 +56,8 @@ jshore = []
 # "cand", optional). Needs an engine with RFC 0003 (local/u23-bind or
 # local/fasttrack); without a bound package the bot plays by its rules.
 infer = ["vera20k-sdk/sim-1-1"]
+# RFC 0003 contract 2 smoke build. Requires the entity package at launch.
+entity = ["infer", "vera20k-sdk/sim-1-2"]
 # a build made as a mod's module (not a bot): a zero
 # `SeatHouse` scans for "mod AI" seats (`claim_seats`). Without it (every
 # bot) a zero or failed read idles the module. Never in a bot build.

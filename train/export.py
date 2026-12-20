@@ -79,6 +79,23 @@ def export_sequential(model: nn.Sequential, refuse: bool = True) -> tuple[intref
     return graph, proofs
 
 
+def export_encoder(model):
+    """Freeze the fixed-scale QAT graph, preserving branches and output order."""
+    from qat.attention import MaskedSoftmax
+
+    values = [intref.Value(8, model.input_width, 1.)]
+    ops = []
+    for layer, sources, width in zip(model.steps, model.sources, model.widths, strict=True):
+        dst = len(values)
+        op = intref.ReluOp(*sources, dst) if isinstance(layer, nn.ReLU) else layer.export(*sources, dst)
+        op.name = f"{op.kind}{dst}"
+        ops.append(op)
+        prob = isinstance(layer, MaskedSoftmax)
+        values.append(intref.Value(16 if prob else 8, width, 1/32767 if prob else 1.))
+    graph = intref.IntGraph(values, ops, model.outputs.copy(), contract=2)
+    return graph, bounds.prove_graph(graph)
+
+
 def quantize_input(model: nn.Sequential, x: torch.Tensor) -> np.ndarray:
     """Float features -> the integer rows the bot would send (same rounding as the fake-quant graph).
     In production this runs in `core` (Rust, integer features); here for tests and the export check."""
