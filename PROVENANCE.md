@@ -46,3 +46,4 @@
 | `fasttrack/src/banter/logic.rs` | statecraft-draft `ce50636`:`src/banter/logic.rs` | 原样 |
 | `fasttrack/src/banter/mod.rs` | statecraft-draft `ce50636`:`src/banter/mod.rs` | 原样 |
 | `fasttrack/src/banter/say.rs` | statecraft-draft `ce50636`:`src/banter/say.rs` | 原样 |
+| `fasttrack/src/banter/test/Cargo.lock` | statecraft-draft `ce50636`:`src/banter/test/Cargo.lock` | 原样 |
