@@ -603,6 +603,8 @@ fn tick() {
             // ft/d-defense items 5, 3: bunkers and the units bound to them.
             if gate!("bunker", crate::breaker::admit(150_000)) {
                 measured!("bunker", operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, &mut seat.exec, frame));
+            } else if split {
+                operations::bunker::defer_plan(s, seat.world.frame, frame);
             }
             prof!("p6.post");
             // ft/d-defense item 7: the home guard's size, tanks first.
@@ -793,6 +795,10 @@ fn tick() {
                     log_types(seat, s, frame);
                 }
             }
+        }
+        if split && matches!(phase, 11 | 13) && seat.world.sensed {
+            enter(L_OPERATIONS, frame);
+            operations::bunker::resume(s, &mut seat.ops, &seat.world, &mut seat.prod, &mut seat.exec, frame, phase);
         }
         // A large bunker pass can exclude both allocation and main planning
         // on every think. Retry after air planning, before tactics at 9.

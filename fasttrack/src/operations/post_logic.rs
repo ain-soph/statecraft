@@ -220,11 +220,33 @@ pub fn reactor_value(reactors: i64, crew: i64, cap: i64, cost: i64, power_each: 
     ReactorValue { reactors, open, power, train_clone, cost_clone, train_plain, cost_plain, per100_clone: per100(cost_clone), per100_plain: per100(cost_plain) }
 }
 
+/// Crew planning starts at phase 6. Consume its continuation once, on
+/// phase 11. A new denial there gets phase 13, before production.
+pub fn resume_step<T>(job: &mut Option<(i32, i32, T)>, frame: i32, phase: i32, view: i32, roster: i32) -> Option<T> {
+    let (start, epoch, step) = job.take()?;
+    let delay = match phase { 11 => 5, 13 => 2, _ => return None };
+    (frame == start + delay && view == epoch && roster == epoch).then_some(step)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn crew_resume_is_one_shot_and_requires_both_views() {
+        let mut job = Some((36, 30, 2));
+        assert_eq!(resume_step(&mut job, 41, 11, 30, 30), Some(2));
+        assert_eq!(resume_step(&mut job, 41, 11, 30, 30), None);
+        let mut retry = Some((41, 30, 3));
+        assert_eq!(resume_step(&mut retry, 43, 13, 30, 30), Some(3));
+        for (frame, view, roster) in [(40, 30, 30), (71, 30, 30), (41, 31, 30), (41, 30, 0), (41, 31, 31)] {
+            let mut job = Some((36, 30, 2));
+            assert_eq!(resume_step(&mut job, frame, 11, view, roster), None);
+            assert!(job.is_none());
+        }
+    }
 
     const CAP: usize = 5;
 

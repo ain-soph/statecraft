@@ -265,7 +265,16 @@ struct Post {
 
 const POST_EMPTY: Post = Post { key: 0, next_ask: 0, last_missing: -1, #[cfg(not(feature = "play"))] logged_vacancies: -1, queued: false, kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
 
+#[derive(Clone, Copy)]
+enum Deferred {
+    Plan,
+    Bind(usize),
+    Fill(usize),
+    Decide,
+}
+
 pub struct State {
+    deferred: Option<(i32, i32, Deferred)>,
     posts: [Post; MAX_POSTS],
     n: usize,
     /// The bunker wanted from production: kind (255 none), anchor, since.
@@ -311,6 +320,7 @@ pub struct State {
 
 impl State {
     const EMPTY: Self = Self {
+        deferred: None,
         posts: [POST_EMPTY; MAX_POSTS],
         n: 0,
         pending: 255,
@@ -491,9 +501,27 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
     }
     sync_posts(st, world, frame);
     dog_posts(st, world, frame);
+    let vats = missions[..nv].iter().filter(|m| post_logic::vats_open(core::slice::from_ref(*m))).count();
+    st.deferred = None;
     if !crate::breaker::admit(110_000) {
+        st.deferred = Some((frame, world.frame, Deferred::Bind(vats)));
         return;
     }
+    bind(st, ops, world, prod, frame);
+    if !crate::breaker::admit(100_000) {
+        st.deferred = Some((frame, world.frame, Deferred::Fill(vats)));
+        return;
+    }
+    fill_posts(st, ops, world, prod, frame, vats);
+    if crate::breaker::admit(120_000) {
+        decide(st, ops, world, prod, frame);
+    } else {
+        st.deferred = Some((frame, world.frame, Deferred::Decide));
+    }
+    publish(st, prod, exec);
+}
+
+fn bind(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &Prod, frame: i32) {
     if st.pending == TANK && frame - st.pending_since > BUILD_WAIT {
         if let Some(i) = st.posts[..st.n].iter().position(|p| p.kind == TANK && p.bunker == 0) {
             st.n -= 1;
@@ -502,21 +530,54 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &
         st.pending = 255;
     }
     bind_crews(st, ops, world, prod, frame);
-    if !crate::breaker::admit(100_000) {
-        return;
-    }
+}
+
+fn fill_posts(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32, vats: usize) {
+    let t = tys();
     let queued = t.reactor != 0 && prod.queued(crate::econ::K_BUILDING) == t.reactor;
     for p in &mut st.posts[..st.n] { p.queued &= queued; }
-    let vats = missions[..nv].iter().filter(|m| post_logic::vats_open(core::slice::from_ref(*m))).count();
     reconcile_reactors(st, frame, prod, vats);
     fill(st, ops, world, prod, frame, vats);
     #[cfg(not(feature = "play"))]
     reactor_cands(st, frame);
-    // Filling posts may consume the remaining planning budget. Keep
-    // publishing the crews even when the next build decision must wait.
+}
+
+pub fn defer_plan(s: usize, view: i32, frame: i32) {
+    state(s).deferred = Some((frame, view, Deferred::Plan));
+}
+
+// Resume only the unfinished suffix after tactics and before production.
+// Recheck current membership in fill/decide, including launched attacks.
+pub fn resume(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &mut Exec, frame: i32, phase: i32) {
+    let st = state(s);
+    let Some(step) = post_logic::resume_step(&mut st.deferred, frame, phase, world.frame, ops.now) else { return };
+    if matches!(step, Deferred::Plan) {
+        if crate::breaker::admit(150_000) {
+            plan(s, ops, world, prod, exec, frame);
+        }
+        return;
+    }
+    if let Deferred::Bind(vats) | Deferred::Fill(vats) = step {
+        if !crate::breaker::admit(150_000) { return; }
+        if matches!(step, Deferred::Bind(_)) {
+            bind(st, ops, world, prod, frame);
+            if !crate::breaker::admit(100_000) {
+                st.deferred = Some((frame, world.frame, Deferred::Fill(vats)));
+                return;
+            }
+        }
+        fill_posts(st, ops, world, prod, frame, vats);
+    }
     if crate::breaker::admit(120_000) {
         decide(st, ops, world, prod, frame);
+    } else {
+        st.deferred = Some((frame, world.frame, Deferred::Decide));
     }
+    publish(st, prod, exec);
+}
+
+fn publish(st: &State, prod: &mut Prod, exec: &mut Exec) {
+    let t = tys();
     // A reactor crew waiting (its reactor fell): production builds one
     // (with or without the vats: the crew is units we have).
     let rebuild = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
