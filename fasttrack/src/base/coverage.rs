@@ -98,3 +98,47 @@ fn heading_matches_integer_cosine_at_rounding_edges() {
         }
     }
 }
+
+/// Keep the closest fliers in roster order at equal distances. Moving a
+/// compact key avoids shifting all six parallel observation arrays.
+pub fn nearest<const N: usize>(
+    candidates: impl Iterator<Item = (usize, i64)>,
+    mut visit: impl FnMut(usize, usize),
+) -> usize {
+    let mut keys = [u32::MAX; N];
+    let mut len = 0;
+    for (index, distance2) in candidates {
+        // Caller bounds both the roster and squared range to 16 bits.
+        let key = (distance2 as u32) << 16 | index as u32;
+        if key >= keys[N - 1] {
+            continue;
+        }
+        let at = keys[..len].partition_point(|&old| old < key);
+        let end = len.min(N - 1);
+        keys.copy_within(at..end, at + 1);
+        keys[at] = key;
+        len = (len + 1).min(N);
+    }
+    for (at, key) in keys[..len].iter().enumerate() {
+        visit(at, (key & 0xffff) as usize);
+    }
+    len
+}
+
+#[test]
+fn nearest_preserves_dense_ties_and_late_replacements() {
+    for count in [0, 1, 23, 24, 25, 100, 480] {
+        for step in [0, 1, 137] {
+            let rows: Vec<_> = (0..count).map(|i| (i, ((480 - i) * step % 2305) as i64)).collect();
+            let mut expected = rows.clone();
+            expected.sort_by_key(|&(_, d)| d);
+            let mut got = Vec::new();
+            let n = nearest::<24>(rows.into_iter(), |at, i| {
+                assert_eq!(at, got.len());
+                got.push(i);
+            });
+            assert_eq!(n, count.min(24));
+            assert_eq!(got, expected.iter().take(24).map(|p| p.0).collect::<Vec<_>>());
+        }
+    }
+}

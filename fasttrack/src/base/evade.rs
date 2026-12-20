@@ -879,45 +879,24 @@ struct Fliers {
 
 fn fliers(world: &WorldView, cell: i64) -> Fliers {
     let mut f = Fliers { n: 0, h: [0; AIR_MOST], ty: [0; AIR_MOST], hp: [0; AIR_MOST], vx: [0; AIR_MOST], vy: [0; AIR_MOST], jj: [false; AIR_MOST], cell: [0; AIR_MOST], target: [0; AIR_MOST] };
-    let mut d2s = [i64::MAX; AIR_MOST];
-    let r2 = AIR_RANGE * AIR_RANGE;
-    for u in world.enemy_units() {
+    const { assert!(crate::perception::MAX_EN <= u16::MAX as usize && AIR_RANGE * AIR_RANGE <= u16::MAX as i64) };
+    let enemies = world.enemy_units();
+    let nearby = enemies.iter().enumerate().filter_map(|(i, u)| {
         if !u.air || !u.armed || u.hp <= 0 {
-            continue;
+            return None;
         }
         let d2 = dist2(u.cell, cell);
-        if d2 > r2 {
-            continue;
-        }
-        // Insert by distance.
-        let mut at = f.n.min(AIR_MOST);
-        while at > 0 && d2 < d2s[at - 1] {
-            at -= 1;
-        }
-        if at >= AIR_MOST {
-            continue;
-        }
-        let end = f.n.min(AIR_MOST - 1);
-        let mut k = end;
-        while k > at {
-            d2s[k] = d2s[k - 1];
-            f.h[k] = f.h[k - 1];
-            f.ty[k] = f.ty[k - 1];
-            f.hp[k] = f.hp[k - 1];
-            f.vx[k] = f.vx[k - 1];
-            f.vy[k] = f.vy[k - 1];
-            f.jj[k] = f.jj[k - 1];
-            k -= 1;
-        }
-        d2s[at] = d2;
+        (d2 <= AIR_RANGE * AIR_RANGE).then_some((i, d2))
+    });
+    f.n = super::coverage::nearest::<AIR_MOST>(nearby, |at, i| {
+        let u = &enemies[i];
         f.h[at] = u.handle;
         f.ty[at] = u.ty;
         f.hp[at] = u.hp;
         f.vx[at] = u.vx;
         f.vy[at] = u.vy;
         f.jj[at] = i64::from(u.category) != Category::Aircraft as i64;
-        f.n = (f.n + 1).min(AIR_MOST);
-    }
+    });
     charge(COST_STEP * world.en_len as i64);
     if f.n == 0 {
         return f;
