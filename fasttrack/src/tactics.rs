@@ -1125,7 +1125,7 @@ pub fn stage_for(goal: i64, from: i64) -> i64 {
 
 /// C-01 guardrail 2: the own vehicle factory whose footprint or exit
 /// (3 cells of its cell) `cell` is in.
-fn near_factory(world: &WorldView, cell: i64) -> Option<i64> {
+pub(crate) fn near_factory(world: &WorldView, cell: i64) -> Option<i64> {
     world.own_bld[..world.own_bld_len]
         .iter()
         .find(|b| crate::production::class(b.ty).role == crate::econ::B_WARFACTORY && dist2(b.cell, cell) <= 9)

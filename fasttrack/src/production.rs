@@ -1068,6 +1068,9 @@ pub struct Prod {
     /// bunker types are buildable (0 tank bunker, 1 battle bunker), read
     /// with the other types.
     pub post_build: (i64, i64, i32, i32),
+    purchase_factory: i64,
+    pub post_factory: i64,
+    post_primary: i64,
     pub post_ok: [bool; 2],
     /// Thinks a defense was held back by its class cap (item 20).
     pub towers_capped: i32,
@@ -1268,6 +1271,9 @@ impl Prod {
         factories: 0,
         e: crate::econ_e::EState::EMPTY,
         post_build: (0, 0, 0, 0),
+        purchase_factory: 0,
+        post_factory: 0,
+        post_primary: 0,
         post_ok: [false; 2],
         towers_capped: 0,
         reactor_wanted: 0,
@@ -1421,13 +1427,30 @@ fn super_owned(prod: &Prod, world: &WorldView, ty: i64) -> bool {
     prod.fq[K_BUILDING as usize][0] == ty || world.own_bld[..world.own_bld_len].iter().any(|b| b.ty == ty)
 }
 
-fn read_factories(prod: &mut Prod, me: House) {
+fn select_vehicle_factory(me: House, peer: i64, target: i64) -> bool {
+    let Some(pair) = prod_logic::primary_sequence(peer, target) else { return false };
+    order(me, &Order::new(Command::TogglePrimaryFactory, 0, 0, &pair.map(Techno)))
+}
+
+fn read_factories(prod: &mut Prod, me: House, world: &WorldView) {
     for k in 0..KINDS {
         for j in 0..4 {
             prod.fq[k][j] = get(me, FACTORY_PROPS[k][j]).unwrap_or(0);
         }
     }
     charge(COST_GET * 24);
+    if prod.post_primary != 0 && prod.queued(K_VEHICLE) == 0 {
+        // Re-read the home producer in case a factory fell during the build.
+        let home = crate::operations::bunker::factory_in_zone(world, world.home_zone);
+        let island = prod.post_primary;
+        if !world.own_bld[..world.own_bld_len].iter().any(|b| b.handle == island)
+            || home.is_none_or(|h| h == island || select_vehicle_factory(me, island, h)) {
+            prod.j_primary_set = if world.own_bld[..world.own_bld_len].iter().any(|b| b.handle == island) {
+                home.unwrap_or(0)
+            } else { 0 };
+            prod.post_primary = 0;
+        }
+    }
 }
 
 fn order(me: House, o: &Order) -> bool {
@@ -1578,7 +1601,7 @@ pub fn exit_check(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
         let role = class(bb.ty).role;
         let keep = type_info(bb.ty).has(F_YARD) || matches!(role, B_WARFACTORY | B_BARRACKS | B_REFINERY | B_SUPER | B_NAVAL_YARD | B_AIRFIELD);
         let what = if free != 0 {
-            if attempted { continue; }
+            if attempted || prod.post_primary != 0 { continue; }
             attempted = true;
             match prod.ensure_primary(me, free) {
                 None => continue,
@@ -2045,7 +2068,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         prod.prof |= 1 << 1;
         prod.next_types = frame + 150;
     }
-    read_factories(prod, me);
+    read_factories(prod, me, world);
     for (h, f) in prod.heads.iter_mut().zip(&prod.fq) {
         h.observe(f[0]);
     }
@@ -2583,7 +2606,11 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         rq.mcv = mcv;
         rq.asked[2] = asked;
         rq.harv_short = harv_short;
-        let pick = econ::vehicle_pick(matches!(mcv, Some((MCV_REBUILD, _))), harv_short, asked.is_some(), mcv.is_some(), econ_expand, threatened);
+        let pick = if asked.is_some_and(|a| a.op == crate::operations::OP_POST) && !matches!(mcv, Some((MCV_REBUILD, _))) {
+            VehPick::Ask
+        } else {
+            econ::vehicle_pick(matches!(mcv, Some((MCV_REBUILD, _))), harv_short, asked.is_some(), mcv.is_some(), econ_expand, threatened)
+        };
         // (r6-fix diagnostics: the r6 order put the asks first.)
         if econ_expand && pick != VehPick::Expansion {
             prod.expand_lost_ask += 1;
@@ -2822,6 +2849,11 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
             if purpose != MCV_REBUILD {
                 prod.next_site = prod.expand_site;
             }
+        }
+        if QKIND[q] == K_VEHICLE {
+            prod.purchase_factory = if rq.asked[2].is_some_and(|a| a.ty == ty && a.op == crate::operations::OP_POST) {
+                prod.post_factory
+            } else { 0 };
         }
         prod.purchases[q] = (ty, cost, c.dec);
     }
@@ -3913,6 +3945,12 @@ pub fn drain(prod: &mut Prod, world: &WorldView, me: House, s: usize) {
         let (ty, cost, priority) = prod.purchases[q];
         if ty == 0 { continue; }
         let kind = QKIND[q];
+        if kind == K_VEHICLE && prod.purchase_factory != 0 && prod.post_primary == 0
+            && let Some(home) = crate::operations::bunker::factory_in_zone(world, world.home_zone)
+            && select_vehicle_factory(me, home, prod.purchase_factory) {
+            prod.post_primary = prod.purchase_factory;
+            prod.j_primary_set = prod.post_primary;
+        }
         let submitted = order(me, &Order::queue_production(TypeRef(ty)));
         #[cfg(not(feature = "play"))]
         prod_log::submitted(s, q, submitted);

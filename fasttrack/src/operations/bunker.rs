@@ -4,7 +4,7 @@
 //! Tank bunker (Yuri `NATBNK`, user 12-19):
 //! - Counted per ground area: an area is a `Zone_Crusher` zone (only
 //!   completely separate land counts as another area); each area gets
-//!   `area / AREA_PER_BUNKER` bunkers, 1..`MOST_PER_ZONE` (draft constant,
+//!   `area / 2000` bunkers, 1..`MOST_PER_ZONE` (draft constant,
 //!   FASTTRACK §9b item 5).
 //! - Filled with a Gatling tank; a Rhino or Prism tank only when we hold
 //!   such a tank of another side (they are only fill types, never asked
@@ -54,11 +54,13 @@
 //! fill is read as the tank standing on the bunker, still; the battle
 //! bunker's crew as its `PassengerCount`.
 
+mod entry;
+use entry::{Step, approach, stop_targets};
 use vera20k_sdk::get;
 use vera20k_sdk::prelude::*;
 use vera20k_sdk::Rules;
 
-use super::{OP_ATTACK, OP_EMERGENCY, OP_HOME, OP_POOL, OP_POST, OP_RESERVE, Ops};
+use super::{OP_AA, OP_ATTACK, OP_EMERGENCY, OP_POOL, OP_POST, Ops};
 use crate::exec::{COST_GET, COST_STEP, Exec, charge};
 use crate::perception::WorldView;
 use crate::production::{self, Prod};
@@ -80,17 +82,16 @@ const DOG_FROM: i32 = 1800;
 const KEY_NAMES: [&str; 10] = ["GACNST", "NACNST", "GAPILE", "NAHAND", "GAWEAP", "NAWEAP", "GAREFN", "NAREFN", "GATECH", "NATECH"];
 const ALLIED_NAMES: [&str; 2] = ["GACNST", "GAPILE"];
 
-/// Cells of an area per bunker of that area (draft), and the most.
-const AREA_PER_BUNKER: i64 = 2000;
-const MOST_PER_ZONE: i64 = 4;
+
+use entry::MOST_PER_ZONE;
 /// Area survey: `Zone_Crusher` sampled every `SURVEY_STEP` cells over
-/// +-`SURVEY_HALF` around home, `SURVEY_PER_PASS` samples a think.
+/// +-`SURVEY_HALF` around each yard zone, `SURVEY_PER_PASS` samples a think.
 const SURVEY_HALF: i64 = 64;
 const SURVEY_STEP: i64 = 4;
 const SURVEY_PER_PASS: i32 = 160;
-const MAX_POSTS: usize = 20;
+pub const MAX_POSTS: usize = 20;
 const MAX_CREW: usize = 6;
-const MAX_ZONES: usize = 16;
+
 /// Enter orders to a unit not in yet, at most this often.
 const ENTER_EVERY: i32 = 90;
 /// A wanted bunker holds the defense queue this long.
@@ -255,6 +256,7 @@ struct Post {
     crew_n: usize,
     /// Last read: units inside (battle: `PassengerCount`; tank: on it).
     inside: i32,
+    attempt: i32,
     last_enter: i32,
     filled_once: bool,
     /// The standing bunker's own cell, and whether its build-up is over.
@@ -262,7 +264,7 @@ struct Post {
     built: bool,
 }
 
-const POST_EMPTY: Post = Post { kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
+const POST_EMPTY: Post = Post { kind: 0, bunker: 0, site: 0, zone: -1, crew: [0; MAX_CREW], crew_n: 0, inside: 0, attempt: 0, last_enter: 0, filled_once: false, bunker_cell: 0, built: false };
 
 pub struct State {
     posts: [Post; MAX_POSTS],
@@ -271,11 +273,12 @@ pub struct State {
     pending: u8,
     pending_at: i64,
     pending_since: i32,
-    zones: [(i32, i32); MAX_ZONES],
+    zones: [(i32, i32); MAX_AREAS],
     zones_n: usize,
     survey_at: i32,
-    survey_center: i64,
+    centres: [i64; MAX_AREAS],
     surveyed: bool,
+    next_tank: i32,
     next_ask: i32,
     logged: i32,
     /// cap4: the seat (D1 log), next candidate frame, candidate lines.
@@ -314,11 +317,12 @@ impl State {
         pending: 255,
         pending_at: 0,
         pending_since: 0,
-        zones: [(0, 0); MAX_ZONES],
+        zones: [(0, 0); MAX_AREAS],
         zones_n: 0,
         survey_at: 0,
-        survey_center: 0,
+        centres: [0; MAX_AREAS],
         surveyed: false,
+        next_tank: 0,
         next_ask: 0,
         logged: 0,
         seat: 0,
@@ -368,39 +372,34 @@ fn zone_near(cell: i64) -> i32 {
 }
 
 impl State {
-    /// One survey pass; true once the survey is complete.
-    fn survey(&mut self, home: i64) -> bool {
-        if self.surveyed {
-            return true;
-        }
-        if self.survey_center == 0 {
-            self.survey_center = home;
+    // Restart when a new disconnected yard appears. Each zone counts
+    // only its own samples, even where survey windows overlap.
+    fn survey(&mut self, world: &WorldView) {
+        let (list, n) = areas(world);
+        if self.zones_n != n || (0..n).any(|i| (self.zones[i].0, self.centres[i]) != list[i]) {
+            self.zones_n = n;
+            self.survey_at = 0;
+            self.surveyed = false;
+            for (i, &(zone, centre)) in list[..n].iter().enumerate() {
+                self.zones[i] = (zone, 0);
+                self.centres[i] = centre;
+            }
         }
         let w = 2 * SURVEY_HALF / SURVEY_STEP + 1;
-        let total = (w * w) as i32;
-        let (ox, oy) = (cx(self.survey_center) - SURVEY_HALF, cy(self.survey_center) - SURVEY_HALF);
+        let total = n as i32 * (w * w) as i32;
         let end = (self.survey_at + SURVEY_PER_PASS).min(total);
         for i in self.survey_at..end {
-            let (x, y) = (ox + i64::from(i) % w * SURVEY_STEP, oy + i64::from(i) / w * SURVEY_STEP);
-            if x < 1 || y < 1 {
-                continue;
-            }
-            let z = zone_at(cell_at(x, y));
-            if z < 0 {
-                continue;
-            }
-            match self.zones[..self.zones_n].iter().position(|r| r.0 == z) {
-                Some(k) => self.zones[k].1 += 1,
-                None if self.zones_n < MAX_ZONES => {
-                    self.zones[self.zones_n] = (z, 1);
-                    self.zones_n += 1;
-                }
-                None => {}
+            let i = i64::from(i);
+            let k = (i / (w * w)) as usize;
+            let (z, c) = list[k];
+            let x = cx(c) - SURVEY_HALF + i % w * SURVEY_STEP;
+            let y = cy(c) - SURVEY_HALF + i / w % w * SURVEY_STEP;
+            if z >= 0 && x > 0 && y > 0 && zone_at(cell_at(x, y)) == z {
+                self.zones[k].1 += 1;
             }
         }
         self.survey_at = end;
-        self.surveyed = end >= total;
-        self.surveyed
+        self.surveyed = end == total;
     }
 
     fn area(&self, zone: i32) -> i64 {
@@ -408,7 +407,7 @@ impl State {
     }
 
     fn quota(&self, zone: i32) -> i64 {
-        (self.area(zone) / AREA_PER_BUNKER).clamp(1, MOST_PER_ZONE)
+        entry::quota(self.area(zone))
     }
 
     fn crew_has(&self, h: i64) -> bool {
@@ -445,7 +444,7 @@ fn takeable(ops: &Ops, op: u8, any: bool) -> bool {
 
 /// Operations phase, before the allocation (lib.rs): bunkers seen, units
 /// bound and re-bound, fills, crews, production's wanted bunker and asks.
-pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
+pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, exec: &mut Exec, frame: i32) {
     if world.home == 0 {
         return;
     }
@@ -457,7 +456,7 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     ops.ops[OP_POST as usize].launched = true;
     let st = state(s);
     st.seat = s;
-    st.survey(world.home);
+    st.survey(world);
     // the reactor crews follow our cloning vats, working ones
     // only (not building up, not being sold; a failed read: closed).
     const _: () = assert!(post_logic::MODE_ADVANCE == crate::logic::M_ADVANCE && post_logic::MODE_ENGAGE == crate::logic::M_ENGAGE && post_logic::MODE_RETREAT == crate::logic::M_RETREAT);
@@ -494,6 +493,13 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     if !crate::breaker::admit(110_000) {
         return;
     }
+    if st.pending == TANK && frame - st.pending_since > BUILD_WAIT {
+        if let Some(i) = st.posts[..st.n].iter().position(|p| p.kind == TANK && p.bunker == 0) {
+            st.n -= 1;
+            st.posts[i] = st.posts[st.n];
+        }
+        st.pending = 255;
+    }
     bind_crews(st, ops, world, frame);
     if !crate::breaker::admit(100_000) {
         return;
@@ -506,8 +512,17 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
     // A reactor crew waiting (its reactor fell): production builds one
     // (with or without the vats: the crew is units we have).
     let rebuild = st.posts[..st.n].iter().any(|p| p.kind == REACTOR && p.bunker == 0 && p.crew_n > 0);
+    exec.post_count = 0;
     prod.reactor_wanted = if rebuild { t.reactor } else { 0 };
+    for p in &st.posts[..st.n] {
+        if p.kind == TANK && p.crew_n > 0 {
+            exec.post_tanks[exec.post_count] = p.crew[0];
+            exec.post_count += 1;
+        }
+    }
+
     prod.post_build = match st.pending {
+        TANK if st.posts[..st.n].iter().any(|p| p.kind == TANK && p.bunker == 0 && p.crew_n == 0) => (0, 0, 0, 0),
         255 => (0, 0, 0, 0),
         k => (t.bunker[k as usize], st.pending_at, BUILD_PRIORITY, st.pending_since + BUILD_WAIT),
     };
@@ -516,7 +531,6 @@ pub fn plan(s: usize, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: 
 /// Bunkers that fell, and new ones (a battle bunker near a waiting crew's
 /// site takes that crew).
 fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
-    let t = tys();
     let blds = &world.own_bld[..world.own_bld_len];
     let mut k = 0;
     while k < st.n {
@@ -535,7 +549,6 @@ fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
         }
         k += 1;
     }
-    let _ = t;
     for b in blds {
         let Some(kind) = kind_of(b.ty) else { continue };
         if st.posts[..st.n].iter().any(|p| p.bunker == b.handle) {
@@ -543,16 +556,17 @@ fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
         }
         // A new reactor takes the nearest waiting reactor crew, wherever
         // it stood; a battle bunker one within `SITE_CELLS` of its site.
+        let zone = zone_near(b.cell);
         let at = st.posts[..st.n]
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.kind == kind && p.bunker == 0 && (kind == REACTOR || dist2(p.site, b.cell) <= SITE_CELLS * SITE_CELLS))
+            .filter(|(_, p)| p.kind == kind && p.bunker == 0 && match kind { TANK => p.zone == zone, REACTOR => true, _ => dist2(p.site, b.cell) <= SITE_CELLS * SITE_CELLS })
             .min_by_key(|(_, p)| dist2(p.site, b.cell))
             .map(|(k, _)| k);
         let k = match at {
             Some(k) => k,
             None if st.n < MAX_POSTS => {
-                st.posts[st.n] = Post { kind, site: b.cell, zone: zone_near(b.cell), ..POST_EMPTY };
+                st.posts[st.n] = Post { kind, site: b.cell, zone, ..POST_EMPTY };
                 st.n += 1;
                 st.n - 1
             }
@@ -563,7 +577,7 @@ fn sync_posts(st: &mut State, world: &WorldView, frame: i32) {
         st.posts[k].last_enter = 0;
         st.posts[k].bunker_cell = b.cell;
         st.posts[k].built = false;
-        if st.pending == kind {
+        if st.pending == kind && (kind != TANK || at.is_some()) {
             st.pending = 255;
         }
         let zone = st.posts[k].zone;
@@ -630,6 +644,11 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
             // Inside a battle bunker it is off the map: ask the engine.
             let alive = seen || (matches!(p.kind, BATTLE | REACTOR) && get(Techno(h), Prop::Health).map_or(false, |hp| hp > 0));
             if !alive {
+                if p.kind == TANK {
+                    p.attempt = 0;
+                    p.last_enter = 0;
+                    p.inside = 0;
+                }
                 p.crew[j] = p.crew[p.crew_n - 1];
                 p.crew_n -= 1;
                 continue;
@@ -637,6 +656,20 @@ fn bind_crews(st: &mut State, ops: &mut Ops, world: &WorldView, frame: i32) {
             j += 1;
         }
         charge(COST_STEP * (p.crew_n * own.len()) as i64 / 8 + COST_GET * p.crew_n as i64);
+    }
+    // Adopt an existing link before looking for spares. Repair persists
+    // after installation. Guard on the foundation alone is ambiguous.
+    for p in &mut st.posts[..st.n] {
+        if p.kind != TANK || p.bunker == 0 || p.inside > 0 { continue; }
+        charge(COST_GET);
+        if get(Techno(p.bunker), Prop::Mission) != Ok(Mission::Repair as i64) { continue; }
+        charge(COST_STEP * own.len() as i64);
+        if let Some(u) = own.iter().find(|u| !u.moving && u.mission == Mission::Guard as i8
+            && on_foundation(u.cell, p.bunker_cell) && fill_rank(u.ty).is_some()) {
+            p.crew[0] = u.handle;
+            p.crew_n = 1;
+            p.attempt = 0;
+        }
     }
     for k in 0..ops.len {
         let h = ops.roster[k].handle;
@@ -724,8 +757,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let p = st.posts[i];
         let (crew_ty, crew_n) = if p.kind == DOG { (st.dog_ty, want_dogs(st)) } else { crew_of(p.kind) };
         let (want, any) = match p.kind {
-            TANK if p.bunker != 0 => (1usize, true),
-            TANK => (0, false),
+            TANK => (1usize, true),
             DOG => (crew_n, false),
             // idle initiates go into a standing reactor with or without
             // the vats; only the asks below follow the vats.
@@ -734,9 +766,12 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
         let mut have = p.crew_n;
         while have < want {
             // Nearest takeable unit of the best rank in the bunker's area.
-            let mut best = (usize::MAX, i64::MAX, usize::MAX);
+            let mut best = (true, usize::MAX, i64::MAX, usize::MAX);
             for (k, e) in ops.roster[..ops.len].iter().enumerate() {
-                if !takeable(ops, e.op, any) || e.repair_until > frame {
+                // A nearby mobile AA tank is a last resort for an existing
+                // vacancy. The AA planner drops members reassigned here.
+                let aa = p.kind == TANK && p.bunker != 0 && e.op == OP_AA;
+                if (!aa && !takeable(ops, e.op, any)) || e.repair_until > frame {
                     continue;
                 }
                 // A reactor takes idle initiates only: not from a home
@@ -759,15 +794,18 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                     continue;
                 };
                 let d = dist2(u.cell, p.site);
-                if (rank, d) < (best.0, best.1) {
-                    best = (rank, d, k);
+                if aa && (d > 12 * 12 || u.zone != p.zone || u.ty != t.fill[0]) {
+                    continue;
+                }
+                if (aa, rank, d) < (best.0, best.1, best.2) {
+                    best = (aa, rank, d, k);
                 }
             }
             charge(COST_STEP * ops.len as i64);
-            if best.2 == usize::MAX {
+            if best.3 == usize::MAX {
                 break;
             }
-            let e = &mut ops.roster[best.2];
+            let e = &mut ops.roster[best.3];
             e.op = OP_POST;
             e.loan_from = 0;
             e.joined = frame;
@@ -788,7 +826,13 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 } else {
                     st.fills += 1;
                 }
-                let ty = world.own[ops.roster[best.2].idx as usize].ty;
+                let u = &world.own[ops.roster[best.3].idx as usize];
+                // Let the engine finish undocking a new vehicle. An Enter
+                // during the factory exit can strand it inside the building.
+                if crate::tactics::near_factory(world, u.cell).is_some() {
+                    st.posts[i].last_enter = frame;
+                }
+                let ty = u.ty;
                 fill_cands(st.seat, ops, world, &p, any, ty, frame);
                 let mut buf = [0u8; 32];
                 let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?");
@@ -798,14 +842,16 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
                 st.log(&line);
             }
         }
-        missing[p.kind as usize] += (want - have) as i32;
+        if p.kind == TANK && have < want {
+            if let Some(factory) = local_factory(world, p.zone) {
+                request_tank(st, prod, factory, frame, t.fill[0]);
+            }
+        } else {
+            missing[p.kind as usize] += (want - have) as i32;
+        }
     }
     if frame >= st.next_ask && missing.iter().any(|&m| m > 0) {
         st.next_ask = frame + ASK_EVERY;
-        if missing[TANK as usize] > 0 && t.fill[0] != 0 {
-            production::ask(prod, t.fill[0], missing[TANK as usize], ASK_PRIORITY, OP_POST, frame);
-            st.asked += missing[TANK as usize];
-        }
         if missing[BATTLE as usize] > 0 && t.conscript != 0 {
             production::ask(prod, t.conscript, missing[BATTLE as usize], ASK_PRIORITY, OP_POST, frame);
             st.asked += missing[BATTLE as usize];
@@ -951,7 +997,7 @@ const CAND_EVERY: i32 = 900;
 /// new one, else a new bunker where an area's quota allows (a tank bunker
 /// only with a spare filler in that area; a battle bunker only with
 /// money for it and its full crew).
-fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32) {
+fn decide(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame: i32) {
     let t = tys();
     if st.pending != 255 {
         if frame - st.pending_since > BUILD_WAIT {
@@ -999,22 +1045,56 @@ fn decide(st: &mut State, ops: &Ops, world: &WorldView, prod: &Prod, frame: i32)
             let side = 4 * ((k + 1) / 2) * if k % 2 == 0 { 1 } else { -1 };
             cell_at(cx(front) - dy * side / d, cy(front) + dx * side / d)
         };
-        // Spare fillers in this area (pool, home guard, reserve).
-        let spare = ops.roster[..ops.len]
-            .iter()
-            .filter(|e| {
-                let u = &world.own[e.idx as usize];
-                matches!(e.op, OP_POOL | OP_HOME | OP_RESERVE) && u.handle == e.handle && fill_rank(u.ty).is_some() && u.zone == zone && !st.crew_has(u.handle)
-            })
-            .count() as i64;
+        // Include gathering units but never a launched attack.
+        let at = anchor_for(TANK, tanks);
+        let mut spare = 0;
+        let mut best = None;
+        for (i, e) in ops.roster[..ops.len].iter().enumerate() {
+            let u = &world.own[e.idx as usize];
+            if u.handle != e.handle || u.zone != zone || u.hp < 50 || u.carried || e.repair_until > frame
+                || !entry::spare(takeable(ops, e.op, true), st.crew_has(u.handle)) {
+                continue;
+            }
+            if let Some(rank) = fill_rank(u.ty) {
+                spare += 1;
+                let key = (rank, dist2(u.cell, at), i);
+                best = Some(best.map_or(key, |old| key.min(old)));
+            }
+        }
         charge(COST_STEP * ops.len as i64);
         if log_cands && prod.post_ok[TANK as usize] {
             count_cands(st, world, TANK, zone, quota, tanks, spare, anchor_for(TANK, tanks), frame);
         }
-        if prod.post_ok[TANK as usize] && tanks < quota && spare > 0 {
+        if prod.post_ok[TANK as usize] && zone >= 0 && tanks < quota && st.n < MAX_POSTS
+            && !st.posts[..st.n].iter().any(|p| p.kind == TANK && p.inside == 0) {
+            let factory = if best.is_none() { local_factory(world, zone) } else { None };
+            let i = match entry::prepare(best.map(|(_, _, i)| i), factory) {
+                entry::Plan::Reserve(i) => i,
+                entry::Plan::Train(factory) => {
+                    request_tank(st, prod, factory, frame, t.fill[0]);
+                    continue;
+                }
+                entry::Plan::Wait => continue,
+            };
+            let ty = world.own[ops.roster[i].idx as usize].ty;
+            let mut post = Post { kind: TANK, zone, site: at, crew_n: 1, ..POST_EMPTY };
+            fill_cands(st.seat, ops, world, &post, true, ty, frame);
+            let e = &mut ops.roster[i];
+            e.op = OP_POST;
+            e.loan_from = 0;
+            e.joined = frame;
+            post.crew[0] = e.handle;
+            st.posts[st.n] = post;
+            st.n += 1;
+            st.claims += 1;
+            st.fills += 1;
+
+            let mut buf = [0u8; 32];
+            let name = vera20k_sdk::name_of(NameKind::TechnoType, TypeRef(ty).id(), &mut buf).unwrap_or("?");
+            st.log(Line::new().text("SC post reserve f=").num(i64::from(frame)).text(" ty=").text(name));
             let k = tanks;
             st.pending = TANK;
-            st.pending_at = anchor_for(TANK, k);
+            st.pending_at = at;
             st.pending_since = frame;
             st.builds[TANK as usize] += 1;
             st.log(Line::new().text("SC post build f=").num(i64::from(frame)).text(" tank at ").cell(st.pending_at).kv("zone", i64::from(zone)).kv("area", st.area(zone)).kv("quota", quota).kv("have", k).kv("spare", spare));
@@ -1100,7 +1180,7 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
                 if dist2(u.cell, spot) <= 2 {
                     at += 1;
                 } else if !u.moving && u.mission != Mission::Attack as i8 {
-                    exec.issue(h, Command::Move, spot, frame, false);
+                    exec.issue_post(h, Command::Move, spot, frame, false);
                 }
             }
             charge(COST_STEP * (p.crew_n * world.own_len) as i64 / 8);
@@ -1115,13 +1195,9 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
                 continue;
             }
             if p.bunker == 0 {
-                if !u.moving && dist2(u.cell, p.site) > 16 {
-                    exec.issue(h, Command::Move, p.site, frame, false);
+                if !u.moving && dist2(u.cell, p.site) > if p.kind == TANK { 2 } else { 16 } {
+                    exec.issue_post(h, Command::Move, p.site, frame, false);
                 }
-                continue;
-            }
-            if p.kind == TANK && on_foundation(u.cell, p.bunker_cell) && !u.moving && u.mission == Mission::Guard as i8 {
-                inside += 1;
                 continue;
             }
             // An Enter into a bunker still building up is dropped.
@@ -1132,13 +1208,55 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
                     continue;
                 }
             }
+            if p.kind == TANK {
+                charge(COST_GET);
+                let installing = get(Techno(p.bunker), Prop::Mission) == Ok(Mission::Repair as i64);
+                let on = on_foundation(u.cell, p.bunker_cell);
+                let guard = !u.moving && u.mission == Mission::Guard as i8;
+                // Keep a confirmed link through firing and transient mission
+                // changes. A pre-existing installation also needs a deadline.
+                if installing && p.attempt == 0 { p.attempt = frame; }
+                let age = if p.attempt == 0 { 0 } else { frame - p.attempt };
+                match approach(on, guard || p.inside > 0, installing, dist2(u.cell, p.bunker_cell), age) {
+                    Step::Inside => {
+                        inside = 1;
+                        p.attempt = 0;
+                        continue;
+                    }
+                    Step::Wait => continue,
+                    Step::Reset => {
+                        for h in stop_targets(h, p.bunker) {
+                            exec.issue_post(h, Command::Stop, 0, frame, true);
+                        }
+                        p.attempt = 0;
+                        p.last_enter = frame;
+                        continue;
+                    }
+                    Step::Leave => {
+                        if !u.moving && frame - p.last_enter >= ENTER_EVERY {
+                            let c = p.bunker_cell;
+                            for (dx, dy) in [(-2, 0), (0, -2), (4, 0), (0, 4)] {
+                                let dest = cell_at(cx(c) + dx, cy(c) + dy);
+                                if zone_at(dest) == p.zone {
+                                    exec.issue_post(h, Command::Move, dest, frame, true);
+                                    p.last_enter = frame;
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Step::Enter => {}
+                }
+            }
             // A reactor takes one initiate at a time: ask again sooner.
             if frame - p.last_enter >= if p.kind == REACTOR { ENTER_EVERY / 3 } else { ENTER_EVERY } {
                 // Infantry occupies a battle bunker as a garrison (Mission
                 // Capture, the player's occupy cursor); an Enter there is
                 // never carried out (smoke d-bbunk-1: 43 Enters, nobody in).
                 let cmd = if p.kind == BATTLE { Command::CaptureBuilding } else { Command::Enter };
-                exec.issue(h, cmd, p.bunker, frame, true);
+                if p.kind == TANK && p.attempt == 0 { p.attempt = frame; }
+                exec.issue_post(h, cmd, p.bunker, frame, true);
                 ordered = true;
             }
         }
@@ -1160,7 +1278,7 @@ pub fn tactics(s: usize, world: &WorldView, exec: &mut Exec, frame: i32) {
             }
             if inside > 0 {
                 p.filled_once = true;
-            } else if p.filled_once || p.crew_n > 0 {
+            } else if p.kind == TANK || p.filled_once || p.crew_n > 0 {
                 st.empty_frames += tac;
             }
             p.inside = inside;
@@ -1204,7 +1322,7 @@ pub fn status(s: usize, frame: i32) {
         }
         match p.kind {
             TANK => {
-                tank += 1;
+                tank += i64::from(p.bunker != 0);
                 tank_in += i64::from(p.inside > 0);
             }
             BATTLE => {
@@ -1256,4 +1374,28 @@ pub fn status(s: usize, frame: i32) {
     // cap4 item 2 (the status line is at its 240 bytes): the reserved crew
     // still to come, and the posts' units the claim rule kept from others.
     Line::new().text("SC post crew f=").num(i64::from(frame)).kv("seat", s as i64).kv("short", short).kv("cloning", i64::from(st.cloning)).log();
+}
+
+// A new vehicle cannot drive across the gap between positions.
+// Zero selects the normal home queue. A disconnected yard needs a
+// specific local producer, or must wait for a captured vehicle.
+fn local_factory(world: &WorldView, zone: i32) -> Option<i64> {
+    factory_in_zone(world, zone).map(|h| if zone == world.home_zone { 0 } else { h })
+}
+
+pub(crate) fn factory_in_zone(world: &WorldView, zone: i32) -> Option<i64> {
+    if zone < 0 { return None; }
+    charge(COST_STEP * world.own_bld_len as i64);
+    world.own_bld[..world.own_bld_len].iter()
+        .find(|b| production::class(b.ty).role == crate::econ::B_WARFACTORY && zone_near(b.cell) == zone)
+        .map(|b| b.handle)
+}
+
+fn request_tank(st: &mut State, prod: &mut Prod, factory: i64, frame: i32, ty: i64) {
+    if frame >= st.next_tank && ty != 0 && prod.queued(crate::econ::K_VEHICLE) != ty {
+        prod.post_factory = factory;
+        production::ask(prod, ty, 1, 150, OP_POST, frame);
+        st.next_tank = frame + ASK_EVERY;
+        st.asked += 1;
+    }
 }

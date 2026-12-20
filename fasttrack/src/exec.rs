@@ -160,6 +160,9 @@ const BUCKET_EMPTY: Bucket = Bucket {
 
 /// One seat's order batch and its memory of the last order per unit.
 pub struct Exec {
+    // Final guard against stale squad, rescue or repair orders.
+    pub post_tanks: [i64; crate::operations::bunker::MAX_POSTS],
+    pub post_count: usize,
     memo: [Memo; MEMO],
     // Provisional same-pass decisions are visible to ordered_now and
     // last_target, never to the next batch after a rejected command.
@@ -201,6 +204,8 @@ pub struct Exec {
 
 impl Exec {
     pub const EMPTY: Self = Self {
+        post_tanks: [0; crate::operations::bunker::MAX_POSTS],
+        post_count: 0,
         memo: [MEMO_EMPTY; MEMO],
         staged: [MEMO_EMPTY; MEMO],
         cursor: crate::commit::Cursor::EMPTY,
@@ -318,6 +323,14 @@ impl Exec {
     /// Queues `command` at `target` for unit `handle`, unless it was given
     /// that same order within `reissue_frames` (or `force`).
     pub fn issue(&mut self, handle: i64, command: Command, target: i64, frame: i32, force: bool) {
+        if self.post_tanks[..self.post_count].contains(&handle) {
+            return;
+        }
+        self.issue_post(handle, command, target, frame, force);
+    }
+
+    /// Only the post controller can route orders past the tank reservation.
+    pub fn issue_post(&mut self, handle: i64, command: Command, target: i64, frame: i32, force: bool) {
         if command == Command::Attack && (self.banned(target, frame)
             || crate::perception::disguise::blocked(target, frame)) {
             meter().blocked_hit += 1;

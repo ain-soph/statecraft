@@ -338,6 +338,13 @@ pub fn ensure_primary(current: &mut i64, factory: i64, send: impl FnOnce() -> bo
     Some(ok)
 }
 
+/// Command 24 toggles a primary off, or selects a non-primary and
+/// clears its peers. Touching a distinct peer first guarantees the
+/// destination is off, even if it was primary before the request.
+pub fn primary_sequence(peer: i64, destination: i64) -> Option<[i64; 2]> {
+    (peer != 0 && destination != 0 && peer != destination).then_some([peer, destination])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +360,23 @@ mod tests {
         assert_eq!(ensure_primary(&mut current, 52, || panic!("duplicate switch")), None);
         assert_eq!(ensure_primary(&mut current, 41, || true), Some(true));
         assert_eq!(current, 41);
+    }
+
+    #[test]
+    fn island_vehicle_restores_home_even_when_already_primary() {
+        let (home, island) = (23, 47);
+        for initial in [0, home, island, 71] {
+            for (peer, target) in [(home, island), (island, home)] {
+                let mut primary = initial;
+                for h in primary_sequence(peer, target).unwrap() {
+                    primary = if primary == h { 0 } else { h };
+                }
+                assert_eq!(primary, target);
+            }
+        }
+        assert_eq!(primary_sequence(home, home), None);
+        assert_eq!(primary_sequence(0, island), None);
+        assert_eq!(primary_sequence(island, 0), None);
     }
 
     type Q = Queue<u8>;

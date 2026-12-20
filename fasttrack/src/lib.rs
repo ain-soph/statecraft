@@ -530,7 +530,7 @@ fn tick() {
             prof!("p6.claim");
             // ft/d-defense items 5, 3: bunkers and the units bound to them.
             if crate::breaker::admit(150_000) {
-                operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, frame);
+                operations::bunker::plan(s, &mut seat.ops, &seat.world, &mut seat.prod, &mut seat.exec, frame);
             }
             prof!("p6.post");
             // ft/d-defense item 7: the home guard's size, tanks first.

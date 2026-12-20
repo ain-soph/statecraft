@@ -50,3 +50,5 @@ pub mod loss_join;
 pub mod slot;
 #[path = "../../src/perception/mirage.rs"]
 pub mod mirage;
+#[path = "../../src/operations/bunker/entry.rs"]
+pub mod bunker_entry;
