@@ -1,5 +1,4 @@
-//! Stable 8-cell buckets. Counts become exclusive ends, then reverse
-//! scatter turns them into starts without a second 1600-entry cursor.
+//! Incremental 8-cell buckets. Query masks restore snapshot order.
 pub const SIDE: usize = 40;
 pub const CELLS: usize = SIDE * SIDE;
 
@@ -11,12 +10,14 @@ pub fn block(x: i64, y: i64) -> usize {
     SIDE * axis(y) + axis(x)
 }
 
-pub struct Buckets<const N: usize> {
+#[cfg(test)]
+struct Reference<const N: usize> {
     head: [u16; CELLS + 1],
     idx: [u16; N],
 }
 
-impl<const N: usize> Buckets<N> {
+#[cfg(test)]
+impl<const N: usize> Reference<N> {
     pub const EMPTY: Self = Self {
         head: [0; CELLS + 1],
         idx: [0; N],
@@ -81,6 +82,77 @@ impl<const N: usize> Buckets<N> {
     }
 }
 
+// One-based links leave zero as the empty sentinel. The occupancy
+// mask skips empty columns even for large, sparse neighbourhoods.
+pub struct Buckets<const N: usize> {
+    occupied: [u64; SIDE],
+    head: [u16; CELLS],
+    next: [u16; N],
+    prev: [u16; N],
+}
+
+impl<const N: usize> Buckets<N> {
+    pub const EMPTY: Self = Self {
+        occupied: [0; SIDE],
+        head: [0; CELLS],
+        next: [0; N],
+        prev: [0; N],
+    };
+
+    fn insert(&mut self, k: usize, i: usize) {
+        let first = self.head[k];
+        let id = i as u16 + 1;
+        if first == 0 {
+            self.occupied[k / SIDE] |= 1 << (k % SIDE);
+        } else {
+            self.prev[first as usize - 1] = id;
+        }
+        self.prev[i] = 0;
+        self.next[i] = first;
+        self.head[k] = id;
+    }
+
+    fn remove(&mut self, k: usize, i: usize) {
+        let (prev, next) = (self.prev[i], self.next[i]);
+        if prev == 0 {
+            self.head[k] = next;
+            if next == 0 {
+                self.occupied[k / SIDE] &= !(1 << (k % SIDE));
+            }
+        } else {
+            self.next[prev as usize - 1] = next;
+        }
+        if next != 0 {
+            self.prev[next as usize - 1] = prev;
+        }
+    }
+
+    pub fn near(&self, x: i64, y: i64, radius: i64) -> Candidates {
+        const { assert!(N <= 512 && SIDE < 64) };
+        let r = radius.saturating_abs();
+        let left = axis(x.saturating_sub(r));
+        let right = axis(x.saturating_add(r)) + 1;
+        let mask = (1u64 << right) - (1u64 << left);
+        let mut result = Candidates {
+            words: [0; 8],
+            word: 0,
+        };
+        for row in axis(y.saturating_sub(r))..=axis(y.saturating_add(r)) {
+            let mut cols = self.occupied[row] & mask;
+            while cols != 0 {
+                let mut id = self.head[row * SIDE + cols.trailing_zeros() as usize];
+                cols &= cols - 1;
+                while id != 0 {
+                    let i = id as usize - 1;
+                    result.words[i / 64] |= 1 << (i % 64);
+                    id = self.next[i];
+                }
+            }
+        }
+        result
+    }
+}
+
 // Restore source order across buckets before applying any local cap.
 pub struct Candidates {
     words: [u64; 8],
@@ -108,7 +180,7 @@ mod tests {
     use super::*;
 
     fn compare<const N: usize>(point: impl Fn(usize) -> (i64, i64)) {
-        let mut buckets = Buckets::<N>::EMPTY;
+        let mut buckets = Reference::<N>::EMPTY;
         let key = |i| {
             let (x, y) = point(i);
             block(x, y)
@@ -175,6 +247,7 @@ pub const HARVESTER: u8 = 32;
 // Low two bits are HIT_GROUND and HIT_AIR. Cell components are SDK u16.
 pub struct Rows<const N: usize> {
     pub buckets: Buckets<N>,
+    pub len: usize,
     pub x: [u16; N],
     pub y: [u16; N],
     pub flags: [u8; N],
@@ -189,6 +262,7 @@ pub struct Rows<const N: usize> {
 impl<const N: usize> Rows<N> {
     const EMPTY: Self = Self {
         buckets: Buckets::EMPTY,
+        len: 0,
         x: [0; N],
         y: [0; N],
         flags: [0; N],
@@ -205,6 +279,17 @@ impl<const N: usize> Rows<N> {
     pub fn key(&self, i: usize) -> usize {
         block(self.x[i].into(), self.y[i].into())
     }
+    pub fn position(&mut self, i: usize, x: u16, y: u16) -> bool {
+        if (self.x[i], self.y[i]) != (x, y) {
+            if self.key(i) != block(x.into(), y.into()) {
+                return false;
+            }
+            self.x[i] = x;
+            self.y[i] = y;
+        }
+        true
+    }
+
     pub fn record(
         &mut self,
         i: usize,
@@ -216,6 +301,7 @@ impl<const N: usize> Rows<N> {
         speed: u8,
         threat: bool,
     ) -> usize {
+        self.len = self.len.max(i + 1);
         self.x[i] = x;
         self.y[i] = y;
         self.flags[i] = flags;
@@ -227,7 +313,7 @@ impl<const N: usize> Rows<N> {
         self.threats += u16::from(threat);
         self.threat_rank[i] = if threat { self.threats } else { 0 };
         let k = self.key(i);
-        self.buckets.count(k);
+        self.buckets.insert(k, i);
         k
     }
 }
@@ -243,6 +329,8 @@ pub struct Buf {
     pub def_rank: [u16; 320],
     pub defs: u16,
     pub grid: [[i64; 3]; CELLS],
+    contributors: [u16; CELLS],
+    weighted: [i64; 320],
     pub grid_set: [u64; 25],
 }
 impl Buf {
@@ -257,20 +345,73 @@ impl Buf {
         def_rank: [0; 320],
         defs: 0,
         grid: [[0; 3]; CELLS],
+        contributors: [0; CELLS],
+        weighted: [0; 320],
         grid_set: [0; 25],
     };
-    pub fn clear(&mut self) {
+    // Prefix counters follow the page cursor. Spatial state survives
+    // interrupted passes, including rows already appended or removed.
+    pub fn begin(&mut self) {
         self.seat = 0;
-        self.epoch = 0;
-        self.en.buckets.clear();
-        self.bld.buckets.clear();
         self.air_n = 0;
         self.en.threats = 0;
         self.bld.threats = 0;
         self.defs = 0;
-        self.grid.as_flattened_mut().fill(0);
-        self.grid_set.fill(0);
     }
+
+    fn withdraw(&mut self, k: usize) {
+        self.contributors[k] -= 1;
+        if self.contributors[k] == 0 {
+            self.grid_set[k / 64] &= !(1 << (k % 64));
+        }
+    }
+
+    pub fn remove_unit(&mut self, i: usize) {
+        let k = self.en.key(i);
+        self.en.buckets.remove(k, i);
+        if self.en.flags[i] & ARMED != 0 {
+            self.grid[k][0] -= self.en.value[i];
+            self.grid[k][2] -= self.en.value[i] * i64::from(self.en.speed[i].max(1));
+            self.withdraw(k);
+        }
+    }
+
+    pub fn remove_building(&mut self, i: usize) {
+        let k = self.bld.key(i);
+        self.bld.buckets.remove(k, i);
+        if self.bld.flags[i] & DEFENSE != 0 {
+            self.grid[k][1] -= self.weighted[i];
+            self.withdraw(k);
+        }
+    }
+
+    pub fn retain_unit(&mut self, i: usize) {
+        let f = self.en.flags[i];
+        if f & (ARMED | 1) == ARMED | 1 {
+            self.en.threats += 1;
+            if self.en.threat_rank[i] != self.en.threats {
+                self.en.threat_rank[i] = self.en.threats;
+            }
+        }
+        if f & AIR != 0 {
+            if self.air_idx[self.air_n] != i as u16 {
+                self.air_idx[self.air_n] = i as u16;
+            }
+            self.air_n += 1;
+        }
+    }
+
+    pub fn retain_building(&mut self, i: usize) {
+        if self.bld.flags[i] & DEFENSE != 0 {
+            self.bld.threats += 1;
+            self.bld.threat_rank[i] = self.bld.threats;
+            if self.bld.flags[i] & 1 != 0 {
+                self.defs += 1;
+                self.def_rank[i] = self.defs;
+            }
+        }
+    }
+
     pub fn unit(
         &mut self,
         i: usize,
@@ -296,6 +437,7 @@ impl Buf {
             self.air_n += 1;
         }
         if flags & ARMED != 0 {
+            self.contributors[k] += 1;
             self.grid_set[k / 64] |= 1 << (k % 64);
             self.grid[k][0] += value;
             self.grid[k][2] += value * i64::from(speed.max(1));
@@ -325,8 +467,10 @@ impl Buf {
             0
         };
         if defense {
+            self.contributors[k] += 1;
             self.grid_set[k / 64] |= 1 << (k % 64);
-            self.grid[k][1] += raw * weight / 100;
+            self.weighted[i] = raw * weight / 100;
+            self.grid[k][1] += self.weighted[i];
         }
     }
     // None selects ground danger, which excludes aircraft and ignores fire.
@@ -420,14 +564,6 @@ fn brutal_and_global_ranks_match_source_scans() {
                 0,
                 155,
             );
-        }
-    }
-    b.en.buckets.prefix(0, CELLS);
-    b.bld.buckets.prefix(0, CELLS);
-    for i in (0..480).rev() {
-        b.en.buckets.scatter(b.en.key(i), i);
-        if i < 320 {
-            b.bld.buckets.scatter(b.bld.key(i), i);
         }
     }
     assert!(
@@ -548,12 +684,7 @@ fn focus_skips_and_retreat_ties_match_linear() {
     };
     for i in 0..480 {
         let (x, y) = xy(i);
-        b.count(block(x, y));
-    }
-    b.prefix(0, CELLS);
-    for i in (0..480).rev() {
-        let (x, y) = xy(i);
-        b.scatter(block(x, y), i);
+        b.insert(block(x, y), i);
     }
     let trace = |indices: &mut dyn Iterator<Item = usize>| {
         let mut checked = Vec::new();
@@ -589,4 +720,79 @@ fn focus_skips_and_retreat_ties_match_linear() {
     assert_eq!(expected.3, (16, 2));
     assert!(!expected.1.is_empty());
     assert_eq!(trace(&mut b.near(16, 16, 4)), expected);
+}
+
+#[test]
+fn interrupted_updates_match_rebuilt_buckets() {
+    let mut b = Buf::EMPTY;
+    let mut reference = Reference::<480>::EMPTY;
+    let mut keys = [0; 480];
+    for (frame, n) in [480, 270, 300, 300, 50, 0, 480].into_iter().enumerate() {
+        b.begin();
+        reference.clear();
+        while b.en.len > n {
+            b.en.len -= 1;
+            b.remove_unit(b.en.len);
+        }
+        let mut expected = [[0i64; 3]; CELLS];
+        let mut occupied = [0u64; 25];
+        let mut threats = 0;
+        let mut air = Vec::new();
+        for i in 0..n {
+            let x = if i % 3 == 0 {
+                frame
+            } else {
+                (17 * i + 5 * frame) % 400
+            };
+            let y = if i % 3 == 0 { 1 } else { (7 * i) % 400 };
+            let k = block(x as i64, y as i64);
+            keys[i] = k;
+            reference.count(k);
+            let f = match (i + frame / 2) % 4 {
+                0 => 0,
+                1 => AIR,
+                _ => ARMED | 1,
+            };
+            if f & AIR != 0 {
+                air.push(i as u16);
+            }
+            if f & ARMED != 0 {
+                threats += 1;
+                expected[k][0] += i as i64;
+                expected[k][2] += 3 * i as i64;
+                occupied[k / 64] |= 1 << (k % 64);
+            }
+            if i < b.en.len && b.en.flags[i] == f && b.en.position(i, x as u16, y as u16) {
+                b.retain_unit(i);
+            } else {
+                if i < b.en.len {
+                    b.remove_unit(i);
+                }
+                b.unit(i, x as u16, y as u16, f, i as i64, 0, 3);
+            }
+            assert_eq!(
+                b.en.threat_rank[i],
+                if f & ARMED != 0 { threats } else { 0 }
+            );
+            if frame == 1 && i == 100 {
+                break;
+            }
+        }
+        if frame == 1 {
+            continue;
+        }
+        assert_eq!(b.grid, expected);
+        assert_eq!(b.grid_set, occupied);
+        assert_eq!(&b.air_idx[..b.air_n], air);
+        reference.prefix(0, CELLS);
+        for i in (0..n).rev() {
+            reference.scatter(keys[i], i);
+        }
+        for k in 0..CELLS {
+            let (x, y) = ((k % SIDE * 8) as i64, (k / SIDE * 8) as i64);
+            for r in [0, 9, 40] {
+                assert!(b.en.buckets.near(x, y, r).eq(reference.near(x, y, r)));
+            }
+        }
+    }
 }

@@ -1,5 +1,5 @@
 //! Single-threaded split schedule. Only p1/p2 borrow the builder mutably.
-//! Holding a published view also pins its slot until the query finishes.
+//! Hide the single mutable grid until both row sets are reconciled.
 use crate::{
     params::p,
     perception::WorldView,
@@ -9,16 +9,18 @@ use crate::{
 use core::cell::{Ref, RefCell};
 
 struct Builder {
-    bufs: [Buf; 2],
-    active: u8,
+    buf: Buf,
+    units: [(i64, i64, u8); 480],
+    buildings: [(i64, i64, u8, i32, i32, i32, i32, bool); 320],
     seat: usize,
     epoch: i32,
     stage: u8,
     at: usize,
 }
 static mut STATE: RefCell<Builder> = RefCell::new(Builder {
-    bufs: [Buf::EMPTY, Buf::EMPTY],
-    active: 0,
+    buf: Buf::EMPTY,
+    units: [(0, 0, 0); 480],
+    buildings: [(0, 0, 0, 0, 0, 0, 0, false); 320],
     seat: 0,
     epoch: 0,
     stage: 0,
@@ -31,17 +33,15 @@ fn state() -> &'static RefCell<Builder> {
 pub fn reset() {
     let mut s = state().borrow_mut();
     s.seat = 0;
-    for b in &mut s.bufs {
-        b.seat = 0;
-    }
+    s.buf = Buf::EMPTY;
 }
 pub fn get(w: &WorldView) -> Option<Ref<'static, Buf>> {
     let s = state().borrow();
-    let b = &s.bufs[s.active as usize];
+    let b = &s.buf;
     if b.seat == 0 || b.seat != w.grid_seat || b.epoch != w.frame + 1 {
         return None;
     }
-    Some(Ref::map(s, |s| &s.bufs[s.active as usize]))
+    Some(Ref::map(s, |s| &s.buf))
 }
 pub fn run(w: &WorldView, seat: usize, start: bool) {
     if p().shared_grid == 0 {
@@ -51,6 +51,7 @@ pub fn run(w: &WorldView, seat: usize, start: bool) {
     if start {
         s.seat = seat + 1;
         s.epoch = w.frame + 1;
+        s.buf.begin();
         s.stage = 0;
         s.at = 0;
     }
@@ -88,94 +89,103 @@ pub fn run(w: &WorldView, seat: usize, start: bool) {
 }
 impl Builder {
     fn page(&mut self, w: &WorldView) -> bool {
-        let back = self.active ^ 1;
-        let b = &mut self.bufs[back as usize];
-        match self.stage {
-            0 => b.clear(),
-            1 => {
-                let n = w.en_len + w.en_bld_len;
-                let end = (self.at + 12).min(n);
-                while self.at < end {
-                    let i = self.at;
-                    self.at += 1;
-                    let cold = if i < w.en_len {
-                        let u = &w.en[i];
-                        let (range, cold) = crate::squad::kinds::preview_range(u.ty);
-                        let f = u.hits
-                            | ARMED * u8::from(u.armed)
-                            | AIR * u8::from(u.air)
-                            | HARVESTER * u8::from(u.harvester);
-                        b.unit(
-                            i,
-                            cx(u.cell) as u16,
-                            cy(u.cell) as u16,
-                            f,
-                            u.value.into(),
-                            range,
-                            type_info(u.ty).speed as u8,
-                        );
-                        cold
-                    } else {
-                        let j = i - w.en_len;
-                        let e = &w.en_bld[j];
-                        let (range, cold) = crate::squad::kinds::preview_range(e.ty);
-                        let f = type_info(e.ty).hits | DEFENSE * u8::from(e.defense);
-                        b.building(
-                            j,
-                            cx(e.cell) as u16,
-                            cy(e.cell) as u16,
-                            f,
-                            e.cost.into(),
-                            e.hp.into(),
-                            w.enemies[e.owner as usize].fire_pct.into(),
-                            range,
-                            p().defense_weight_pct.into(),
-                        );
-                        cold
-                    };
-                    if cold {
-                        break;
-                    }
-                }
-                if self.at < n {
-                    return false;
+        let b = &mut self.buf;
+        // Shrink from the tail first. len always describes the links
+        // currently present, even if another snapshot preempts this one.
+        if self.stage == 0 {
+            for _ in 0..24 {
+                if b.en.len > w.en_len {
+                    b.en.len -= 1;
+                    b.remove_unit(b.en.len);
+                } else if b.bld.len > w.en_bld_len {
+                    b.bld.len -= 1;
+                    b.remove_building(b.bld.len);
+                } else {
+                    self.stage = 1;
+                    break;
                 }
             }
-            2 => {
-                let end = (self.at + 128).min(CELLS);
-                b.en.buckets.prefix(self.at, end);
-                b.bld.buckets.prefix(self.at, end);
-                self.at = end;
-                if end < CELLS {
-                    return false;
-                }
-            }
-            _ => {
-                let n = w.en_len + w.en_bld_len;
-                let end = (self.at + 96).min(n);
-                for offset in self.at..end {
-                    let i = n - 1 - offset;
-                    if i < w.en_len {
-                        b.en.buckets.scatter(b.en.key(i), i);
-                    } else {
-                        let j = i - w.en_len;
-                        b.bld.buckets.scatter(b.bld.key(j), j);
+            return false;
+        }
+        let n = w.en_len + w.en_bld_len;
+        let end = (self.at + 12).min(n);
+        while self.at < end {
+            let i = self.at;
+            self.at += 1;
+            let cold = if i < w.en_len {
+                let u = &w.en[i];
+                let id = (u.handle, u.ty, u.owner);
+                let f = u.hits
+                    | ARMED * u8::from(u.armed)
+                    | AIR * u8::from(u.air)
+                    | HARVESTER * u8::from(u.harvester);
+                let (x, y) = (cx(u.cell) as u16, cy(u.cell) as u16);
+                if i < b.en.len {
+                    if self.units[i] == id
+                        && b.en.flags[i] == f
+                        && b.en.value[i] == i64::from(u.value)
+                        && b.en.position(i, x, y)
+                    {
+                        b.retain_unit(i);
+                        continue;
                     }
+                    b.remove_unit(i);
                 }
-                self.at = end;
-                if end < n {
-                    return false;
+                self.units[i] = id;
+                let (range, cold) = crate::squad::kinds::preview_range(u.ty);
+                b.unit(
+                    i,
+                    x,
+                    y,
+                    f,
+                    u.value.into(),
+                    range,
+                    type_info(u.ty).speed as u8,
+                );
+                cold
+            } else {
+                let j = i - w.en_len;
+                let e = &w.en_bld[j];
+                let fire = w.enemies[e.owner as usize].fire_pct;
+                let weight = p().defense_weight_pct;
+                let id = (
+                    e.handle, e.ty, e.owner, e.cost, e.hp, fire, weight, e.defense,
+                );
+                let (x, y) = (cx(e.cell) as u16, cy(e.cell) as u16);
+                if j < b.bld.len {
+                    if self.buildings[j] == id && b.bld.position(j, x, y) {
+                        b.retain_building(j);
+                        continue;
+                    }
+                    b.remove_building(j);
                 }
-                b.seat = self.seat;
-                b.epoch = self.epoch;
-                self.active = back;
-                self.seat = 0;
-                return true;
+                self.buildings[j] = id;
+                let (range, cold) = crate::squad::kinds::preview_range(e.ty);
+                let f = type_info(e.ty).hits | DEFENSE * u8::from(e.defense);
+                b.building(
+                    j,
+                    x,
+                    y,
+                    f,
+                    e.cost.into(),
+                    e.hp.into(),
+                    fire.into(),
+                    range,
+                    weight.into(),
+                );
+                cold
+            };
+            if cold {
+                break;
             }
         }
-        self.stage += 1;
-        self.at = 0;
-        false
+        if self.at < n {
+            return false;
+        }
+        b.seat = self.seat;
+        b.epoch = self.epoch;
+        self.seat = 0;
+        true
     }
 }
 
