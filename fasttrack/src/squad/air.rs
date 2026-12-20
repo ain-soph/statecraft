@@ -1139,11 +1139,6 @@ fn log_sides(id: i64, tg: &Tgt, rows: &Rows, chasers: usize, frame: i32) {
         for half in 0..2 {
             let mut line = Line::new();
             line.text("SC air side f=").num(i64::from(frame)).kv("id", id).kv("h", half).text(" ");
-            let mut buf = [0; 136];
-            if let Some(text) = al::clear_sides(&rows.r, half as usize, &mut buf) {
-                line.text(text).log();
-                continue;
-            }
             for (d, r) in rows.r.iter().enumerate().skip(half as usize * 4).take(4) {
                 line.num(d as i64).text(":").num(r.0).text("/").num(r.1).text("/").num(r.2).text("/").num(r.3).text("/").num(r.4).text("/").num(i64::from(r.5)).text("/").num(i64::from(r.6)).text(";");
             }
