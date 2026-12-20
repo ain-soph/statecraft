@@ -413,6 +413,9 @@ impl Ledger {
                     self.rows[n] = a;
                 }
                 n += 1;
+            } else {
+                #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+                crate::earmark_log::ask_end(&a, frame);
             }
         }
         self.len = n;
@@ -589,18 +592,21 @@ impl Ledger {
             if m.gone {
                 if frame >= m.deadline {
                     let old = self.remove(i);
-                    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
-                    crate::earmark_log::order("expire", &old);
-                    if let Some(a) = self.rows[..self.len]
+                    let active = self.rows[..self.len]
                         .iter_mut()
-                        .find(|a| a.id == old.ask_id && a.until > frame)
-                    {
+                        .find(|a| a.id == old.ask_id && a.until > frame);
+                    let _count = if let Some(a) = active {
                         let pending = self.marks[..self.used]
                             .iter()
                             .filter(|m| m.ask_id == a.id)
                             .count();
                         a.count = (a.count + 1).min((a.missing - pending as i32).max(0));
-                    }
+                        a.count
+                    } else {
+                        -1
+                    };
+                    #[cfg(all(not(feature = "play"), target_arch = "wasm32"))]
+                    crate::earmark_log::expired(&old, _count);
                     continue;
                 }
             } else if !head && m.ty == ty {
@@ -646,6 +652,36 @@ mod tests {
         b.vat_present = true;
         b.clone = b.producer == 99;
         true
+    }
+
+    #[test]
+    fn expired_order_restores_only_remaining_demand_and_preserves_live_plan() {
+        let mut b = Ledger::EMPTY;
+        b.refresh(10, 17, 2, 11, 2, 30, 0);
+        issue(&mut b, 1, 1);
+        issue(&mut b, 1, 2);
+        b.observe(2, [0; 4], false, 0, 10);
+        b.refresh(10, 17, 2, 11, 1, 30, 20);
+        b.observe(2, [0; 4], false, 0, 159);
+        assert_eq!((b.used, b.asks()[0].count), (2, 0));
+        for frame in [160, 161] {
+            b.observe(2, [0; 4], false, 0, frame);
+            assert_eq!((b.used, b.asks()[0].count), (0, 1));
+        }
+        assert!(b.member(1, 10, 2, 11, 900));
+        b.expire(920);
+        assert!(!b.reserve(1, 11, 920));
+        b.refresh(10, 17, 2, 11, 1, 30, 921);
+        assert_eq!((b.asks().len(), b.asks()[0].plan_id), (1, 1));
+        issue(&mut b, 1, 922);
+        assert!(!b.reserve(1, 11, 923));
+        b.expire(1821);
+        assert_eq!(b.asks().len(), 1);
+        b.observe(2, [0; 4], false, 0, 1822);
+        b.observe(2, [0; 4], false, 0, 1972);
+        assert_eq!(b.asks()[0].count, 0);
+        b.expire(1972);
+        assert!(b.asks().is_empty());
     }
 
     #[test]

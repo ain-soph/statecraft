@@ -46,6 +46,28 @@ pub fn order(event: &str, m: &Mark) {
         .log();
 }
 
+/// A negative retry count means the order has no active bidding row.
+pub fn expired(m: &Mark, retry: i32) {
+    start("expire", m.seq, m.ask_id, m.plan_id, m.role, m.owner)
+        .kv("ty", m.ty)
+        .kv("factory", m.factory)
+        .kv("kind", m.kind.into())
+        .kv("site", m.site)
+        .kv("retry", retry.into())
+        .log();
+}
+
+pub fn ask_end(a: &crate::production::Ask, frame: i32) {
+    start("ask_end", 0, a.id, a.plan_id, a.role, a.op)
+        .kv("ty", a.ty)
+        .kv("site", a.site)
+        .kv("at", frame.into())
+        .kv("until", a.until.into())
+        .kv("member_until", a.member_until.into())
+        .kv("remaining", a.count.into())
+        .log();
+}
+
 pub fn deny(m: &Mark, h: i64, reason: &str) {
     start("deny", m.seq, m.ask_id, m.plan_id, m.role, m.owner)
         .kv("h", h)

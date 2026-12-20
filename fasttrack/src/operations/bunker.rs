@@ -866,7 +866,7 @@ fn fill(st: &mut State, ops: &mut Ops, world: &WorldView, prod: &mut Prod, frame
             #[cfg(not(feature = "play"))]
             if p.kind == REACTOR && n > 0 {
                 let cloning = i64::from(st.cloning);
-                st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("missing", i64::from(missing)).kv("train", i64::from(n)).kv("cloning", cloning));
+                st.rlog(Line::new().text("SC post rask f=").num(i64::from(frame)).text(" ask").kv("site", p.key).kv("have", have as i64).kv("target", target as i64).kv("missing", i64::from(missing)).kv("train", i64::from(n)).kv("cloning", cloning));
             }
         }
     }
