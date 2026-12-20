@@ -325,6 +325,7 @@ impl Ops {
                 // Missing, lost or foreign producer is not exact evidence.
                 b.producer = 0;
             }
+            b.vat_present = world.own_bld[..world.own_bld_len].iter().any(|p| bunker::is_vat(p.ty));
             b.clone = world.own_bld[..world.own_bld_len].iter().any(|p|
                 (p.handle == b.producer || (b.producer == 0 && dist2(p.cell, b.cell) <= 36)) && bunker::is_vat(p.ty));
             true

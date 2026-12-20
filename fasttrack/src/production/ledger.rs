@@ -33,6 +33,7 @@ pub struct Birth {
     pub ty: i64,
     pub cell: i64,
     pub clone: bool,
+    pub vat_present: bool,
     pub attempts: u8,
     #[cfg(not(feature = "play"))]
     pub visible: i32,
@@ -46,6 +47,7 @@ impl Birth {
         ty: 0,
         cell: 0,
         clone: false,
+        vat_present: false,
         attempts: 0,
         #[cfg(not(feature = "play"))]
         visible: -1,
@@ -270,7 +272,7 @@ impl Ledger {
                     self.member(m.plan_id, m.owner, m.role, m.ty, frame);
                 }
                 self.births[i].h = 0;
-                if m.kind == 2 {
+                if m.kind == 2 && b.vat_present {
                     self.twin = Some((b.frame, m));
                 }
                 for c in &mut self.births[..n] {
@@ -641,6 +643,7 @@ mod tests {
     fn inspect(b: &mut Birth) -> bool {
         b.ty = 11;
         b.cell = 100;
+        b.vat_present = true;
         b.clone = b.producer == 99;
         true
     }
@@ -710,6 +713,29 @@ mod tests {
             |_, m| assert_eq!(m.unwrap().seq, 1),
         );
         assert_eq!(b.used, 1);
+    }
+
+    #[test]
+    fn consecutive_infantry_without_vats_complete_inside_clone_window() {
+        let mut book = Ledger::EMPTY;
+        let mut completed = Vec::new();
+        for (issued, born, h) in [(45, 136, 1825), (165, 256, 1827)] {
+            issue(&mut book, 0, issued);
+            book.observe(2, [11, 40, 0, 1], false, 0, issued + 15);
+            book.observe(2, [0; 4], false, 0, born + 1);
+            book.birth(h, 0, born, 42);
+            book.publish(
+                born + 14,
+                |b| {
+                    b.ty = 11;
+                    true
+                },
+                |_, _| None,
+                |b, mark| completed.push((b.h, mark.map(|m| m.seq))),
+            );
+        }
+        assert_eq!(completed, [(1825, Some(1)), (1827, Some(2))]);
+        assert_eq!(book.used, 0);
     }
 
     #[test]
