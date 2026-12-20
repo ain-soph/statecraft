@@ -10,7 +10,8 @@
                                                                `tk` with its candidates (`cd` + `cx`), think-level
                                                                features (`ft op=0`), the operations it started
                                                                (`oo th=`) with their `oc`, and its `pr` lines;
-                                                               `kind` think / fight / prod (L2 production queues)
+                                                               `kind` think / fight / prod (L2 production queues);
+                                                               M2 S0: `xp` and its context `ctx` (xa..xd)
     python3 eval/botlog.py econ LOG...                         economy forecast (FASTTRACK L2): one JSON object per
                                                                mining summary (`ft op=0 g=gm/gx`) with income
                                                                labels 1800/3600/7200 frames on and the income break
@@ -57,6 +58,9 @@ COMPUTER_N = re.compile(r'^Computer(\d+)$')
 RANGES = {'n': (0, 65535), 'u': (0, 2 ** 32 - 1), 'i': (-2 ** 31, 2 ** 31 - 1), 'pm': (0, 1000), 'b': (0, 1),
           'hex': (0, 2 ** 32 - 1)}
 PROB_ONE = 100000  # probability 1 in a `probs` list (M2 S0 `xp p=`)
+# M2 S0: the decision context groups (`ft op=0 g=xa..xd`, 32 raw values) and the econ model's outputs on it.
+CTX_GROUPS = ('xa', 'xb', 'xc', 'xd')
+ECON_OUT_GROUP = 'xe'
 RESULTS = ('done', 'fail', 'wiped', 'retr', 'rway', 'noc', 'cancel', 'recall', 'merge')
 
 
@@ -733,16 +737,29 @@ def decisions(run, schema=SCHEMA):
     not write one every think; `feat_t` the frame it was written, None before the first), `ops` (operations whose
     `oo th=` is this th: the oo and oc fields, `oc` None while open) and `pr` (the `pr` lines with this th). A
     think id is unique per seat within a run; a `tk` that comes again with the same th (id wrap) starts a new
-    decision."""
+    decision.
+
+    M2 S0: `xp` (the fields of the decision's `xp` line after its `tk`, without th; None when there is none; the
+    first one counts) and `ctx` (the seat's context snapshot that `xp.ctx` names: {'xa': [...], .., 'xd': [...]},
+    the `ft op=0 th=<xp.ctx>` lines of those groups, the snapshot current at the `xp` line or, when it comes later,
+    the last one with that th; None without `xp` or when a group is missing)."""
     out = []
     for key, seat in run['seats'].items():
         ops = operations(seat)
         cur = {}
         rows = []
+        snaps = {}       # context th -> {group: values}, the latest snapshot with that th
+        pending = []     # (decision, snapshot dict at its xp line or None)
         # The latest think-level line of each group (FASTTRACK L2: groups come at different times; the
         # production context `pe pb pc pu pn px` comes before the production decisions it is for).
         last, last_t = OrderedDict(), None
         for r in seat.recs:
+            if r.tag == 'ft' and r['op'] == 0 and r['th'] is not None and r['g'] in CTX_GROUPS + (ECON_OUT_GROUP,):
+                snap = snaps.get(r['th'])
+                if snap is None or (r['g'] in snap and r['g'] != ECON_OUT_GROUP):
+                    # A new snapshot (the first, or the th came round again).
+                    snap = snaps[r['th']] = OrderedDict()
+                snap[r['g']] = list(r['v'])
             if r.tag == 'ft' and r['op'] == 0:
                 last[r['g']] = list(r['v'])
                 last_t = r.t
@@ -757,6 +774,7 @@ def decisions(run, schema=SCHEMA):
                                  ('t', r.t)])
                 d.update((k, v) for k, v in r.f.items() if k != 'th')
                 d['cands'], d['feat'], d['feat_t'], d['ops'], d['pr'] = [], OrderedDict(last), last_t, [], []
+                d['xp'], d['ctx'] = None, None
                 cur[r['th']] = d
                 rows.append(d)
             elif th is None or th not in cur:
@@ -778,9 +796,73 @@ def decisions(run, schema=SCHEMA):
                     ('oc', None if close is None else OrderedDict([('t', close.t)] + list(close.f.items())))]))
             elif r.tag == 'pr':
                 cur[th]['pr'].append(OrderedDict([('t', r.t)] + list(r.f.items())))
+            elif r.tag == 'xp' and cur[th]['xp'] is None:
+                cur[th]['xp'] = OrderedDict([('t', r.t)] + [(k, v) for k, v in r.f.items() if k != 'th'])
+                pending.append((cur[th], snaps.get(r['ctx'])))
+        for d, snap in pending:
+            ctx = _ctx_groups(snap) or _ctx_groups(snaps.get(d['xp']['ctx']))
+            d['ctx'] = ctx
         for d in rows:
             d['kind'] = decision_kind(d)
         out.extend(rows)
+    return out
+
+
+def _ctx_groups(snap):
+    """xa..xd of a snapshot in order, None unless all four are there."""
+    if not snap or any(g not in snap for g in CTX_GROUPS):
+        return None
+    return OrderedDict((g, snap[g]) for g in CTX_GROUPS)
+
+
+def contexts(run, schema=SCHEMA):
+    """The context snapshots of each seat (M2 S0; the econ model's inputs): one dict per complete
+    `ft op=0 th=<snapshot> g=xa..xd` set, in log order: file, seat, th, t (the frame of its `xa` line, else its
+    first line), `raw` (the 32 values, xa..xd in order) and `xe` (the econ model's outputs on it, the `xe` line of
+    the same th, None when not written). A th that comes again (the writer starts a new snapshot when a group
+    repeats) is a new snapshot."""
+    out = []
+    for key, seat in run['seats'].items():
+        snaps, cur = [], {}
+        for r in seat.recs:
+            if r.tag != 'ft' or r['op'] != 0 or r['th'] is None:
+                continue
+            g = r['g']
+            if g not in CTX_GROUPS and g != ECON_OUT_GROUP:
+                continue
+            s = cur.get(r['th'])
+            if s is None or (g in s['g'] and g != ECON_OUT_GROUP):
+                s = cur[r['th']] = {'th': r['th'], 't': r.t, 'g': OrderedDict()}
+                snaps.append(s)
+            if g == 'xa':
+                s['t'] = r.t
+            s['g'][g] = list(r['v'])
+        for s in snaps:
+            ctx = _ctx_groups(s['g'])
+            if ctx is None:
+                continue
+            out.append(OrderedDict([
+                ('file', os.path.basename(run['path'])), ('seat', key), ('th', s['th']), ('t', s['t']),
+                ('raw', [x for g in CTX_GROUPS for x in ctx[g]]), ('xe', s['g'].get(ECON_OUT_GROUP))]))
+    return out
+
+
+def xp_problems(seat):
+    """Inconsistent `xp` lines of a seat (M2 S0): (tick, body, why) for k outside 1..n, a `p` list whose length is
+    not min(n, 8), or lp > 0."""
+    out = []
+    for rec, tick in zip(seat.recs, seat.ticks):
+        if rec.tag != 'xp':
+            continue
+        why = []
+        if not 1 <= rec['k'] <= rec['n']:
+            why.append('k outside 1..n')
+        if len(rec['p']) != min(rec['n'], SCHEMA.list_max):
+            why.append('p length is not min(n, 8)')
+        if rec['lp'] > 0:
+            why.append('lp > 0')
+        if why:
+            out.append((tick, format_rec(rec), ', '.join(why)))
     return out
 
 
@@ -973,6 +1055,9 @@ def main(argv=None):
                 lane_n += len(seat.lanes)
                 for before, tick, n in seat.q_jumps:
                     print(f'{path}: ticks {before}..{tick} seat={seat.key}: {n} line(s) lost (q jump)')
+                for tick, body, why in xp_problems(seat):
+                    print(f'{path}: tick={tick} seat={seat.key}: xp: {why}: {body}')
+                    bad += 1
             for tick in run['full']:
                 print(f'{path}: tick={tick}: module log full, older lines of this frame may be lost')
             for row in summarize(run):
