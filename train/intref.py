@@ -1,6 +1,6 @@
 """Integer reference implementation: the "standard answer" of the integer inference spec.
 
-Spec: `../new-ai/gpu-infer/DECISION.md` v2 §2.4 (G0, frozen 3:0). Every backend (Rust CPU, wasm32, wgpu
+Spec: integer inference spec `DECISION.md` v2 §2.4 (G0, frozen 3:0). Every backend (Rust CPU, wasm32, wgpu
 Metal / Vulkan / DX12) is compared against this module byte for byte (T18, §5.1).
 
 Rules of this module

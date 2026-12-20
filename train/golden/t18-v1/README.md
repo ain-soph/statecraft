@@ -1,14 +1,14 @@
 # T18 金向量 v1（`golden/t18-v1`）
 
 DECISION.md v2 §5.1 的 T18 / X9 标准答案，由 Python 整数 oracle（`train/intref.py`）生成。种子 20261214，10,000 行
-（`w8a8_k200000` 是 4,096 行，包和输入由下文"K=200,000 生成器"给出，别的实现可以照着逐字节复现）。包的字节布局是**草案**（`../new-ai/gpu-infer/PACKAGE-LAYOUT-draft.md`，
+（`w8a8_k200000` 是 4,096 行，包和输入由下文"K=200,000 生成器"给出，别的实现可以照着逐字节复现）。包的字节布局是**草案**（包布局草案 `PACKAGE-LAYOUT-draft.md`，
 `train/package.py`），等三方内核审阅轮确认；布局一改，这里的包和摘要全部重生成（目录名升版本）。
 
 ## 怎么重生成
 
 ```sh
 cd train
-P=../new-ai/runs/p0/t18        # 大文件（输入）不进 git
+P=../t18-suite                 # 大文件（输入）不进 git，放仓库外任意目录
 .venv/bin/python export.py --suite t18 --seed 20261214 --rows 10000 --out "$P"
 .venv/bin/python intref.py --suite "$P" --batch 1,3,64,1000,4096 --order both > oracle.tsv
 .venv/bin/python t18.py golden --suite "$P" --out golden/t18-v1     # 本目录（README 手写，不覆盖）

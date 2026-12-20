@@ -1,4 +1,4 @@
-"""Model package bytes (DRAFT layout, see ../new-ai/gpu-infer/PACKAGE-LAYOUT-draft.md; to be confirmed in the
+"""Model package bytes (DRAFT layout, see PACKAGE-LAYOUT-draft.md; to be confirmed in the
 three-party kernel review round with I1/I2). DECISION.md v2 §2.2, §3 item 10.
 
 write_package = exporter side: graph -> validate -> proofs (refuse on failure) -> bytes.

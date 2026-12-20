@@ -44,7 +44,7 @@ uv pip install --python .venv/bin/python torch numpy pytest     # torch 2.15.0 C
 
 ## 在 Surface 上跑（P1 起；本次没有在 Surface 上跑）
 
-Surface 的 venv、包装器和规则见 `../new-ai/runs/q0/SURFACE.md`。入口是
+Surface 的 venv、包装器和规则见 Surface 运行规范 `SURFACE.md`（不在本仓库）。入口是
 `python <仓库>\train\run_train.py --config <配置> [--set key=value ...]`，退出码 0 = 完成、75 = STOP。循环按 `sctrain`
 约定写：从建数据到最终保存在一个 `try/except KeyboardInterrupt` 里；`optimizer.step()` 是节流点，梯度累积时每个
 micro-batch、评估每批都调 `gpu_tick()`；STOP 时有未保存的进度就先存检查点再以 75 退出；重启自动从最新检查点续训，
