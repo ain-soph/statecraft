@@ -809,6 +809,8 @@ struct Placement {
     after: i64,
     len: usize,
     cursor: crate::commit::Cursor,
+    lost_skips: i32,
+    gap_skips: i64,
     top: [(i64, i64); 8],
     best: (i64, i64),
 }
@@ -816,21 +818,23 @@ struct Placement {
 impl Placement {
     const EMPTY: Self = Self {
         ty: 0, at: 0, anchor: 0, cells: [0; 256], len: 0, more: false, pages: 0, after: 0,
-        cursor: crate::commit::Cursor::EMPTY, top: [(i64::MAX, 0); 8], best: (i64::MAX, 0),
+        cursor: crate::commit::Cursor::EMPTY, lost_skips: 0, gap_skips: 0, top: [(i64::MAX, 0); 8], best: (i64::MAX, 0),
     };
 }
 
 pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
-    for kind in [K_BUILDING, K_DEFENSE] {
-        let k = kind as usize;
+    for offset in 0..2 {
+        let k = (prod.place_turn + offset) % 2;
+        let kind = k as u8;
         let job = &prod.placements[k];
         if job.ty != 0 && gate!("resume", crate::commit::room(250_000)) {
+            prod.place_turn = 1 - k;
             let at = job.at;
             let ty = job.ty;
             let live = get(me, FACTORY_PROPS[k][0]).unwrap_or(0);
             let ready = get(me, FACTORY_PROPS[k][2]).unwrap_or(0);
             charge(COST_GET * 2);
-            if prod.fq[k][0] == ty && slot::still_ready(ty, live, ready, frame - at) {
+            if !prod.heads[k].reserve && prod.hold[k] != ty && prod.fq[k][0] == ty && slot::still_ready(ty, live, ready, frame - at) {
                 measured!("resume", place(prod, world, me, kind, at));
                 if prod.placements[k].ty == 0 {
                     sample!("place_age", frame - at);
@@ -845,9 +849,37 @@ pub fn resume_place(prod: &mut Prod, world: &WorldView, me: House, frame: i32) {
     }
 }
 
+// Stages own their inputs. A budget denial leaves the stage in the seat;
+// consuming it before running the body prevents replay of orders or RNG.
+#[derive(Clone, Copy)]
+struct Census {
+    have: [i32; B_ROLES],
+    yards: i32,
+    defense_value: i64,
+    aa_defense: i64,
+    guards: i32,
+    docked: i32,
+    harvesters: i32,
+    sink_frames: i32,
+    mix: MixIn,
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Mix(i32),
+    Site(Census),
+    Plan(Census, i64),
+    Allocate(QIn, BaseIn, i64, i32, i32, i64),
+}
+
 pub struct Prod {
+    work: Option<Work>,
+    released: i32,
+    generation: i32,
+    place_turn: usize,
     placements: [Placement; 2],
     purchases: [(i64, i64, i64, u32); 6],
+    purchase_frame: i32,
     purchase_next: crate::commit::Cursor,
     tech_count: i32,
     sale_next: Option<(i32, crate::commit::Cursor)>,
@@ -1121,8 +1153,10 @@ impl Prod {
         cheap: [0; 2],
         ready_seen: [false; KINDS],
         place_fails: [0; 2],
+        work: None, released: 0, generation: 0, place_turn: 0,
         placements: [Placement::EMPTY; 2],
         purchases: [(0, 0, 0, 0); 6],
+        purchase_frame: 0,
         purchase_next: crate::commit::Cursor { next: 6 },
         tech_count: 0,
         sale_next: None,
@@ -1792,7 +1826,22 @@ fn place_wall(prod: &mut Prod, me: House, ty: i64, frame: i32, k: usize) {
     let _ = order(me, &Order::cancel_production(TypeRef(ty)));
 }
 
-/// Places the finished building of factory `kind` (0 building, 1 defense).
+/// Schedule placement of the finished building of factory `kind` (0 building, 1 defense).
+fn request_place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
+    if !crate::breaker::active() {
+        place(prod, world, me, kind, frame);
+        return;
+    }
+    let k = kind as usize;
+    let ty = prod.fq[k][0];
+    if prod.placements[k].ty != ty || frame - prod.placements[k].at >= 15 {
+        if prod.placements[k].ty != 0 {
+            sample!("place_reset", frame - prod.placements[k].at);
+        }
+        prod.placements[k] = Placement { ty, at: frame, ..Placement::EMPTY };
+    }
+}
+
 fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     let ty = prod.fq[kind as usize][0];
     if ty == 0 {
@@ -1800,6 +1849,11 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     }
     let c = class(ty);
     let k = usize::from(kind);
+    // Clear the request before any early exit. A suspended search owns
+    // its anchor and cursor until it resumes or is invalidated.
+    if prod.placements[k].anchor == 0 {
+        prod.placements[k].ty = 0;
+    }
     if ty == prod.wall_ty && prod.wall_ty != 0 {
         measured!("wall", place_wall(prod, me, ty, frame, k));
         return;
@@ -1848,7 +1902,6 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
         return;
     }
     let radius = (8 + 3 * prod.place_fails[k]).min(26);
-    let mut lost_skips = 0;
     // ft/j-place J-01: exits, docks and the war factory's slot kept clear.
     let slot = wf_slot(prod, world, me, c.role, frame);
     let keep = crate::base::layout::keep_of(world, slot);
@@ -1858,9 +1911,8 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     // J-04: once an enemy superweapon is seen, key buildings keep more than
     // its blast apart (not when placement keeps failing).
     let sw_gap = if crate::base::layout::is_key(ty, c.role) && !relaxed { crate::base::layout::enemy_sw_reach(world) } else { 0 };
-    let mut gap_skips = 0;
     let mut job = core::mem::replace(&mut prod.placements[k], Placement::EMPTY);
-    if job.ty != ty || job.at != frame {
+    if job.ty != ty || job.anchor == 0 {
         job = Placement { ty, at: frame, anchor, ..Placement::EMPTY };
         job.more = true;
     }
@@ -1868,7 +1920,12 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
         let radius = if reactor { radius.max(14) } else { radius };
         let mut find = Find::cells().near(Cell(job.anchor), radius * 256)
             .of_type(TypeRef(ty)).seen_by(me).where_prop(Prop::Placeable, Op::Eq, 1);
+        let page_start = vera20k_sdk::budget_left();
         while job.pages < 4 {
+            if crate::breaker::active() && page_start - vera20k_sdk::budget_left() >= 60_000 {
+                prod.placements[k] = job;
+                return;
+            }
             if !gate!("page", crate::commit::room(235_000)) {
                 prod.placements[k] = job;
                 return;
@@ -1902,7 +1959,7 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
         // J-07: sites lost twice kept off, lost once rebuilt, factories
         // off where we keep losing; naval yards on the open sea.
         let Some(lost_cost) = crate::base::sites::site_cost(world.me, raw, ty, c.role) else {
-            lost_skips += 1;
+            job.lost_skips += 1;
             continue;
         };
         if c.role == B_NAVAL_YARD && !crate::base::sites::open_sea_ok(world, raw, ty, frame) {
@@ -1914,7 +1971,7 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
         let gap_cost = if sw_gap > 0 {
             let g = crate::base::layout::key_gap(&keep, ty, raw);
             if g <= sw_gap {
-                gap_skips += 1;
+                job.gap_skips += 1;
             }
             (sw_gap + 1 - g).max(0) * 30
         } else {
@@ -1977,9 +2034,9 @@ fn place(prod: &mut Prod, world: &WorldView, me: House, kind: u8, frame: i32) {
     }
     prod.last_place = kind;
     prod.last_place_at = (ty, best.1);
-    crate::base::sites::note_pick(world.me, best.1, ty, c.role, lost_skips, frame);
+    crate::base::sites::note_pick(world.me, best.1, ty, c.role, job.lost_skips, frame);
     if sw_gap > 0 {
-        Line::new().text("SC place spread f=").num(i64::from(frame)).kv("ty", ty).text(" at ").cell(best.1).kv("gap", crate::base::layout::key_gap(&keep, ty, best.1)).kv("reach", sw_gap).kv("within", gap_skips).log();
+        Line::new().text("SC place spread f=").num(i64::from(frame)).kv("ty", ty).text(" at ").cell(best.1).kv("gap", crate::base::layout::key_gap(&keep, ty, best.1)).kv("reach", sw_gap).kv("within", job.gap_skips).log();
     }
     if reactor {
         Line::new().text("SC place reactor f=").num(i64::from(frame)).text(" at ").cell(best.1).kv("keys10", crate::base::layout::keys_near(world, best.1, 10)).kv("from_home", crate::util::dist(best.1, world.home)).log();
@@ -2060,6 +2117,9 @@ pub fn towers_status(prod: &Prod, s: usize, frame: i32) {
 /// here, the MCV's site scan whole, as before W1b.
 #[allow(clippy::too_many_arguments)]
 pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Exec, me: House, s: usize, frame: i32, split: bool) {
+    if prod.work.take().is_some() {
+        sample!("expired_prod", frame - prod.released);
+    }
     if prod.sale_next.is_some() || prod.purchase_next.next < 6 {
         sample!("backlog", -2);
         return;
@@ -2068,7 +2128,6 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     let stage_left = vera20k_sdk::budget_left();
     let p = p();
     // W1b: the think's `exec` work moved to `think_late`.
-    let _ = exec;
     prod.prof = 0;
     prod.prof_n = [0; 4];
     prod.money = get(me, Prop::Money).unwrap_or(0);
@@ -2110,9 +2169,7 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         }
         if prod.fq[kind as usize][2] != 0 {
             prod.prof |= 1 << 0;
-            if gate!("place", crate::breaker::admit(200_000)) {
-                measured!("place", place(prod, world, me, kind, frame));
-            }
+            request_place(prod, world, me, kind, frame);
         } else if prod.fq[kind as usize][0] == 0 {
             prod.place_fails[kind as usize] = 0;
         }
@@ -2120,7 +2177,57 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
 
     prof!("pt.place");
     sample!("ready", stage_left - vera20k_sdk::budget_left());
-    if !gate!("mix", crate::breaker::admit(300_000)) { return; }
+    prod.released = frame;
+    prod.generation = world.frame;
+    prod.work = Some(Work::Mix(sink_frames));
+    // The unsplit schedule still completes synchronously.
+    while prod.work.is_some() {
+        advance(prod, world, strat, exec, me, s, frame, split);
+        if split { break; }
+    }
+}
+
+pub fn late_pending(prod: &Prod) -> bool {
+    prod.late_idle || prod.late_mcv
+}
+
+#[cfg(not(feature = "play"))]
+pub fn log_pending(prod: &Prod, s: usize) -> bool {
+    prod.purchase_next.next == 6 && prod_log::pending(s)
+}
+
+pub fn pending(prod: &Prod) -> bool {
+    prod.work.is_some()
+}
+
+pub fn advance(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Exec, me: House, s: usize, now: i32, split: bool) {
+    let frame = prod.released;
+    if !slot::current(prod.generation, world.frame, frame, now) {
+        sample!("expired_prod", now - frame);
+        prod.work = None;
+        return;
+    }
+    let Some(work) = prod.work.as_ref() else { return };
+    let ok = match work {
+        Work::Mix(_) => gate!("mix", crate::breaker::admit(100_000)),
+        Work::Site(_) => gate!("site", crate::breaker::admit(180_000)),
+        Work::Plan(..) => gate!("base", crate::breaker::admit(210_000)),
+        Work::Allocate(..) => gate!("queues", crate::commit::room(220_000)),
+    };
+    match slot::claim(&mut prod.work, ok) {
+        Some(Work::Mix(sink)) => census(prod, world, frame, sink),
+        Some(Work::Site(data)) => survey(prod, world, frame, split, data),
+        Some(Work::Plan(data, site)) => plan(prod, world, strat, me, frame, data, site),
+        Some(Work::Allocate(input, bi, income, yards, harvesters, raid)) => {
+            allocate(prod, world, exec, me, s, now, split, input, bi, income, yards, harvesters, raid);
+            sample!("prod_age", now - frame);
+        }
+        None => {}
+    }
+}
+
+fn census(prod: &mut Prod, world: &WorldView, frame: i32, sink_frames: i32) {
+    let p = p();
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
     // The base as it stands (with what the building factories hold).
@@ -2226,7 +2333,15 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
 
     prof!("pt.mix");
     sample!("mix", stage_left - vera20k_sdk::budget_left());
-    if !gate!("site", crate::breaker::admit(230_000)) { return; }
+    prod.work = Some(Work::Site(Census {
+        have, yards, defense_value, aa_defense, guards, docked, harvesters, sink_frames, mix,
+    }));
+}
+
+fn survey(prod: &mut Prod, world: &WorldView, frame: i32, split: bool, mut data: Census) {
+    let p = p();
+    let Census { harvesters, guards, sink_frames, .. } = data;
+    let mix = &mut data.mix;
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
     // Ore and harvesters.
@@ -2318,7 +2433,13 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     prod.pre_frame = 0;
     prof!("pt.site");
     sample!("site", stage_left - vera20k_sdk::budget_left());
-    if !gate!("base", crate::breaker::admit(210_000)) { return; }
+    prod.work = Some(Work::Plan(data, site_value));
+}
+
+fn plan(prod: &mut Prod, world: &WorldView, strat: &Strategy, me: House, frame: i32, data: Census, site_value: i64) {
+    let Census { have, yards, defense_value, aa_defense, guards, docked, harvesters, sink_frames, mix } = data;
+    let p = p();
+    let ore_near = prod.ore_near;
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
 
@@ -2525,7 +2646,6 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
 
     prof!("pt.base");
     sample!("base", stage_left - vera20k_sdk::budget_left());
-    if !gate!("bids", crate::breaker::admit(180_000)) { return; }
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
     expansion_tick(prod, world, yards, frame);
@@ -2746,17 +2866,8 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     }
     prof!("pt.bids");
     sample!("bids", stage_left - vera20k_sdk::budget_left());
-    if !gate!("gov", crate::breaker::admit(140_000)) { return; }
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
-    // What is in production still costs its remainder.
-    let mut committed = 0i64;
-    for k in [K_BUILDING, K_DEFENSE, K_INFANTRY, K_VEHICLE, K_NAVAL, K_AIRCRAFT] {
-        let f = &prod.fq[k as usize];
-        if f[0] != 0 && f[2] == 0 {
-            committed += i64::from(type_info(f[0]).cost) * (100 - f[1].clamp(0, 100)) / 100;
-        }
-    }
     // ft/e-macro (weakness 2): buildings other than economy and production,
     // and defenses (unless threatened), wait while their spending is past
     // its share of the army's: the army's bids get the money. M2 S0 item 4:
@@ -2783,42 +2894,74 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     // M2 S0 item 4: the candidates (capability apart from the scores), the
     // rule's scores, the prod model's correction, then the queues decide
     // (save scores its target; explored in the log build).
-    let bud = prod.money - committed;
     let model_on = model::ready(model::PROD);
     let rows = cfg!(not(feature = "play")) || model_on;
     let (tally, en_navy) = if rows { (own_tally(world), enemy_naval_def(world).0) } else { ([(0, 0); 11], 0) };
     sample!("gov", stage_left - vera20k_sdk::budget_left());
-    if !gate!("queues", crate::commit::room(165_000)) { return; }
+    let input = QIn {
+        frame,
+        have,
+        can,
+        wants: building_wants(&bi, &rules),
+        attack,
+        threatened,
+        opening,
+        key_coil,
+        def_wanted: emergency || frame >= p.defense_frame && defense_value < def_want,
+        static_aa,
+        aa_full,
+        tower_cap,
+        bids,
+        what,
+        pick_held,
+        shore,
+        rq,
+        gov,
+        army_priority,
+        mix,
+        tally,
+        en_navy,
+        enemy_army,
+    };
+    prod.work = Some(Work::Allocate(input, bi, income, yards, harvesters, raid_reach));
+}
+
+fn outstanding(prod: &Prod) -> i64 {
+    // What is in production still costs its remainder.
+    let mut committed = 0i64;
+    for k in [K_BUILDING, K_DEFENSE, K_INFANTRY, K_VEHICLE, K_NAVAL, K_AIRCRAFT] {
+        let f = &prod.fq[k as usize];
+        if f[0] != 0 && f[2] == 0 {
+            committed += i64::from(type_info(f[0]).cost) * (100 - f[1].clamp(0, 100)) / 100;
+        }
+    }
+    committed
+}
+
+fn allocate(prod: &mut Prod, world: &WorldView, exec: &mut Exec, me: House, s: usize, now: i32, split: bool,
+    mut input: QIn, mut bi: BaseIn, income: i64, yards: i32, harvesters: i32, raid_reach: i64) {
+    let frame = input.frame;
+    let p = p();
+    let model_on = model::ready(model::PROD);
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
-    let mut qs = queues(
-        prod,
-        &QIn {
-            frame,
-            have: &have,
-            can: &can,
-            wants: building_wants(&bi, &rules),
-            attack,
-            threatened,
-            opening,
-            key_coil,
-            def_wanted: emergency || frame >= p.defense_frame && defense_value < def_want,
-            static_aa,
-            aa_full,
-            tower_cap,
-            bids: &bids,
-            what: &what,
-            pick_held,
-            shore,
-            rq: &rq,
-            gov: &gov,
-            army_priority,
-            mix: &mix,
-            tally: &tally,
-            en_navy,
-            enemy_army,
-        },
-    );
+    if split {
+        prod.money = get(me, Prop::Money).unwrap_or(0);
+        bi.money = prod.money;
+        charge(COST_GET);
+        read_factories(prod, me, world);
+        for (q, kind) in QKIND.iter().enumerate() {
+            let k = *kind as usize;
+            prod.heads[k].observe(prod.fq[k][0]);
+            input.rq.open[q] &= slot::available(q, prod.fq[k]);
+        }
+    }
+    let QIn { have, mix, threatened, what, pick_held, rq, shore, enemy_army, .. } = input;
+    #[cfg(feature = "play")]
+    let _ = (bi, income, harvesters, enemy_army);
+    let committed = outstanding(prod);
+    let bud = prod.money - committed;
+    let mut qs = queues(prod, &input);
     // ft/cap2 item 3: nothing new starts while the spending is held (a
     // yard repair the money will not pay): every candidate is held (it
     // saves, keeping nothing).
@@ -2834,7 +2977,6 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
         model_scores(&mut qs, s, bud.max(0));
     }
     sample!("queues", stage_left - vera20k_sdk::budget_left());
-    if !gate!("choose", crate::commit::room(85_000)) { return; }
     #[cfg(all(feature = "sched_trace", not(feature = "play")))]
     let stage_left = vera20k_sdk::budget_left();
     let mut picks = [PICK0; 6];
@@ -2857,8 +2999,9 @@ pub fn think(prod: &mut Prod, world: &WorldView, strat: &Strategy, exec: &mut Ex
     prod_log::snap(
         s,
         &prod_log::Think { bi: &bi, mix: &mix, qs: &qs, picks: &picks, harvesters, committed, income, enemy_army },
-        frame,
+        now,
     );
+    prod.purchase_frame = now;
     prod.tech_count = have[B_RADAR as usize] + have[B_AIRFIELD as usize];
     prod.purchases.fill((0, 0, 0, 0));
     prod.purchase_next = crate::commit::Cursor::EMPTY;
@@ -3018,6 +3161,7 @@ impl RuleQ {
 
 /// The spending governor (`econ_e::held`) as the think applies it to the
 /// building and defence queues.
+#[derive(Clone, Copy)]
 struct Gov {
     on: bool,
     radar: i32,
@@ -3036,10 +3180,11 @@ impl Gov {
 }
 
 /// What the queues' candidate lists read (the think's state).
-struct QIn<'a> {
+#[derive(Clone, Copy)]
+struct QIn {
     frame: i32,
-    have: &'a [i32; B_ROLES],
-    can: &'a [bool; B_ROLES],
+    have: [i32; B_ROLES],
+    can: [bool; B_ROLES],
     wants: [bool; B_ROLES],
     attack: i32,
     threatened: bool,
@@ -3050,20 +3195,20 @@ struct QIn<'a> {
     aa_full: bool,
     /// Defence classes at their caps: ground, AA.
     tower_cap: [bool; 2],
-    bids: &'a [Bid; 6],
-    what: &'a [(u8, i64); 6],
+    bids: [Bid; 6],
+    what: [(u8, i64); 6],
     /// The governor holds the rule's choice (building, defence).
     pick_held: [bool; 2],
     /// ft/j-place J-06: the shore creep has the building factory: no
     /// building role is capable (the reactor a crew waits for is).
     shore: bool,
-    rq: &'a RuleQ,
-    gov: &'a Gov,
+    rq: RuleQ,
+    gov: Gov,
     army_priority: i32,
-    mix: &'a MixIn,
+    mix: MixIn,
     /// Own units by class (count, value); enemy naval value; zero without
     /// rows.
-    tally: &'a [(i32, i64); 11],
+    tally: [(i32, i64); 11],
     en_navy: i64,
     enemy_army: i64,
 }
@@ -3128,7 +3273,7 @@ fn queues(prod: &Prod, x: &QIn) -> [PQueue; 6] {
 
 fn base_queue(prod: &Prod, x: &QIn) -> PQueue {
     let mut q = PQueue::new(Act::Save);
-    let have = x.have;
+    let have = &x.have;
     for (r, act) in BASE_ROLES {
         let ri = r as usize;
         if !x.can[ri] {
@@ -3283,7 +3428,7 @@ fn unit_queue(prod: &Prod, x: &QIn, q: usize) -> PQueue {
     }
     // The classes: the rule's unit scores (`pick_unit`'s, without its dice).
     let cands = &prod.cands[..prod.cands_len];
-    let mut mm = *x.mix;
+    let mut mm = x.mix;
     mm.vehicle_anti_inf = cands.iter().any(|c| c.kind == K_VEHICLE && c.roles & R_ANTI_INF != 0);
     let bve = cands.iter().filter(|c| c.kind == K_VEHICLE && c.roles & R_HARVESTER == 0).map(|c| c.eff).max().unwrap_or(0);
     let act_of = |c: &UnitCand| {
@@ -3499,8 +3644,7 @@ pub fn pre_think(prod: &mut Prod, world: &WorldView, next: i32) {
 }
 
 /// p0/sc-port W1b: the think's last steps on the next frames, with the
-/// think's frame: part 1 (phase 16) the idle harvesters' orders, part 2
-/// (phase 17) the MCVs. Both only issue through `exec` (sent at the next
+/// think's frame: part 1 the idle harvesters' orders, part 2 the MCVs. Both only issue through `exec` (sent at the next
 /// tactics flush, as before) and read the perception pass the think read.
 pub fn think_late(prod: &mut Prod, world: &WorldView, exec: &mut Exec, s: usize, part: u8) {
     // 0: no think yet (a think is never on frame 0).

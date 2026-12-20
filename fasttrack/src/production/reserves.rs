@@ -127,7 +127,7 @@ pub(super) fn manage(
                 prod.heads[k].reserve = false;
                 prod.heads[k].priority = if q == 0 { 90 } else { 85 };
                 if ready != 0 {
-                    place(prod, world, me, kind, frame);
+                    request_place(prod, world, me, kind, frame);
                 }
                 continue;
             }

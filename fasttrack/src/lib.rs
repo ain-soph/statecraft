@@ -473,8 +473,13 @@ fn tick() {
         if split && seat.prod.on {
             production::drain(&mut seat.prod, &seat.world, me, s, frame);
         }
-        if split && (16..=23).contains(&phase) && seat.prod.on {
-            production::resume_place(&mut seat.prod, &seat.world, me, frame);
+        if split && (16..=23).contains(&phase) && seat.prod.on && seat.world.sensed {
+            enter(L_OPERATIONS, frame);
+            if production::pending(&seat.prod) {
+                measured!("advance", production::advance(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, true));
+            } else {
+                production::resume_place(&mut seat.prod, &seat.world, me, frame);
+            }
         }
         if phase == 0 || (split && FullMap::pending()) {
             enter(L_PERCEPTION, frame);
@@ -632,16 +637,10 @@ fn tick() {
             }
         } else if phase == 15 && seat.prod.on && seat.world.sensed {
             enter(L_OPERATIONS, frame);
-            if gate!("prod", crate::breaker::admit(400_000)) {
+            if gate!("prod", crate::breaker::admit(180_000)) {
                 measured!("prod", production::think(&mut seat.prod, &seat.world, &seat.strat, &mut seat.exec, me, s, frame, split));
             }
-        } else if (phase == 16 || phase == 17) && split && seat.prod.on && seat.world.sensed {
-            // W1b: the think's idle harvesters (16) and MCVs (17).
-            enter(L_OPERATIONS, frame);
-            if crate::breaker::admit(200_000) {
-                production::think_late(&mut seat.prod, &seat.world, &mut seat.exec, s, u8::from(phase == 17) + 1);
-            }
-        } else if (phase == 19 || phase == 22) && seat.prod.on && seat.world.sensed {
+        } else if (phase == 22 || (!split && phase == 19)) && seat.prod.on && seat.world.sensed {
             // FASTTRACK L2: the production decisions of the think at 15
             // (19) and the economy summary (22) for the decision log; the
             // play build does nothing.
@@ -781,6 +780,19 @@ fn tick() {
                 seat.ops.prepare_attack_part(&seat.world, part, AHEAD_PARTS);
             }
             prof!("ahead");
+        }
+        #[cfg(not(feature = "play"))]
+        if split && seat.prod.on && (19..=23).contains(&phase)
+            && production::log_pending(&seat.prod, s) && crate::breaker::admit(100_000) {
+            production::log_step(&mut seat.prod, &seat.world, &seat.strat, s, frame, 0);
+        }
+        if split && seat.prod.on && seat.world.sensed && (19..=23).contains(&phase)
+            && production::late_pending(&seat.prod) && !production::pending(&seat.prod) && crate::breaker::admit(200_000) {
+            enter(L_OPERATIONS, frame);
+            production::think_late(&mut seat.prod, &seat.world, &mut seat.exec, s, 1);
+            if crate::breaker::admit(200_000) {
+                production::think_late(&mut seat.prod, &seat.world, &mut seat.exec, s, 2);
+            }
         }
         if split && seat.world.sensed && field_frame(phase) {
             // ft/ops-bound: D3's survey or field in work, continued (the

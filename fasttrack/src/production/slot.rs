@@ -57,6 +57,44 @@ pub fn short(cash: i64, cost: i64, pct: i64) -> bool {
     cash < cost * (100 - pct.clamp(0, 100)) / 100
 }
 
+pub fn current(generation: i32, world: i32, released: i32, now: i32) -> bool {
+    generation == world && (0..15).contains(&(now - released))
+}
+
+pub fn claim<T>(stage: &mut Option<T>, admitted: bool) -> Option<T> {
+    if admitted { stage.take() } else { None }
+}
+
+#[test]
+fn rejected_stage_survives_until_one_claim_in_the_same_generation() {
+    let mut work = Some(42);
+    for _ in 0..7 {
+        assert_eq!(claim(&mut work, false), None);
+        assert_eq!(work, Some(42));
+    }
+    assert!(current(30, 30, 45, 52));
+    assert!(!current(30, 31, 45, 52));
+    assert!(!current(30, 30, 45, 60));
+    assert_eq!(claim(&mut work, true), Some(42));
+    assert_eq!(claim(&mut work, true), None);
+}
+
+/// Physical availability at allocation, after the planning snapshot.
+/// Queued includes the active unit. Construction also requires an empty head.
+pub fn available(q: usize, [ty, _, ready, queued]: [i64; 4]) -> bool {
+    ready == 0 && queued == 0 && (q >= 2 || ty == 0)
+}
+
+#[test]
+fn recheck_all_six_queues_before_allocation() {
+    for q in 0..6 {
+        assert!(available(q, [0; 4]));
+        assert!(!available(q, [9, 100, 1, 0]));
+        assert!(!available(q, [9, 30, 0, 1]));
+        assert_eq!(available(q, [9, 0, 0, 0]), q >= 2);
+    }
+}
+
 /// New stand-ins are inserted at the cursor, so bound the number examined,
 /// not the length of the original plan.
 pub fn wall_limit(cursor: usize) -> usize {

@@ -159,6 +159,10 @@ pub fn snap(s: usize, t: &Think, frame: i32) {
     });
 }
 
+pub(super) fn pending(s: usize) -> bool {
+    log(s).snap.is_some()
+}
+
 pub fn submitted(s: usize, q: usize, ok: bool) {
     if let Some(sn) = &mut log(s).snap {
         sn.submitted[q] = ok;
@@ -233,9 +237,6 @@ pub fn step(prod: &mut Prod, world: &WorldView, strat: &Strategy, s: usize, fram
         if !ordered && frame - log(s).save_at[q] < SAVE_EVERY {
             continue;
         }
-        if !ordered {
-            log(s).save_at[q] = sn.frame;
-        }
         decs[q] = true;
         nd += 1;
     }
@@ -302,7 +303,13 @@ pub fn step(prod: &mut Prod, world: &WorldView, strat: &Strategy, s: usize, fram
     let lines: usize = ctx_lines + (0..6).filter(|&q| decs[q]).map(|q| 2 + 2 * sn.qs[q].choice.len).sum::<usize>();
     if d1_room(s) < lines + ROOM_KEEP {
         g.skipped += 1;
+        g.snap = Some(sn);
         return;
+    }
+    for (q, &decided) in decs.iter().enumerate() {
+        if decided && sn.qs[q].bought().is_none() {
+            g.save_at[q] = sn.frame;
+        }
     }
     g.ctx_once = true;
     g.pb = pb;
