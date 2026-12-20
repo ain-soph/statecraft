@@ -68,3 +68,4 @@
 | `fasttrack/src/feat_logic.rs` | statecraft-draft `ce50636`:`src/feat_logic.rs` | 原样 |
 | `fasttrack/src/features.rs` | statecraft-draft `ce50636`:`src/features.rs` | 原样 |
 | `fasttrack/src/lib.rs` | statecraft-draft `ce50636`:`src/lib.rs` | 原样 |
+| `fasttrack/src/logic.rs` | statecraft-draft `ce50636`:`src/logic.rs` | 原样 |
