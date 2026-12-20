@@ -431,27 +431,17 @@ pub fn log(frame: i32) {
 pub const PULL_PCT: i32 = 45;
 pub const PULL_CELLS: i64 = 4;
 pub const PULL_FRAMES: i32 = 90;
-const PULLED: usize = 32;
-static mut PULLED_LIST: [(i64, i32); PULLED] = [(0, 0); PULLED];
-static mut PULLED_NEXT: usize = 0;
+static mut PULLED: crate::logic::UnitDeadlines = crate::logic::UnitDeadlines::EMPTY;
 
 /// Whether `h` is stepping back (C-05) at `frame`.
 pub fn pulled(h: i64, frame: i32) -> bool {
-    // SAFETY: single-threaded.
-    let l = unsafe { &*(&raw const PULLED_LIST) };
-    l.iter().any(|e| e.0 == h && frame < e.1)
+    // SAFETY: single-threaded, no reference escapes the call.
+    unsafe { (&*(&raw const PULLED)).active(h, frame) }
 }
 
 pub fn pull(h: i64, frame: i32) {
-    // SAFETY: single-threaded.
-    let (l, next) = unsafe { (&mut *(&raw mut PULLED_LIST), &mut *(&raw mut PULLED_NEXT)) };
-    match l.iter().position(|e| e.0 == h) {
-        Some(k) => l[k].1 = frame + PULL_FRAMES,
-        None => {
-            l[*next] = (h, frame + PULL_FRAMES);
-            *next = (*next + 1) % PULLED;
-        }
-    }
+    // SAFETY: single-threaded, no reference escapes the call.
+    unsafe { (&mut *(&raw mut PULLED)).set(h, frame + PULL_FRAMES); }
     counters().pullbacks += 1;
 }
 

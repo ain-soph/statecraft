@@ -1864,3 +1864,78 @@ mod hyg_tests {
         assert_eq!(seed64(i32::MAX, -4), seed64(SEED_SPAN, 0));
     }
 }
+
+/// Each bit denotes one ring slot. A bucket may contain collisions, so
+/// callers still compare the complete key before using an entry.
+pub struct UnitSlots([u64; 64]);
+
+impl UnitSlots {
+    pub const EMPTY: Self = Self([0; 64]);
+
+    pub fn replace(&mut self, slot: usize, old: i64, new: i64) {
+        let bit = 1u64 << slot;
+        self.0[old as usize & 63] &= !bit;
+        self.0[new as usize & 63] |= bit;
+    }
+
+    pub fn candidates(&self, unit: i64) -> impl Iterator<Item = usize> {
+        let mut bits = self.0[unit as usize & 63];
+        core::iter::from_fn(move || {
+            if bits == 0 { return None; }
+            let slot = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(slot)
+        })
+    }
+}
+
+/// C-05 and C-10 keep independent histories with the same FIFO policy.
+/// Refreshing a deadline in place does not move the eviction cursor.
+pub struct UnitDeadlines {
+    entries: [(i64, i32); 32],
+    next: usize,
+    slots: UnitSlots,
+}
+
+impl UnitDeadlines {
+    pub const EMPTY: Self = Self {
+        entries: [(0, 0); 32],
+        next: 0,
+        slots: UnitSlots::EMPTY,
+    };
+
+    pub fn set(&mut self, unit: i64, until: i32) {
+        for i in self.slots.candidates(unit) {
+            if self.entries[i].0 == unit {
+                self.entries[i].1 = until;
+                return;
+            }
+        }
+        self.slots.replace(self.next, self.entries[self.next].0, unit);
+        self.entries[self.next] = (unit, until);
+        self.next = (self.next + 1) % self.entries.len();
+    }
+
+    pub fn active(&self, unit: i64, frame: i32) -> bool {
+        self.slots.candidates(unit).any(|i| {
+            let (handle, until) = self.entries[i];
+            handle == unit && frame < until
+        })
+    }
+}
+
+#[test]
+fn deadlines_keep_collisions_refresh_and_fifo_expiry() {
+    let mut d = UnitDeadlines::EMPTY;
+    for i in 0..32 { d.set(1 + i * 64, 100); }
+    assert!(!d.active(2049, 10));
+    d.set(1, 20);
+    assert!(d.active(1, 19));
+    assert!(!d.active(1, 20));
+    d.set(2, 40);
+    assert!(!d.active(1, 19));
+    assert!(d.active(2, 39));
+    assert!(d.active(65, 99));
+    assert!(d.active(1985, 99));
+    assert!(!d.active(65, 100));
+}

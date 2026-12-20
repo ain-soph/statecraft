@@ -197,9 +197,7 @@ pub struct Exec {
     pub ff_allowed: i64,
     /// C-10: units held by the engagement lane until a frame: other
     /// layers' (unforced) orders skip them meanwhile.
-    holds_until: i32,
-    holds: [(i64, i32); HOLDS],
-    holds_next: usize,
+    holds: crate::logic::UnitDeadlines,
     pub hold_skips: i64,
 }
 
@@ -215,7 +213,7 @@ impl Exec {
         used: 0,
         carried: crate::logic::Carried::EMPTY,
         banned_until: 0,
-    banned: [(0, 0); 16],
+        banned: [(0, 0); 16],
         banned_at: 0,
         refused: refusals::History::EMPTY,
         bad: [(0, 0); BAD],
@@ -226,9 +224,7 @@ impl Exec {
         allies_next: 0,
         ff_dropped: 0,
         ff_allowed: 0,
-        holds_until: 0,
-    holds: [(0, 0); HOLDS],
-        holds_next: 0,
+        holds: crate::logic::UnitDeadlines::EMPTY,
         hold_skips: 0,
     };
 
@@ -797,23 +793,14 @@ fn guard_chrono_ifv(target: i64, units: &mut [Techno], n: usize) -> usize {
     kept
 }
 
-const HOLDS: usize = 32;
-
 impl Exec {
     /// C-10: keeps other layers' unforced orders off `handle` until
     /// `until` (the lane's own orders to it go out forced).
     pub fn hold(&mut self, handle: i64, until: i32) {
-        self.holds_until = self.holds_until.max(until);
-        match self.holds.iter().position(|h| h.0 == handle) {
-            Some(k) => self.holds[k].1 = until,
-            None => {
-                self.holds[self.holds_next] = (handle, until);
-                self.holds_next = (self.holds_next + 1) % HOLDS;
-            }
-        }
+        self.holds.set(handle, until);
     }
 
     fn held(&self, handle: i64, frame: i32) -> bool {
-        frame < self.holds_until && self.holds.iter().any(|h| h.0 == handle && frame < h.1)
+        self.holds.active(handle, frame)
     }
 }
